@@ -1,10 +1,13 @@
 """Login SSO tidak boleh menjadi jalan pintas pendaftaran saat ALLOW_REGISTRATION mati."""
 import uuid
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from sqlalchemy import func, select
 
+from app.api.v1.auth import oauth
 from app.api.v1.auth.oauth import get_or_create_oauth_user
+from app.core.config import settings
 from app.core.exceptions import AppException
 from app.models.user import User
 
@@ -43,3 +46,54 @@ async def test_unknown_email_created_when_registration_open(test_db):
     )
     assert user.email == email
     assert await _count(test_db, email) == 1
+
+
+class _Resp:
+    def __init__(self, data: dict):
+        self.status_code = 200
+        self.text = ""
+        self._data = data
+
+    def json(self) -> dict:
+        return self._data
+
+
+class _FakeGoogle:
+    """Stands in for httpx.AsyncClient: token exchange + userinfo for one email."""
+
+    email = ""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def post(self, *args, **kwargs):
+        return _Resp({"access_token": "provider-token"})
+
+    async def get(self, *args, **kwargs):
+        return _Resp({"sub": "g-http", "email": self.email, "name": "Asing"})
+
+
+async def test_callback_redirects_unknown_email_to_error_page(async_client, test_db, fake_redis, monkeypatch):
+    email = "asing-http@example.com"
+    monkeypatch.setattr(settings, "ALLOW_REGISTRATION", False)
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "cid")
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_SECRET", "secret")
+    monkeypatch.setattr(oauth, "redis_client", fake_redis)
+    monkeypatch.setattr(_FakeGoogle, "email", email)
+    monkeypatch.setattr(oauth.httpx, "AsyncClient", _FakeGoogle)
+    await fake_redis.set("oauth_state:st-1", "google")
+
+    resp = await async_client.get("/api/v1/auth/oauth/google/callback?code=c&state=st-1")
+
+    assert resp.status_code in (302, 307)
+    location = urlsplit(resp.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == settings.OAUTH_ERROR_REDIRECT
+    assert "belum terdaftar" in parse_qs(location.query)["error"][0]
+    assert "refresh_token" not in resp.cookies
+    assert await _count(test_db, email) == 0
