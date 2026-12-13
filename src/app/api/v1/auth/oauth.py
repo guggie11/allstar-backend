@@ -173,7 +173,14 @@ async def handle_oauth_callback(
         raise AppException("OAUTH_MISSING_EMAIL", "Provider did not return an email address", 400)
 
     # 4. Get or create user
-    user = await get_or_create_oauth_user(db, email=email, name=name, provider=provider, oauth_id=oauth_id)
+    user = await get_or_create_oauth_user(
+        db,
+        email=email,
+        name=name,
+        provider=provider,
+        oauth_id=oauth_id,
+        allow_create=settings.ALLOW_REGISTRATION,
+    )
 
     # 5. Issue JWT + refresh token
     access_token, raw_refresh = await _issue_tokens(db, user)
@@ -213,8 +220,14 @@ async def get_or_create_oauth_user(
     name: str,
     provider: str,
     oauth_id: str,
+    allow_create: bool,
 ):
-    """Find user by email. If found, update OAuth fields. If not, create new active user."""
+    """Find user by email and update OAuth fields.
+
+    An unknown email gets a new active user only when ``allow_create`` is set
+    (ALLOW_REGISTRATION); otherwise SSO would bypass closed self sign-up.
+    """
+    from app.core.exceptions import AppException
     from app.models.user import User
 
     result = await db.execute(
@@ -229,6 +242,13 @@ async def get_or_create_oauth_user(
         await db.commit()
         await db.refresh(user)
         return user
+
+    if not allow_create:
+        raise AppException(
+            "REGISTRATION_DISABLED",
+            "Email ini belum terdaftar. Hubungi pengurus klub untuk dibuatkan akun.",
+            403,
+        )
 
     # Create new user
     import uuid as _uuid

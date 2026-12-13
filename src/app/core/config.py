@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     FRONTEND_URL: str = "http://localhost:5173"
     # Tandai cookie auth Secure; wajib true bila situs dilayani lewat HTTPS.
     COOKIE_SECURE: bool = False
+    # Pendaftaran mandiri lewat /auth/register; mati kecuali diaktifkan.
+    ALLOW_REGISTRATION: bool = False
     ALGORITHM: str = "HS256"
 
     # OAuth / SSO (C2) — all optional, empty = provider disabled

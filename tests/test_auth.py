@@ -8,6 +8,11 @@ import pytest
 # Register
 # ---------------------------------------------------------------------------
 class TestRegister:
+    @pytest.fixture(autouse=True)
+    def _open_registration(self, monkeypatch):
+        from app.core.config import settings
+        monkeypatch.setattr(settings, "ALLOW_REGISTRATION", True)
+
     async def test_register_success(self, async_client, test_db):
         resp = await async_client.post(
             "/api/v1/auth/register",

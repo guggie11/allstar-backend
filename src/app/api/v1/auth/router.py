@@ -14,6 +14,7 @@ from app.api.v1.auth import oauth as oauth_service
 from app.api.v1.auth import service
 from app.core.audit import log_action
 from app.core.config import settings
+from app.core.exceptions import AppException
 from app.core.redis import redis_client
 from app.models.token import RefreshToken
 from app.schemas.auth import (
@@ -41,6 +42,12 @@ async def register(
     body: RegisterRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    if not settings.ALLOW_REGISTRATION:
+        raise AppException(
+            code="REGISTRATION_DISABLED",
+            message="Pendaftaran mandiri ditutup. Hubungi pengurus klub untuk dibuatkan akun.",
+            status_code=403,
+        )
     user, raw_token = await service.register_user(db, body.name, body.email, body.password)
     # Send verification email (fire-and-forget — don't fail if SMTP unavailable)
     with contextlib.suppress(Exception):
