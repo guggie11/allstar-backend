@@ -20,7 +20,7 @@ Terima kasih.
 """
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = "Verifikasi Email Anda"
-    msg["From"] = "noreply@appbase.local"
+    msg["From"] = "noreply@allstar.local"
     msg["To"] = to_email
 
     await aiosmtplib.send(
@@ -34,8 +34,8 @@ async def send_invitation_email(to_email: str, token: str) -> None:
     link = f"{settings.FRONTEND_URL}/accept-invitation?token={token}"
     body = f"""Admin has invited you. Click link to set your password: {link}"""
     msg = MIMEText(body, "plain", "utf-8")
-    msg["Subject"] = "You have been invited to Appbase"
-    msg["From"] = "noreply@appbase.local"
+    msg["Subject"] = "You have been invited to ALLSTAR"
+    msg["From"] = "noreply@allstar.local"
     msg["To"] = to_email
 
     await aiosmtplib.send(
@@ -59,7 +59,7 @@ Jika Anda tidak meminta reset password, abaikan email ini.
 """
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = "Reset Password"
-    msg["From"] = "noreply@appbase.local"
+    msg["From"] = "noreply@allstar.local"
     msg["To"] = to_email
 
     await aiosmtplib.send(
