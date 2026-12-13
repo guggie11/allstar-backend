@@ -13,6 +13,7 @@ from app.api.v1.auth import email as email_service
 from app.api.v1.auth import oauth as oauth_service
 from app.api.v1.auth import service
 from app.core.audit import log_action
+from app.core.config import settings
 from app.core.redis import redis_client
 from app.models.token import RefreshToken
 from app.schemas.auth import (
@@ -76,6 +77,7 @@ async def login(
         raw_refresh,
         httponly=True,
         samesite="lax",
+        secure=settings.COOKIE_SECURE,
         max_age=7 * 24 * 3600,
     )
     response.set_cookie(
@@ -83,6 +85,7 @@ async def login(
         csrf_token,
         httponly=False,
         samesite="lax",
+        secure=settings.COOKIE_SECURE,
         max_age=7 * 24 * 3600,
     )
 
@@ -110,8 +113,8 @@ async def logout(
     if jti:
         await service.logout_user(db, jti, token_exp, raw_refresh)
 
-    response.delete_cookie("refresh_token")
-    response.delete_cookie("csrf_token")
+    response.delete_cookie("refresh_token", secure=settings.COOKIE_SECURE, samesite="lax")
+    response.delete_cookie("csrf_token", secure=settings.COOKIE_SECURE, samesite="lax")
     return SuccessResponse(data=None, message="Logout berhasil")
 
 
@@ -155,8 +158,8 @@ async def logout_all(
         )
         await db.commit()
 
-    response.delete_cookie("refresh_token")
-    response.delete_cookie("csrf_token")
+    response.delete_cookie("refresh_token", secure=settings.COOKIE_SECURE, samesite="lax")
+    response.delete_cookie("csrf_token", secure=settings.COOKIE_SECURE, samesite="lax")
     return SuccessResponse(
         data={"sessions_revoked": sessions_revoked},
         message="Semua sesi berhasil diakhiri",
@@ -186,6 +189,7 @@ async def refresh(
         new_raw,
         httponly=True,
         samesite="lax",
+        secure=settings.COOKIE_SECURE,
         max_age=7 * 24 * 3600,
     )
 
@@ -348,6 +352,7 @@ async def oauth_callback(
         raw_refresh,
         httponly=True,
         samesite="lax",
+        secure=settings.COOKIE_SECURE,
         max_age=7 * 24 * 3600,
     )
     csrf_token = str(uuid.uuid4())
@@ -356,6 +361,7 @@ async def oauth_callback(
         csrf_token,
         httponly=False,
         samesite="lax",
+        secure=settings.COOKIE_SECURE,
         max_age=7 * 24 * 3600,
     )
     return response
