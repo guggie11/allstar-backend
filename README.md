@@ -1,11 +1,13 @@
-# appbase-backend
+# allstar-backend
 
-[![CI Backend](https://github.com/guggie11/appbase-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/guggie11/appbase-backend/actions/workflows/ci.yml)
+[![CI Backend](https://github.com/guggie11/allstar-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/guggie11/allstar-backend/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](../LICENSE)
 
-The FastAPI backend for [Appbase](https://github.com/guggie11/appbase-infrastructure) — a production-ready boilerplate for internal admin applications.
+The FastAPI backend for [ALLSTAR](https://github.com/guggie11/allstar-infrastructure) — the inline skate club app.
+
+> Based on [Appbase](https://github.com/guggie11/appbase-infrastructure) v1.4.2 (tag `v1.4.2-base`).
 
 Provides a fully async REST API with JWT authentication, RBAC, dynamic menus, audit logging, and notifications, backed by PostgreSQL and Redis.
 
@@ -35,8 +37,8 @@ Provides a fully async REST API with JWT authentication, RBAC, dynamic menus, au
 **Prerequisites:** Python 3.11+, PostgreSQL 16, Redis 7, uv
 
 ```bash
-git clone https://github.com/guggie11/appbase-backend.git
-cd appbase-backend
+git clone https://github.com/guggie11/allstar-backend.git
+cd allstar-backend
 
 # Install dependencies
 uv sync
@@ -144,7 +146,7 @@ Interactive docs at **http://localhost:8000/docs**
 ## Project Structure
 
 ```
-appbase-backend/
+allstar-backend/
 ├── src/
 │   └── app/
 │       ├── main.py              # FastAPI app factory, middleware setup
@@ -200,9 +202,9 @@ Copy `.env.example` to `.env` and configure:
 
 | Variable | Default | Required | Description |
 |----------|---------|----------|-------------|
-| `APP_NAME` | `Appbase` | No | Application display name |
+| `APP_NAME` | `ALLSTAR` | No | Application display name |
 | `DEBUG` | `False` | No | Debug mode — never `True` in production |
-| `DATABASE_URL` | `postgresql+psycopg://appbase:appbase@localhost:5432/appbase` | **Yes** | Async PostgreSQL DSN |
+| `DATABASE_URL` | `postgresql+psycopg://allstar:allstar@localhost:5432/allstar` | **Yes** | Async PostgreSQL DSN |
 | `REDIS_URL` | `redis://localhost:6379/0` | **Yes** | Redis connection string |
 | `SECRET_KEY` | — | **Yes** | JWT signing secret. Generate: `openssl rand -hex 32` |
 | `ALGORITHM` | `HS256` | No | JWT algorithm |
