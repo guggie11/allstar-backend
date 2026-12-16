@@ -50,6 +50,7 @@ async def create_tables():
     # Import all models so metadata is populated
     import app.models.audit  # noqa: F401
     import app.models.category  # noqa: F401
+    import app.models.curriculum  # noqa: F401
     import app.models.menu  # noqa: F401
     import app.models.rbac  # noqa: F401
     import app.models.token  # noqa: F401

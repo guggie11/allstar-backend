@@ -101,6 +101,16 @@ SEED_PERMISSIONS = [
     {"slug": "category.delete", "name": "Delete categories", "module": "category", "action": "delete",
      "group": "Reference Data", "description": "Remove a category that nothing references.",
      "is_dangerous": True},
+    # ── Curriculum (PRD F-13) ──
+    {"slug": "curriculum.read", "name": "View curriculum", "module": "curriculum", "action": "read",
+     "group": "Curriculum", "description": "See curriculum categories, disciplines, levels and materials."},
+    {"slug": "curriculum.create", "name": "Add to the curriculum", "module": "curriculum", "action": "create",
+     "group": "Curriculum", "description": "Add curriculum categories and subcategories."},
+    {"slug": "curriculum.update", "name": "Edit the curriculum", "module": "curriculum", "action": "update",
+     "group": "Curriculum", "description": "Rename, reorder, switch off or restore curriculum entries."},
+    {"slug": "curriculum.delete", "name": "Delete from the curriculum", "module": "curriculum",
+     "action": "delete", "group": "Curriculum",
+     "description": "Remove a curriculum entry that nothing uses.", "is_dangerous": True},
 ]
 
 
@@ -117,6 +127,7 @@ MODULE_LABELS = {
     "settings": "Settings",
     "notifications": "Notifications",
     "category": "Reference Data",
+    "curriculum": "Curriculum",
     "audit": "Audit Log",
     "dashboard": "Dashboard",
     "profile": "Profile",
@@ -125,7 +136,7 @@ MODULE_LABELS = {
 # Order the rows so the resources an admin touches most sit at the top.
 MODULE_ORDER = [
     "users", "roles", "permissions", "menu",
-    "settings", "notifications", "category", "audit", "dashboard", "profile",
+    "settings", "notifications", "category", "curriculum", "audit", "dashboard", "profile",
 ]
 
 
@@ -178,6 +189,12 @@ SEED_ROLES = [
      "is_system": True, "kind": "platform"},
     {"name": "User", "slug": "user", "description": "Standard user",
      "is_system": True, "kind": "built-in"},
+    # PRD §3 (v1.3): the head coach keeps the curriculum standard; coaches use it.
+    {"name": "Head Coach", "slug": "head-coach",
+     "description": "Pelatih kepala: mengelola dan menyetujui kurikulum",
+     "is_system": True, "kind": "built-in"},
+    {"name": "Pelatih", "slug": "coach", "description": "Pelatih: memakai kurikulum di sesi latihan",
+     "is_system": True, "kind": "built-in"},
 ]
 
 # What a standard user may do: their own workspace, nothing administrative.
@@ -185,6 +202,14 @@ USER_ROLE_PERMISSIONS = [
     "dashboard.read",
     "profile.update",
     "notifications.read",
+]
+
+COACH_ROLE_PERMISSIONS = USER_ROLE_PERMISSIONS + ["curriculum.read"]
+
+HEAD_COACH_ROLE_PERMISSIONS = COACH_ROLE_PERMISSIONS + [
+    "curriculum.create",
+    "curriculum.update",
+    "curriculum.delete",
 ]
 
 SEED_SETTINGS = [
@@ -259,6 +284,8 @@ async def seed_role_permissions(db: AsyncSession) -> None:
     wanted: dict[str, list[str]] = {
         "super-admin": list(perms.keys()),
         "user": USER_ROLE_PERMISSIONS,
+        "head-coach": HEAD_COACH_ROLE_PERMISSIONS,
+        "coach": COACH_ROLE_PERMISSIONS,
     }
 
     for role_slug, slugs in wanted.items():
@@ -312,6 +339,10 @@ SEED_MENUS = [
      "parent": None, "order_index": 1, "required_permission": None},
     {"label": "Administration", "path": "/administration", "icon": "ShieldCheck",
      "parent": None, "order_index": 2, "required_permission": None},
+    {"label": "Kurikulum", "path": "/curriculum", "icon": "BookOpen",
+     "parent": None, "order_index": 1, "required_permission": "curriculum.read"},
+    {"label": "Kategori", "path": "/curriculum/categories", "icon": "FolderTree",
+     "parent": "/curriculum", "order_index": 1, "required_permission": "curriculum.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",

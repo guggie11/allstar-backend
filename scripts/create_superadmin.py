@@ -82,6 +82,9 @@ async def create_superadmin(
         await seed_settings(db)
         # The admin this script creates needs somewhere to go once logged in.
         await seed_menus(db)
+        from app.core.curriculum_seed import seed_curriculum_categories
+
+        await seed_curriculum_categories(db)
         role = (
             await db.execute(select(Role).where(Role.slug == SUPER_ADMIN_SLUG))
         ).scalar_one_or_none()

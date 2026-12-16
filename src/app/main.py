@@ -42,6 +42,10 @@ async def lifespan(app: FastAPI):
             # After permissions: every entry points at one, and a fresh
             # install without a menu is an install with no way in.
             await seed_menus(db)
+            # Only into an empty table: the club owns this data afterwards.
+            from app.core.curriculum_seed import seed_curriculum_categories
+
+            await seed_curriculum_categories(db)
     except Exception as exc:
         # Startup must still succeed without a database (tests, or a first
         # boot before the DB is healthy). But swallowing this silently gave a
