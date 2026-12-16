@@ -46,6 +46,9 @@ async def lifespan(app: FastAPI):
             from app.core.curriculum_seed import seed_curriculum_categories
 
             await seed_curriculum_categories(db)
+            from app.core.training_seed import seed_training
+
+            await seed_training(db)
     except Exception as exc:
         # Startup must still succeed without a database (tests, or a first
         # boot before the DB is healthy). But swallowing this silently gave a

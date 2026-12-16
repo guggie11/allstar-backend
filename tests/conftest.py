@@ -54,6 +54,7 @@ async def create_tables():
     import app.models.menu  # noqa: F401
     import app.models.rbac  # noqa: F401
     import app.models.token  # noqa: F401
+    import app.models.training  # noqa: F401
     import app.models.user  # noqa: F401
 
     async with test_engine.begin() as conn:
