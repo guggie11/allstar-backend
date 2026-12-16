@@ -40,13 +40,30 @@ def upgrade() -> None:
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
-        sa.UniqueConstraint("parent_id", "name", name="uq_curriculum_category_parent_name"),
     )
     op.create_index("ix_curriculum_categories_code", "curriculum_categories", ["code"], unique=True)
     op.create_index("ix_curriculum_categories_parent_id", "curriculum_categories", ["parent_id"])
+    # One name per level, ignoring case. UNIQUE(parent_id, name) would let
+    # top-level duplicates through: NULL never equals NULL.
+    op.create_index(
+        "uq_curriculum_category_top_name",
+        "curriculum_categories",
+        [sa.text("lower(name)")],
+        unique=True,
+        postgresql_where=sa.text("parent_id IS NULL"),
+    )
+    op.create_index(
+        "uq_curriculum_category_sub_name",
+        "curriculum_categories",
+        ["parent_id", sa.text("lower(name)")],
+        unique=True,
+        postgresql_where=sa.text("parent_id IS NOT NULL"),
+    )
 
 
 def downgrade() -> None:
+    op.drop_index("uq_curriculum_category_sub_name", table_name="curriculum_categories")
+    op.drop_index("uq_curriculum_category_top_name", table_name="curriculum_categories")
     op.drop_index("ix_curriculum_categories_parent_id", table_name="curriculum_categories")
     op.drop_index("ix_curriculum_categories_code", table_name="curriculum_categories")
     op.drop_table("curriculum_categories")

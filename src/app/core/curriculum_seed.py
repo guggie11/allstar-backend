@@ -113,7 +113,7 @@ async def seed_curriculum_categories(db: AsyncSession) -> None:
             logger.warning("curriculum seed: category %s could not be created; skipping its subcategories", code)
             continue
         for j, (name, measurement, required) in enumerate(cat["children"]):
-            await _insert(
+            child = await _insert(
                 db,
                 CurriculumCategory(
                     parent_id=parent.id, code=f"{code}-{slugify(name)}", name=name,
@@ -123,3 +123,5 @@ async def seed_curriculum_categories(db: AsyncSession) -> None:
                     order_index=j,
                 ),
             )
+            if child is None:
+                logger.warning("curriculum seed: subcategory %s/%s could not be created", code, name)

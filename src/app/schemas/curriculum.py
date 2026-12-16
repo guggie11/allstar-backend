@@ -44,7 +44,7 @@ class CreateCurriculumCategoryRequest(BaseModel):
     icon: str | None = Field(default=None, max_length=50)
     default_measurement: Measurement | None = None
     default_required: bool | None = None
-    order_index: int | None = None
+    order_index: int | None = Field(default=None, ge=0)
 
 
 class UpdateCurriculumCategoryRequest(BaseModel):
@@ -55,5 +55,5 @@ class UpdateCurriculumCategoryRequest(BaseModel):
     icon: str | None = Field(default=None, max_length=50)
     default_measurement: Measurement | None = None
     default_required: bool | None = None
-    order_index: int | None = None
+    order_index: int | None = Field(default=None, ge=0)
     is_active: bool | None = None

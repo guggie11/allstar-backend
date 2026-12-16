@@ -339,8 +339,9 @@ SEED_MENUS = [
      "parent": None, "order_index": 1, "required_permission": None},
     {"label": "Administration", "path": "/administration", "icon": "ShieldCheck",
      "parent": None, "order_index": 2, "required_permission": None},
+    # 3, not 1: Profile already holds 1 and a tie leaves the order to chance.
     {"label": "Kurikulum", "path": "/curriculum", "icon": "BookOpen",
-     "parent": None, "order_index": 1, "required_permission": "curriculum.read"},
+     "parent": None, "order_index": 3, "required_permission": "curriculum.read"},
     {"label": "Kategori", "path": "/curriculum/categories", "icon": "FolderTree",
      "parent": "/curriculum", "order_index": 1, "required_permission": "curriculum.read"},
     {"label": "Users", "path": "/users", "icon": "Users",

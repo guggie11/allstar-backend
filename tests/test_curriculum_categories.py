@@ -9,6 +9,7 @@ import uuid
 
 import pytest
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.seed import (
     SEED_MENUS,
@@ -164,6 +165,8 @@ async def test_head_coach_manages_and_coach_only_reads(test_db):
 def test_curriculum_menu_is_gated():
     by_path = {m["path"]: m for m in SEED_MENUS}
     assert by_path["/curriculum"]["required_permission"] == "curriculum.read"
+    orders = [m["order_index"] for m in SEED_MENUS if m["parent"] is None]
+    assert len(orders) == len(set(orders)), "top-level menu order must not tie"
     child = by_path["/curriculum/categories"]
     assert child["parent"] == "/curriculum"
     assert child["required_permission"] == "curriculum.read"
@@ -368,3 +371,59 @@ async def test_duplicate_name_in_the_same_category_is_refused(async_client, test
         PREFIX, json={"name": "Pengereman", "parent_id": str(rows["teknik"].id)}, headers=headers
     )
     assert res.status_code == 409, res.text
+
+
+@pytest.mark.asyncio
+async def test_names_are_unique_per_level_ignoring_case(async_client, test_db, manager):
+    rows = await _seeded(test_db)
+    headers = await manager()
+
+    # Top level, on create and on rename.
+    res = await async_client.post(PREFIX, json={"name": "fisik"}, headers=headers)
+    assert res.status_code == 409, res.text
+    res = await async_client.patch(f"{PREFIX}/{rows['trik'].id}", json={"name": "FISIK"}, headers=headers)
+    assert res.status_code == 409, res.text
+
+    # Inside a category, regardless of case.
+    res = await async_client.post(
+        PREFIX, json={"name": "pengereman", "parent_id": str(rows["teknik"].id)}, headers=headers
+    )
+    assert res.status_code == 409, res.text
+
+    # Moving a subcategory next to one with the same name.
+    res = await async_client.post(
+        PREFIX, json={"name": "Kekuatan", "parent_id": str(rows["trik"].id)}, headers=headers
+    )
+    assert res.status_code == 201, res.text
+    sid = res.json()["data"]["id"]
+    try:
+        res = await async_client.patch(
+            f"{PREFIX}/{sid}", json={"parent_id": str(rows["fisik"].id)}, headers=headers
+        )
+        assert res.status_code == 409, res.text
+    finally:
+        await async_client.delete(f"{PREFIX}/{sid}", headers=headers)
+
+    # Renaming a row to its own name (another field changing) is not a clash.
+    res = await async_client.patch(
+        f"{PREFIX}/{rows['trik'].id}", json={"name": "Trik", "color": "#7c3aed"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+
+
+@pytest.mark.asyncio
+async def test_database_refuses_a_duplicate_top_level_name(test_db):
+    """The service check can be raced; the index is what actually holds."""
+    await _seeded(test_db)
+    test_db.add(CurriculumCategory(code=f"dup-{uuid.uuid4().hex[:6]}", name="TEKNIK"))
+    with pytest.raises(IntegrityError):
+        await test_db.commit()
+    await test_db.rollback()
+
+
+@pytest.mark.asyncio
+async def test_negative_order_is_rejected(async_client, test_db, manager):
+    rows = await _seeded(test_db)
+    headers = await manager()
+    res = await async_client.patch(f"{PREFIX}/{rows['trik'].id}", json={"order_index": -1}, headers=headers)
+    assert res.status_code == 422

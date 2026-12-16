@@ -67,6 +67,29 @@ async def _valid_parent(db: AsyncSession, parent_id: uuid.UUID) -> CurriculumCat
     return parent
 
 
+async def _assert_name_free(
+    db: AsyncSession, name: str, parent_id: uuid.UUID | None, exclude: uuid.UUID | None = None
+) -> None:
+    """A clear 409 before the database's unique index gives a generic one.
+
+    The index is the guarantee (two requests can both pass this check); this
+    only makes the common case read well.
+    """
+    query = select(CurriculumCategory.id).where(
+        func.lower(CurriculumCategory.name) == name.lower(),
+        CurriculumCategory.parent_id == parent_id
+        if parent_id is not None
+        else CurriculumCategory.parent_id.is_(None),
+    )
+    if exclude is not None:
+        query = query.where(CurriculumCategory.id != exclude)
+    if (await db.execute(query)).first() is not None:
+        where = "kategori ini" if parent_id is not None else "kategori utama"
+        raise AppException(
+            code="CONFLICT", message=f"Nama '{name}' sudah dipakai di {where}", status_code=409
+        )
+
+
 async def _unique_code(db: AsyncSession, base: str) -> str:
     base = base[:CODE_MAX].strip("-") or "kategori"
     code, n = base, 2
@@ -120,20 +143,7 @@ async def create_category(
             )
         ).scalar_one() + 1
 
-    if parent is None:
-        # parent_id NULL escapes the unique constraint, so check top level here.
-        taken = (
-            await db.execute(
-                select(CurriculumCategory.id).where(
-                    CurriculumCategory.parent_id.is_(None),
-                    func.lower(CurriculumCategory.name) == payload.name.strip().lower(),
-                )
-            )
-        ).first()
-        if taken is not None:
-            raise AppException(
-                code="CONFLICT", message=f"Kategori '{payload.name.strip()}' sudah ada", status_code=409
-            )
+    await _assert_name_free(db, payload.name.strip(), payload.parent_id)
 
     base = slugify(payload.name)
     code = await _unique_code(db, f"{parent.code}-{base}" if parent else base)
@@ -149,7 +159,7 @@ async def create_category(
         order_index=order_index,
     )
     db.add(row)
-    await _commit(db, duplicate=f"Nama '{row.name}' sudah ada di kategori ini")
+    await _commit(db, duplicate=f"Nama '{row.name}' sudah dipakai di level ini")
     await db.refresh(row)
     return row
 
@@ -160,6 +170,10 @@ async def update_category(
     row = await get_category(db, category_id)
     fields = payload.model_fields_set
 
+    # Decide everything before touching the row: a check query autoflushes
+    # pending changes, and a flush that breaks the unique index leaves the
+    # session unusable instead of returning a clean 409.
+    target_parent = row.parent_id
     if "parent_id" in fields and payload.parent_id != row.parent_id:
         if payload.parent_id is None:
             raise _invalid("Subkategori tidak bisa dijadikan kategori utama")
@@ -168,7 +182,12 @@ async def update_category(
         if payload.parent_id == row.id:
             raise _invalid("Kategori tidak bisa menjadi induk dirinya sendiri")
         await _valid_parent(db, payload.parent_id)
-        row.parent_id = payload.parent_id
+        target_parent = payload.parent_id
+
+    new_name = payload.name.strip() if payload.name is not None else row.name
+    if new_name.lower() != row.name.lower() or target_parent != row.parent_id:
+        await _assert_name_free(db, new_name, target_parent, exclude=row.id)
+    row.parent_id = target_parent
 
     for name in ("name", "default_measurement", "default_required", "order_index", "is_active"):
         if name in fields and getattr(payload, name) is not None:
@@ -179,7 +198,7 @@ async def update_category(
         if name in fields:
             setattr(row, name, getattr(payload, name))
 
-    await _commit(db, duplicate=f"Nama '{row.name}' sudah ada di kategori ini")
+    await _commit(db, duplicate=f"Nama '{row.name}' sudah dipakai di level ini")
     await db.refresh(row)
     return row
 
