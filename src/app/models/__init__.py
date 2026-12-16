@@ -10,6 +10,7 @@ from app.models.training import (
     ClassLevel,
     ClassLevelDiscipline,
     Program,
+    ProgramLevel,
     ProgramSlot,
     TrainingDiscipline,
     TrainingTier,
@@ -43,5 +44,6 @@ __all__ = [
     "ClassLevel",
     "ClassLevelDiscipline",
     "Program",
+    "ProgramLevel",
     "ProgramSlot",
 ]

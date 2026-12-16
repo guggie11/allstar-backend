@@ -111,6 +111,20 @@ class ClassLevel(_Reference, Base, TimestampMixin):
     head_coach_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    # What an athlete needs to move up from this class (design v3, board 09).
+    # The top class ignores them: there is nowhere to move up to.
+    promo_attendance_pct: Mapped[int] = mapped_column(
+        SmallInteger, default=80, server_default="80", nullable=False
+    )
+    promo_material_pct: Mapped[int] = mapped_column(
+        SmallInteger, default=100, server_default="100", nullable=False
+    )
+    promo_min_months: Mapped[int] = mapped_column(
+        SmallInteger, default=4, server_default="4", nullable=False
+    )
+    promo_exam: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
 
     disciplines: Mapped[list["TrainingDiscipline"]] = relationship(
         secondary="class_level_disciplines", lazy="selectin", order_by="TrainingDiscipline.order_index"
@@ -128,11 +142,34 @@ class Program(_Reference, Base, TimestampMixin):
         String(20), default="regular", server_default="regular", nullable=False
     )
 
+    # Which classes may join. A slot without a class meets with all of them.
+    levels: Mapped[list["ClassLevel"]] = relationship(
+        secondary="training_program_levels", lazy="selectin", order_by="ClassLevel.order_index"
+    )
     slots: Mapped[list["ProgramSlot"]] = relationship(
         back_populates="program",
         cascade="all, delete-orphan",
         lazy="selectin",
         order_by="(ProgramSlot.weekday, ProgramSlot.start_time)",
+    )
+
+    @property
+    def level_ids(self) -> list[uuid.UUID]:
+        return [level.id for level in self.levels]
+
+
+class ProgramLevel(Base):
+    __tablename__ = "training_program_levels"
+
+    program_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("training_programs.id", ondelete="CASCADE"), primary_key=True
+    )
+    # RESTRICT: a class a program still takes cannot be deleted.
+    class_level_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("class_levels.id", ondelete="RESTRICT"),
+        primary_key=True,
+        index=True,
     )
 
 

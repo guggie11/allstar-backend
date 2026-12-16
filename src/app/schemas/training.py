@@ -82,16 +82,29 @@ class ClassLevelResponse(ReferenceResponse):
     capacity: int | None = None
     head_coach: CoachRef | None = None
     discipline_ids: list[uuid.UUID] = []
+    promo_attendance_pct: int = 80
+    promo_material_pct: int = 100
+    promo_min_months: int = 4
+    promo_exam: bool = True
 
 
-class ClassLevelCreate(_Create):
+class _Promotion(BaseModel):
+    """Move-up requirements; omitted = untouched (or the default on create)."""
+
+    promo_attendance_pct: int | None = Field(default=None, ge=0, le=100)
+    promo_material_pct: int | None = Field(default=None, ge=0, le=100)
+    promo_min_months: int | None = Field(default=None, ge=0, le=60)
+    promo_exam: bool | None = None
+
+
+class ClassLevelCreate(_Create, _Promotion):
     tier_id: uuid.UUID
     capacity: int | None = Field(default=None, ge=1, le=500)
     head_coach_id: uuid.UUID | None = None
     discipline_ids: list[uuid.UUID] = []
 
 
-class ClassLevelUpdate(_Write):
+class ClassLevelUpdate(_Write, _Promotion):
     tier_id: uuid.UUID | None = None
     capacity: int | None = Field(default=None, ge=1, le=500)
     head_coach_id: uuid.UUID | None = None
@@ -123,15 +136,20 @@ class SlotResponse(SlotIn):
 
 class ProgramResponse(ReferenceResponse):
     kind: str
+    #: Classes that may join, in ladder order.
+    level_ids: list[uuid.UUID] = []
     slots: list[SlotResponse] = []
 
 
 class ProgramCreate(_Create):
     kind: ProgramKind = "regular"
+    level_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
     slots: list[SlotIn] = Field(default_factory=list, max_length=30)
 
 
 class ProgramUpdate(_Write):
     kind: ProgramKind | None = None
+    #: Omitted = untouched; a list replaces the set.
+    level_ids: list[uuid.UUID] | None = Field(default=None, max_length=100)
     #: Omitted = untouched; a list replaces every slot.
     slots: list[SlotIn] | None = Field(default=None, max_length=30)

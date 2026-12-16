@@ -20,6 +20,7 @@ from app.models.training import (
     ClassLevel,
     ClassLevelDiscipline,
     Program,
+    ProgramLevel,
     ProgramSlot,
     TrainingDiscipline,
     TrainingTier,
@@ -67,11 +68,17 @@ async def _usage(db: AsyncSession, model) -> dict[uuid.UUID, int]:
             .group_by(ProgramSlot.venue_id)
         )
     elif model is ClassLevel:
-        stmt = (
+        # Programs that take the class, plus slots reserved for it.
+        usage: dict[uuid.UUID, int] = {}
+        for stmt in (
+            select(ProgramLevel.class_level_id, func.count()).group_by(ProgramLevel.class_level_id),
             select(ProgramSlot.class_level_id, func.count())
             .where(ProgramSlot.class_level_id.is_not(None))
-            .group_by(ProgramSlot.class_level_id)
-        )
+            .group_by(ProgramSlot.class_level_id),
+        ):
+            for key, n in (await db.execute(stmt)).all():
+                usage[key] = usage.get(key, 0) + n
+        return usage
     else:
         return {}
     return {key: n for key, n in (await db.execute(stmt)).all()}
@@ -284,13 +291,30 @@ async def _build_slots(db, slots, current: list[ProgramSlot] = ()) -> list[Progr
     return [ProgramSlot(**s.model_dump()) for s in slots]
 
 
+async def _program_levels(db, level_ids, slots, current_ids: set) -> list[ClassLevel]:
+    """The classes a program takes. New picks must be active, like slots;
+    a slot reserved for one class must be for a class the program takes."""
+    unique = list(dict.fromkeys(level_ids))
+    await _check_slot_refs(db, ClassLevel, set(unique), current_ids, "level kelas")
+    levels = (
+        await db.execute(select(ClassLevel).where(ClassLevel.id.in_(unique)))
+    ).scalars().all() if unique else []
+    taken = {lv.id for lv in levels}
+    if any(s.class_level_id and s.class_level_id not in taken for s in slots):
+        raise _invalid("Slot untuk satu level harus memakai level yang ikut program ini")
+    by_id = {lv.id: lv for lv in levels}
+    return [by_id[i] for i in unique]
+
+
 async def create_program(db: AsyncSession, payload) -> Program:
     name = payload.name.strip()
     await _assert_name_free(db, Program, name)
     slots = await _build_slots(db, payload.slots)
+    levels = await _program_levels(db, payload.level_ids, payload.slots, set())
     row = Program(order_index=await _next_order(db, Program))
-    _apply(row, payload, set(payload.model_fields_set) | {"name"}, skip=("slots",))
+    _apply(row, payload, set(payload.model_fields_set) | {"name"}, skip=("slots", "level_ids"))
     row.slots = slots
+    row.levels = levels
     db.add(row)
     await _commit(db, Program, name)
     return await _reload(db, Program, row.id)
@@ -304,9 +328,19 @@ async def update_program(db: AsyncSession, row_id: uuid.UUID, payload) -> Progra
     slots = (
         await _build_slots(db, payload.slots, row.slots) if payload.slots is not None else None
     )
-    _apply(row, payload, fields, skip=("slots",))
+    # Either side may change; the pair is checked as it will be saved.
+    levels = None
+    if payload.level_ids is not None or payload.slots is not None:
+        current = {lv.id for lv in row.levels}
+        level_ids = payload.level_ids if payload.level_ids is not None else list(current)
+        levels = await _program_levels(
+            db, level_ids, payload.slots if payload.slots is not None else row.slots, current
+        )
+    _apply(row, payload, fields, skip=("slots", "level_ids"))
     if slots is not None:
         row.slots = slots
+    if payload.level_ids is not None:
+        row.levels = levels
     await _commit(db, Program, row.name)
     return await _reload(db, Program, row_id)
 
