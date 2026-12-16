@@ -329,11 +329,13 @@ async def update_program(db: AsyncSession, row_id: uuid.UUID, payload) -> Progra
         await _build_slots(db, payload.slots, row.slots) if payload.slots is not None else None
     )
     # Either side may change; the pair is checked as it will be saved.
-    current = {lv.id for lv in row.levels}
-    level_ids = payload.level_ids if payload.level_ids is not None else list(current)
-    levels = await _program_levels(
-        db, level_ids, payload.slots if payload.slots is not None else row.slots, current
-    )
+    levels = None
+    if payload.level_ids is not None or payload.slots is not None:
+        current = {lv.id for lv in row.levels}
+        level_ids = payload.level_ids if payload.level_ids is not None else list(current)
+        levels = await _program_levels(
+            db, level_ids, payload.slots if payload.slots is not None else row.slots, current
+        )
     _apply(row, payload, fields, skip=("slots", "level_ids"))
     if slots is not None:
         row.slots = slots
