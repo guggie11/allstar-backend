@@ -363,6 +363,42 @@ async def test_bad_slots_are_refused(async_client, test_db, actor, slot):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ref", ["venue_id", "class_level_id"])
+async def test_switched_off_venue_or_level_cannot_be_picked_but_kept(async_client, test_db, actor, ref):
+    """A slot must not point at something no picker shows any more, but a
+    program that already used it can still be saved unchanged."""
+    d = await _seeded(test_db)
+    headers, _ = await actor()
+    target = d["venue"]["Lucky Square Lt. 5"] if ref == "venue_id" else d["level"]["Swift"]
+    slot = {"weekday": 1, "start_time": "16:00", "end_time": "18:00", ref: str(target.id)}
+
+    res = await async_client.post(f"{API}/programs", json={"name": _name(), "slots": [slot]}, headers=headers)
+    assert res.status_code == 201, res.text
+    pid = res.json()["data"]["id"]
+
+    path = "venues" if ref == "venue_id" else "class-levels"
+    res = await async_client.patch(f"{API}/{path}/{target.id}", json={"is_active": False}, headers=headers)
+    assert res.status_code == 200, res.text
+
+    # New program: refused.
+    res = await async_client.post(f"{API}/programs", json={"name": _name(), "slots": [slot]}, headers=headers)
+    assert res.status_code == 422
+    assert "nonaktif" in res.text
+
+    # Existing program saved as it is (plus one more slot on the same day): fine.
+    res = await async_client.patch(
+        f"{API}/programs/{pid}",
+        json={"slots": [slot, {**slot, "weekday": 3}]},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+
+    # Leave the shared seed as found.
+    await async_client.delete(f"{API}/programs/{pid}", headers=headers)
+    await async_client.patch(f"{API}/{path}/{target.id}", json={"is_active": True}, headers=headers)
+
+
+@pytest.mark.asyncio
 async def test_unknown_program_kind_is_refused(async_client, test_db, actor):
     await _seeded(test_db)
     headers, _ = await actor()

@@ -73,6 +73,10 @@ PROGRAMS = [
 ]
 
 
+# Every top-level table of the domain: "fresh install" means all are empty.
+# Link tables (class_level_disciplines, training_program_slots) are left out
+# because they cannot hold rows without a parent listed here. A new
+# top-level training table must be added, or the seed may run over it.
 TABLES = (TrainingDiscipline, TrainingTier, Venue, ClassLevel, Program)
 
 

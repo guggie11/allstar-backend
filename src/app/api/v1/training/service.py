@@ -247,19 +247,40 @@ async def update_level(db: AsyncSession, row_id: uuid.UUID, payload) -> ClassLev
 # ── Programs ───────────────────────────────────────────────────────────────
 
 
-async def _build_slots(db, slots) -> list[ProgramSlot]:
-    venue_ids = {s.venue_id for s in slots if s.venue_id}
-    level_ids = {s.class_level_id for s in slots if s.class_level_id}
-    if venue_ids:
-        n = (await db.execute(select(func.count()).where(Venue.id.in_(venue_ids)))).scalar_one()
-        if n != len(venue_ids):
-            raise _invalid("Ada tempat yang tidak ditemukan")
-    if level_ids:
-        n = (
-            await db.execute(select(func.count()).where(ClassLevel.id.in_(level_ids)))
-        ).scalar_one()
-        if n != len(level_ids):
-            raise _invalid("Ada level kelas yang tidak ditemukan")
+async def _check_slot_refs(db, model, ids: set, kept: set, noun: str) -> None:
+    """Every id must exist; a new one must also be active.
+
+    ``kept`` are the ids the program already points at. A program that still
+    uses a venue or class level switched off later can be saved unchanged,
+    but nobody can pick a switched-off one for a new slot (it would be a
+    schedule that no picker shows).
+    """
+    if not ids:
+        return
+    found = dict(
+        (await db.execute(select(model.id, model.is_active).where(model.id.in_(ids)))).all()
+    )
+    if len(found) != len(ids):
+        raise _invalid(f"Ada {noun} yang tidak ditemukan")
+    if any(not found[i] and i not in kept for i in ids):
+        raise _invalid(f"Ada {noun} yang sudah nonaktif. Aktifkan dulu atau pilih yang lain.")
+
+
+async def _build_slots(db, slots, current: list[ProgramSlot] = ()) -> list[ProgramSlot]:
+    await _check_slot_refs(
+        db,
+        Venue,
+        {s.venue_id for s in slots if s.venue_id},
+        {s.venue_id for s in current if s.venue_id},
+        "tempat",
+    )
+    await _check_slot_refs(
+        db,
+        ClassLevel,
+        {s.class_level_id for s in slots if s.class_level_id},
+        {s.class_level_id for s in current if s.class_level_id},
+        "level kelas",
+    )
     return [ProgramSlot(**s.model_dump()) for s in slots]
 
 
@@ -280,7 +301,9 @@ async def update_program(db: AsyncSession, row_id: uuid.UUID, payload) -> Progra
     fields = set(payload.model_fields_set)
     if payload.name is not None and payload.name.strip().lower() != row.name.lower():
         await _assert_name_free(db, Program, payload.name.strip(), exclude=row.id)
-    slots = await _build_slots(db, payload.slots) if payload.slots is not None else None
+    slots = (
+        await _build_slots(db, payload.slots, row.slots) if payload.slots is not None else None
+    )
     _apply(row, payload, fields, skip=("slots",))
     if slots is not None:
         row.slots = slots
