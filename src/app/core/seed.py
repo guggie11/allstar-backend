@@ -354,8 +354,10 @@ SEED_MENUS = [
     {"label": "Kurikulum", "path": "/curriculum", "icon": "BookOpen",
      "parent": None, "order_index": 3, "required_permission": "curriculum.read"},
     # Management only: coaches keep /curriculum, which reads the same categories.
-    {"label": "Master data", "path": "/master-data", "icon": "Database",
+    {"label": "Kelola pelatihan", "path": "/training", "icon": "CalendarDays",
      "parent": None, "order_index": 4, "required_permission": "training.read"},
+    {"label": "Master data", "path": "/master-data", "icon": "Database",
+     "parent": None, "order_index": 5, "required_permission": "training.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",

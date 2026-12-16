@@ -108,7 +108,7 @@ async def test_seed_is_idempotent(test_db):
         for m in (TrainingDiscipline, TrainingTier, Venue, ClassLevel, Program, ProgramSlot)
     ]
     assert counts == again
-    assert counts[:5] == [4, 3, 2, 5, 5]
+    assert counts[:5] == [4, 3, 2, 5, 6]
 
 
 @pytest.mark.asyncio
@@ -117,13 +117,14 @@ async def test_seed_never_resurrects_a_deleted_program(test_db):
     d = await _seeded(test_db)
     gone = d["program"]["Street Rolling"]
     snapshot = {c.key: getattr(gone, c.key) for c in Program.__table__.columns}
+    takes = list(gone.levels)
     await test_db.execute(delete(Program).where(Program.id == gone.id))
     await test_db.commit()
     try:
         await seed_training(test_db)
         assert "Street Rolling" not in (await _seeded(test_db))["program"]
     finally:
-        test_db.add(Program(**snapshot))
+        test_db.add(Program(**snapshot, levels=takes))
         await test_db.commit()
 
 
@@ -254,7 +255,8 @@ async def test_class_level_lists_tier_disciplines_and_usage(async_client, test_d
     sirius = next(r for r in rows if r["name"] == "Sirius")
     assert sirius["tier_id"] == str(d["tier"]["Mahir"].id)
     assert len(sirius["discipline_ids"]) == 3
-    assert sirius["used"] == 2  # two weekend slots
+    # Five programs take it, two weekend slots are reserved for it.
+    assert sirius["used"] == 7
 
 
 @pytest.mark.asyncio
@@ -317,6 +319,7 @@ async def test_program_slots_are_created_and_replaced(async_client, test_db, act
     venue = str(d["venue"]["Lucky Square Lt. 5"].id)
     body = {
         "name": _name("Sore"), "kind": "regular",
+        "level_ids": [str(d["level"]["Swift"].id)],
         "slots": [
             {"weekday": 2, "start_time": "19:00", "end_time": "21:00", "venue_id": venue},
             {"weekday": 4, "start_time": "16:00", "end_time": "18:00", "venue_id": venue,
@@ -371,8 +374,11 @@ async def test_switched_off_venue_or_level_cannot_be_picked_but_kept(async_clien
     headers, _ = await actor()
     target = d["venue"]["Lucky Square Lt. 5"] if ref == "venue_id" else d["level"]["Swift"]
     slot = {"weekday": 1, "start_time": "16:00", "end_time": "18:00", ref: str(target.id)}
+    takes = [str(d["level"]["Swift"].id)] if ref == "class_level_id" else []
 
-    res = await async_client.post(f"{API}/programs", json={"name": _name(), "slots": [slot]}, headers=headers)
+    res = await async_client.post(
+        f"{API}/programs", json={"name": _name(), "level_ids": takes, "slots": [slot]}, headers=headers
+    )
     assert res.status_code == 201, res.text
     pid = res.json()["data"]["id"]
 
@@ -381,7 +387,9 @@ async def test_switched_off_venue_or_level_cannot_be_picked_but_kept(async_clien
     assert res.status_code == 200, res.text
 
     # New program: refused.
-    res = await async_client.post(f"{API}/programs", json={"name": _name(), "slots": [slot]}, headers=headers)
+    res = await async_client.post(
+        f"{API}/programs", json={"name": _name(), "level_ids": takes, "slots": [slot]}, headers=headers
+    )
     assert res.status_code == 422
     assert "nonaktif" in res.text
 
@@ -399,6 +407,76 @@ async def test_switched_off_venue_or_level_cannot_be_picked_but_kept(async_clien
 
 
 @pytest.mark.asyncio
+async def test_seed_sets_move_up_requirements_and_who_joins_which_program(test_db):
+    d = await _seeded(test_db)
+    swift, c3 = d["level"]["Swift"], d["level"]["Canopus 3"]
+    assert (swift.promo_attendance_pct, swift.promo_material_pct, swift.promo_min_months) == (75, 100, 3)
+    assert (c3.promo_attendance_pct, c3.promo_min_months, c3.promo_exam) == (85, 6, True)
+    progs = {p.name: {lv.name for lv in p.levels} for p in (await test_db.execute(select(Program))).scalars()}
+    assert progs["Fun Holiday"] == {"Swift"}
+    assert "Swift" not in progs["Street Rolling"]
+    assert len(progs["Latihan bersama semua level"]) == 5
+
+
+@pytest.mark.asyncio
+async def test_move_up_requirements_are_edited_and_bounded(async_client, test_db, actor):
+    d = await _seeded(test_db)
+    headers, _ = await actor()
+    lid = d["level"]["Canopus 2"].id
+    res = await async_client.patch(
+        f"{API}/class-levels/{lid}",
+        json={"promo_attendance_pct": 90, "promo_min_months": 5, "promo_exam": False},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()["data"]
+    assert (body["promo_attendance_pct"], body["promo_material_pct"], body["promo_min_months"], body["promo_exam"]) == (
+        90, 100, 5, False,
+    )
+    res = await async_client.patch(f"{API}/class-levels/{lid}", json={"promo_attendance_pct": 101}, headers=headers)
+    assert res.status_code == 422
+    await async_client.patch(
+        f"{API}/class-levels/{lid}",
+        json={"promo_attendance_pct": 80, "promo_min_months": 4, "promo_exam": True},
+        headers=headers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_program_levels_are_saved_and_slots_must_fit_them(async_client, test_db, actor):
+    d = await _seeded(test_db)
+    headers, _ = await actor()
+    swift, c1 = str(d["level"]["Swift"].id), str(d["level"]["Canopus 1"].id)
+    slot = {"weekday": 1, "start_time": "16:00", "end_time": "18:00", "class_level_id": c1}
+
+    # A slot for a class the program does not take is refused.
+    res = await async_client.post(
+        f"{API}/programs", json={"name": _name(), "level_ids": [swift], "slots": [slot]}, headers=headers
+    )
+    assert res.status_code == 422
+    assert "ikut program" in res.text
+
+    res = await async_client.post(
+        f"{API}/programs", json={"name": _name(), "level_ids": [swift, c1], "slots": [slot]}, headers=headers
+    )
+    assert res.status_code == 201, res.text
+    pid = res.json()["data"]["id"]
+    assert set(res.json()["data"]["level_ids"]) == {swift, c1}
+
+    # Dropping the class its slot is for is refused; dropping the other is fine.
+    res = await async_client.patch(f"{API}/programs/{pid}", json={"level_ids": [swift]}, headers=headers)
+    assert res.status_code == 422
+    res = await async_client.patch(f"{API}/programs/{pid}", json={"level_ids": [c1]}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["level_ids"] == [c1]
+
+    # A class a program takes counts as used, so it cannot be deleted.
+    res = await async_client.delete(f"{API}/class-levels/{c1}", headers=headers)
+    assert res.status_code == 409
+    await async_client.delete(f"{API}/programs/{pid}", headers=headers)
+
+
+@pytest.mark.asyncio
 async def test_unknown_program_kind_is_refused(async_client, test_db, actor):
     await _seeded(test_db)
     headers, _ = await actor()
@@ -412,7 +490,7 @@ async def test_seed_fills_every_slot_in_one_go(test_db):
     classes that were not there yet."""
     await _seeded(test_db)
     slots = (await test_db.execute(select(func.count()).select_from(ProgramSlot))).scalar_one()
-    assert slots == 12
+    assert slots == 13
 
 
 @pytest.mark.asyncio
