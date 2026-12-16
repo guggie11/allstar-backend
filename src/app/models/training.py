@@ -1,0 +1,170 @@
+"""Training reference data (PRD v1.4, F-31 and F-13b).
+
+Two kinds of level live here. A *tier* (Pemula, Menengah, Mahir) is what a
+curriculum material is pitched at; a *class level* (Swift, Canopus 1, ...)
+is the group an athlete trains in, and always sits under one tier. That
+link is how the training planner knows which materials fit a class.
+
+Names are unique per table ignoring case, enforced by a unique index on
+lower(name) so two requests racing each other cannot both win.
+Rows that something points at are switched off rather than deleted: the
+foreign keys are RESTRICT, so the database refuses the delete.
+"""
+import uuid
+from datetime import time
+
+from sqlalchemy import (
+    Boolean,
+    ForeignKey,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    Time,
+    Uuid,
+    func,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.models.base import Base, TimestampMixin
+
+PROGRAM_KINDS = ("regular", "private", "seasonal", "event")
+
+
+def _unique_name(table: str) -> Index:
+    return Index(f"uq_{table}_name", func.lower(text("name")), unique=True)
+
+
+class _Reference:
+    """Columns every reference table shares."""
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    order_index: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+
+
+class TrainingDiscipline(_Reference, Base, TimestampMixin):
+    """Beginner, Classic Slalom, Speed Slalom, Battle Slide."""
+
+    __tablename__ = "training_disciplines"
+    __table_args__ = (_unique_name("training_disciplines"),)
+
+    color: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
+
+class TrainingTier(_Reference, Base, TimestampMixin):
+    """Pemula, Menengah, Mahir: the level a material is pitched at."""
+
+    __tablename__ = "training_tiers"
+    __table_args__ = (_unique_name("training_tiers"),)
+
+    color: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
+
+class Venue(_Reference, Base, TimestampMixin):
+    __tablename__ = "training_venues"
+    __table_args__ = (_unique_name("training_venues"),)
+
+    address: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
+class ClassLevelDiscipline(Base):
+    __tablename__ = "class_level_disciplines"
+
+    class_level_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("class_levels.id", ondelete="CASCADE"), primary_key=True
+    )
+    # RESTRICT: a discipline a class still teaches cannot be deleted.
+    discipline_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("training_disciplines.id", ondelete="RESTRICT"),
+        primary_key=True,
+        index=True,
+    )
+
+
+class ClassLevel(_Reference, Base, TimestampMixin):
+    """A class an athlete trains in (Swift, Canopus 1, ...).
+
+    L1..L5 is not stored: it is the position in the tier-then-order list, so
+    reordering cannot leave two classes both claiming "L2".
+    """
+
+    __tablename__ = "class_levels"
+    __table_args__ = (_unique_name("class_levels"),)
+
+    tier_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("training_tiers.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    capacity: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # SET NULL: removing a user must not take their classes with them.
+    head_coach_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    disciplines: Mapped[list["TrainingDiscipline"]] = relationship(
+        secondary="class_level_disciplines", lazy="selectin", order_by="TrainingDiscipline.order_index"
+    )
+    head_coach = relationship("User", lazy="selectin")
+
+
+class Program(_Reference, Base, TimestampMixin):
+    """A package athletes sign up for: Reguler Weekend, Private, ..."""
+
+    __tablename__ = "training_programs"
+    __table_args__ = (_unique_name("training_programs"),)
+
+    kind: Mapped[str] = mapped_column(
+        String(20), default="regular", server_default="regular", nullable=False
+    )
+
+    slots: Mapped[list["ProgramSlot"]] = relationship(
+        back_populates="program",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="(ProgramSlot.weekday, ProgramSlot.start_time)",
+    )
+
+
+class ProgramSlot(Base, TimestampMixin):
+    """One weekly time a program meets. The planner turns these into the
+    sessions of a month, so they are structured, not free text."""
+
+    __tablename__ = "training_program_slots"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    program_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("training_programs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # 0 = Senin ... 6 = Minggu (Python's date.weekday()).
+    weekday: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    start_time: Mapped[time] = mapped_column(Time, nullable=False)
+    end_time: Mapped[time] = mapped_column(Time, nullable=False)
+    venue_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("training_venues.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    # NULL = every class level in the program.
+    class_level_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("class_levels.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+
+    program: Mapped["Program"] = relationship(back_populates="slots")

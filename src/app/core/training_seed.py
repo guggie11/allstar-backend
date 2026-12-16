@@ -1,0 +1,131 @@
+"""Starting training reference data (PRD v1.4, design v3).
+
+Each table is filled once, while it is empty; after that the club owns it.
+Coaches are not seeded: they are real people the club assigns itself.
+"""
+import logging
+import uuid
+from datetime import time
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.training import (
+    ClassLevel,
+    Program,
+    ProgramSlot,
+    TrainingDiscipline,
+    TrainingTier,
+    Venue,
+)
+
+logger = logging.getLogger(__name__)
+
+DISCIPLINES = [
+    ("Beginner", "#2e9e6b", "Dasar untuk atlet baru sebelum memilih disiplin"),
+    ("Classic Slalom", "#5b87a8", "Rangkaian trik di antara cone, dinilai teknik & gaya"),
+    ("Speed Slalom", "#1b1c1e", "Slalom satu kaki secepat mungkin, dinilai waktu"),
+    ("Battle Slide", "#d8452a", "Kompetisi teknik slide / pengereman"),
+]
+
+TIERS = [
+    ("Pemula", "#2e9e6b", "Beginner · pengenalan & keselamatan"),
+    ("Menengah", "#5b87a8", "Elite · pembinaan teknik & slalom"),
+    ("Mahir", "#d8452a", "Pro · atlet senior & persiapan lomba"),
+]
+
+# name, tier, capacity, disciplines, description
+CLASS_LEVELS = [
+    ("Swift", "Pemula", 20, ["Beginner"],
+     "Kelas dasar untuk pemula: keseimbangan, meluncur, dan berhenti dengan aman."),
+    ("Canopus 1", "Menengah", 8, ["Classic Slalom"],
+     "Tahap awal Elite, mulai masuk Classic Slalom."),
+    ("Canopus 2", "Menengah", 8, ["Classic Slalom", "Speed Slalom"],
+     "Classic Slalom lanjutan dan pengenalan Speed Slalom."),
+    ("Canopus 3", "Menengah", 8, ["Speed Slalom"],
+     "Fokus Speed Slalom menuju level Pro."),
+    ("Sirius", "Mahir", 20, ["Classic Slalom", "Speed Slalom", "Battle Slide"],
+     "Level puncak: semua disiplin dan persiapan lomba."),
+]
+
+VENUES = [
+    ("Lucky Square Lt. 5", "Bandung", "Kelas weekday & weekend"),
+    ("Parkir P2 Trans Studio Mall", "Bandung", "Latihan bersama setiap Rabu"),
+]
+
+LUCKY = "Lucky Square Lt. 5"
+OTHER_LEVELS = ["Canopus 1", "Canopus 2", "Canopus 3", "Sirius"]
+
+# name, kind, description, slots: (weekday 0=Senin, start, end, venue, level or None=all)
+PROGRAMS = [
+    ("Reguler Weekday", "regular", "Latihan rutin hari kerja", [
+        (0, time(16), time(18), LUCKY, None),
+        (3, time(16), time(18), LUCKY, None),
+    ]),
+    ("Reguler Weekend", "regular", "Swift sampai 12:00, level lain sampai 14:00", [
+        *[(day, time(10), time(12), LUCKY, "Swift") for day in (5, 6)],
+        *[(day, time(10), time(14), LUCKY, lvl) for day in (5, 6) for lvl in OTHER_LEVELS],
+    ]),
+    ("Privat", "private", "Satu atlet, satu coach; jadwal sesuai janji", []),
+    ("Fun Holiday", "seasonal", "Kelas libur sekolah", []),
+    ("Street Rolling", "event", "Rolling bersama di jalan kota", []),
+]
+
+
+TABLES = (TrainingDiscipline, TrainingTier, Venue, ClassLevel, Program)
+
+
+async def seed_training(db: AsyncSession) -> None:
+    """Fill a fresh install, all or nothing.
+
+    One transaction, and only when every table is empty: later tables point
+    at earlier ones, so a worker that saw half of another worker's seed would
+    write programs missing the slots of classes it could not see yet. With a
+    single commit the loser of a race gets a unique violation and leaves the
+    winner's rows alone.
+    """
+    for model in TABLES:
+        if (await db.execute(select(func.count()).select_from(model))).scalar_one():
+            return
+
+    rows: list = []
+    discs = {}
+    for i, (name, color, desc) in enumerate(DISCIPLINES):
+        discs[name] = TrainingDiscipline(name=name, color=color, description=desc, order_index=i)
+        rows.append(discs[name])
+    tier_ids = {}
+    for i, (name, color, desc) in enumerate(TIERS):
+        tier_ids[name] = uuid.uuid4()
+        rows.append(TrainingTier(
+            id=tier_ids[name], name=name, color=color, description=desc, order_index=i))
+    venue_ids = {}
+    for i, (name, address, notes) in enumerate(VENUES):
+        venue_ids[name] = uuid.uuid4()
+        rows.append(Venue(
+            id=venue_ids[name], name=name, address=address, description=notes, order_index=i))
+    level_ids = {}
+    for i, (name, tier, capacity, disc_names, desc) in enumerate(CLASS_LEVELS):
+        level_ids[name] = uuid.uuid4()
+        rows.append(ClassLevel(
+            id=level_ids[name], name=name, tier_id=tier_ids[tier], capacity=capacity,
+            description=desc, order_index=i, disciplines=[discs[d] for d in disc_names]))
+    for i, (name, kind, desc, slots) in enumerate(PROGRAMS):
+        rows.append(Program(
+            name=name, kind=kind, description=desc, order_index=i,
+            slots=[
+                ProgramSlot(
+                    weekday=day, start_time=start, end_time=end,
+                    venue_id=venue_ids[venue],
+                    class_level_id=level_ids[level] if level else None,
+                )
+                for day, start, end, venue, level in slots
+            ],
+        ))
+
+    db.add_all(rows)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        logger.info("training seed: another worker seeded first; keeping its rows (%s)", exc.orig)

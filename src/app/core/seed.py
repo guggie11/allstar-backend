@@ -111,6 +111,16 @@ SEED_PERMISSIONS = [
     {"slug": "curriculum.delete", "name": "Delete from the curriculum", "module": "curriculum",
      "action": "delete", "group": "Curriculum",
      "description": "Remove a curriculum entry that nothing uses.", "is_dangerous": True},
+    # ── Training reference data (PRD v1.4 F-31) ──
+    {"slug": "training.read", "name": "View training data", "module": "training", "action": "read",
+     "group": "Training", "description": "See programs, class levels, tiers, disciplines and venues."},
+    {"slug": "training.create", "name": "Add training data", "module": "training", "action": "create",
+     "group": "Training", "description": "Add programs, class levels, tiers, disciplines and venues."},
+    {"slug": "training.update", "name": "Edit training data", "module": "training", "action": "update",
+     "group": "Training", "description": "Rename, reorder, switch off or restore training data."},
+    {"slug": "training.delete", "name": "Delete training data", "module": "training",
+     "action": "delete", "group": "Training",
+     "description": "Remove training data that nothing uses.", "is_dangerous": True},
 ]
 
 
@@ -128,6 +138,7 @@ MODULE_LABELS = {
     "notifications": "Notifications",
     "category": "Reference Data",
     "curriculum": "Curriculum",
+    "training": "Training",
     "audit": "Audit Log",
     "dashboard": "Dashboard",
     "profile": "Profile",
@@ -136,7 +147,7 @@ MODULE_LABELS = {
 # Order the rows so the resources an admin touches most sit at the top.
 MODULE_ORDER = [
     "users", "roles", "permissions", "menu",
-    "settings", "notifications", "category", "curriculum", "audit", "dashboard", "profile",
+    "settings", "notifications", "category", "curriculum", "training", "audit", "dashboard", "profile",
 ]
 
 
@@ -342,8 +353,9 @@ SEED_MENUS = [
     # 3, not 1: Profile already holds 1 and a tie leaves the order to chance.
     {"label": "Kurikulum", "path": "/curriculum", "icon": "BookOpen",
      "parent": None, "order_index": 3, "required_permission": "curriculum.read"},
-    {"label": "Kategori", "path": "/curriculum/categories", "icon": "FolderTree",
-     "parent": "/curriculum", "order_index": 1, "required_permission": "curriculum.read"},
+    # Management only: coaches keep /curriculum, which reads the same categories.
+    {"label": "Master data", "path": "/master-data", "icon": "Database",
+     "parent": None, "order_index": 4, "required_permission": "training.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",

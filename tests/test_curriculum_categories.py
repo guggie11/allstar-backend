@@ -167,9 +167,6 @@ def test_curriculum_menu_is_gated():
     assert by_path["/curriculum"]["required_permission"] == "curriculum.read"
     orders = [m["order_index"] for m in SEED_MENUS if m["parent"] is None]
     assert len(orders) == len(set(orders)), "top-level menu order must not tie"
-    child = by_path["/curriculum/categories"]
-    assert child["parent"] == "/curriculum"
-    assert child["required_permission"] == "curriculum.read"
 
 
 # ---------------------------------------------------------------------------

@@ -85,6 +85,9 @@ async def create_superadmin(
         from app.core.curriculum_seed import seed_curriculum_categories
 
         await seed_curriculum_categories(db)
+        from app.core.training_seed import seed_training
+
+        await seed_training(db)
         role = (
             await db.execute(select(Role).where(Role.slug == SUPER_ADMIN_SLUG))
         ).scalar_one_or_none()

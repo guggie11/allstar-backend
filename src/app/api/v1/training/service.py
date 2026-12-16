@@ -1,0 +1,296 @@
+"""Training reference data rules (F-31).
+
+The same four rules hold for every table, so they live in one place:
+names are unique ignoring case, order is a non-negative position, a row
+something points at is switched off instead of deleted, and every check
+runs before the row is touched (a check query autoflushes pending changes,
+and a flush that breaks an index leaves the session unusable).
+"""
+import logging
+import uuid
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import is_unique_violation
+from app.core.exceptions import AppException
+from app.models.rbac import Role, UserRole
+from app.models.training import (
+    ClassLevel,
+    ClassLevelDiscipline,
+    Program,
+    ProgramSlot,
+    TrainingDiscipline,
+    TrainingTier,
+    Venue,
+)
+from app.models.user import User
+
+logger = logging.getLogger(__name__)
+
+COACH_ROLE_SLUGS = ("coach", "head-coach")
+
+#: Shown in messages: "Disiplin 'X' sudah ada".
+LABELS = {
+    TrainingDiscipline: "Disiplin",
+    TrainingTier: "Tingkat",
+    Venue: "Tempat",
+    ClassLevel: "Level kelas",
+    Program: "Program",
+}
+
+# Nullable text columns: an explicit null in a PATCH clears them.
+CLEARABLE = ("description", "color", "address", "capacity", "head_coach_id")
+
+
+def _conflict(message: str) -> AppException:
+    return AppException(code="CONFLICT", message=message, status_code=409)
+
+
+def _invalid(message: str) -> AppException:
+    return AppException(code="VALIDATION_ERROR", message=message, status_code=422)
+
+
+async def _usage(db: AsyncSession, model) -> dict[uuid.UUID, int]:
+    """How many rows point at each row of `model`."""
+    if model is TrainingDiscipline:
+        stmt = select(ClassLevelDiscipline.discipline_id, func.count()).group_by(
+            ClassLevelDiscipline.discipline_id
+        )
+    elif model is TrainingTier:
+        stmt = select(ClassLevel.tier_id, func.count()).group_by(ClassLevel.tier_id)
+    elif model is Venue:
+        stmt = (
+            select(ProgramSlot.venue_id, func.count())
+            .where(ProgramSlot.venue_id.is_not(None))
+            .group_by(ProgramSlot.venue_id)
+        )
+    elif model is ClassLevel:
+        stmt = (
+            select(ProgramSlot.class_level_id, func.count())
+            .where(ProgramSlot.class_level_id.is_not(None))
+            .group_by(ProgramSlot.class_level_id)
+        )
+    else:
+        return {}
+    return {key: n for key, n in (await db.execute(stmt)).all()}
+
+
+async def list_rows(db: AsyncSession, model) -> list:
+    rows = (
+        await db.execute(select(model).order_by(model.order_index, model.name))
+    ).scalars().all()
+    usage = await _usage(db, model)
+    for row in rows:
+        row.used = usage.get(row.id, 0)
+    return list(rows)
+
+
+async def get_row(db: AsyncSession, model, row_id: uuid.UUID):
+    row = await db.get(model, row_id)
+    if row is None:
+        raise AppException(
+            code="NOT_FOUND", message=f"{LABELS[model]} tidak ditemukan", status_code=404
+        )
+    return row
+
+
+async def _assert_name_free(db, model, name: str, exclude: uuid.UUID | None = None) -> None:
+    stmt = select(model.id).where(func.lower(model.name) == name.lower())
+    if exclude is not None:
+        stmt = stmt.where(model.id != exclude)
+    if (await db.execute(stmt)).first() is not None:
+        raise _conflict(f"{LABELS[model]} '{name}' sudah ada")
+
+
+async def _next_order(db, model) -> int:
+    top = (await db.execute(select(func.max(model.order_index)))).scalar_one()
+    return 0 if top is None else top + 1
+
+
+async def _commit(db: AsyncSession, model, name: str) -> None:
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        logger.warning("training write refused: %s", exc.orig)
+        if is_unique_violation(exc):
+            raise _conflict(f"{LABELS[model]} '{name}' sudah ada") from None
+        raise _conflict("Data terkait berubah saat menyimpan; muat ulang lalu coba lagi") from None
+
+
+def _apply(row, payload, fields: set[str], skip: tuple[str, ...] = ()) -> None:
+    for name in fields:
+        if name in skip:
+            continue
+        value = getattr(payload, name)
+        if value is None and name not in CLEARABLE:
+            continue  # a null on a required column means "leave it"
+        setattr(row, name, value.strip() if name == "name" else value)
+
+
+async def _reload(db, model, row_id):
+    """Fresh copy with relationships, plus its usage count."""
+    row = await db.get(model, row_id, populate_existing=True)
+    if row is None:
+        raise AppException(code="NOT_FOUND", message=f"{LABELS[model]} tidak ditemukan", status_code=404)
+    row.used = (await _usage(db, model)).get(row.id, 0)
+    return row
+
+
+# ── Plain reference tables: disciplines, tiers, venues ─────────────────────
+
+
+async def create_row(db: AsyncSession, model, payload):
+    name = payload.name.strip()
+    await _assert_name_free(db, model, name)
+    fields = set(payload.model_fields_set) | {"name"}
+    row = model(order_index=await _next_order(db, model))
+    _apply(row, payload, fields)
+    db.add(row)
+    await _commit(db, model, name)
+    return await _reload(db, model, row.id)
+
+
+async def update_row(db: AsyncSession, model, row_id: uuid.UUID, payload):
+    row = await get_row(db, model, row_id)
+    fields = set(payload.model_fields_set)
+    if payload.name is not None and payload.name.strip().lower() != row.name.lower():
+        await _assert_name_free(db, model, payload.name.strip(), exclude=row.id)
+    _apply(row, payload, fields)
+    await _commit(db, model, row.name)
+    return await _reload(db, model, row_id)
+
+
+async def delete_row(db: AsyncSession, model, row_id: uuid.UUID) -> str:
+    row = await get_row(db, model, row_id)
+    label = row.name  # read now: a failed delete expires the instance
+    used = (await _usage(db, model)).get(row_id, 0)
+    if used:
+        raise _conflict(f"'{label}' masih dipakai {used} data. Nonaktifkan saja agar riwayat tetap utuh.")
+    try:
+        await db.delete(row)
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise _conflict(
+            f"'{label}' masih dipakai data lain. Nonaktifkan saja agar riwayat tetap utuh."
+        ) from None
+    return label
+
+
+# ── Class levels ───────────────────────────────────────────────────────────
+
+
+async def list_coaches(db: AsyncSession) -> list[User]:
+    stmt = (
+        select(User)
+        .join(UserRole, UserRole.user_id == User.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(Role.slug.in_(COACH_ROLE_SLUGS), User.deleted_at.is_(None))
+        .distinct()
+        .order_by(User.name)
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
+
+async def _check_level_refs(db, tier_id, coach_id, discipline_ids) -> list[TrainingDiscipline]:
+    if tier_id is not None and await db.get(TrainingTier, tier_id) is None:
+        raise _invalid("Tingkat tidak ditemukan")
+    if coach_id is not None and coach_id not in {u.id for u in await list_coaches(db)}:
+        raise _invalid("Coach utama harus pengguna berperan Pelatih atau Head Coach")
+    if discipline_ids is None:
+        return []
+    unique = list(dict.fromkeys(discipline_ids))
+    found = (
+        await db.execute(select(TrainingDiscipline).where(TrainingDiscipline.id.in_(unique)))
+    ).scalars().all()
+    if len(found) != len(unique):
+        raise _invalid("Ada disiplin yang tidak ditemukan")
+    by_id = {d.id: d for d in found}
+    return [by_id[i] for i in unique]
+
+
+async def create_level(db: AsyncSession, payload) -> ClassLevel:
+    name = payload.name.strip()
+    await _assert_name_free(db, ClassLevel, name)
+    disciplines = await _check_level_refs(
+        db, payload.tier_id, payload.head_coach_id, payload.discipline_ids
+    )
+    row = ClassLevel(order_index=await _next_order(db, ClassLevel))
+    _apply(row, payload, set(payload.model_fields_set) | {"name", "tier_id"}, skip=("discipline_ids",))
+    row.disciplines = disciplines
+    db.add(row)
+    await _commit(db, ClassLevel, name)
+    return await _reload(db, ClassLevel, row.id)
+
+
+async def update_level(db: AsyncSession, row_id: uuid.UUID, payload) -> ClassLevel:
+    row = await get_row(db, ClassLevel, row_id)
+    fields = set(payload.model_fields_set)
+    if payload.name is not None and payload.name.strip().lower() != row.name.lower():
+        await _assert_name_free(db, ClassLevel, payload.name.strip(), exclude=row.id)
+    disciplines = await _check_level_refs(
+        db,
+        payload.tier_id,
+        payload.head_coach_id if "head_coach_id" in fields else None,
+        payload.discipline_ids,
+    )
+    _apply(row, payload, fields, skip=("discipline_ids",))
+    if payload.discipline_ids is not None:
+        row.disciplines = disciplines
+    await _commit(db, ClassLevel, row.name)
+    return await _reload(db, ClassLevel, row_id)
+
+
+# ── Programs ───────────────────────────────────────────────────────────────
+
+
+async def _build_slots(db, slots) -> list[ProgramSlot]:
+    venue_ids = {s.venue_id for s in slots if s.venue_id}
+    level_ids = {s.class_level_id for s in slots if s.class_level_id}
+    if venue_ids:
+        n = (await db.execute(select(func.count()).where(Venue.id.in_(venue_ids)))).scalar_one()
+        if n != len(venue_ids):
+            raise _invalid("Ada tempat yang tidak ditemukan")
+    if level_ids:
+        n = (
+            await db.execute(select(func.count()).where(ClassLevel.id.in_(level_ids)))
+        ).scalar_one()
+        if n != len(level_ids):
+            raise _invalid("Ada level kelas yang tidak ditemukan")
+    return [ProgramSlot(**s.model_dump()) for s in slots]
+
+
+async def create_program(db: AsyncSession, payload) -> Program:
+    name = payload.name.strip()
+    await _assert_name_free(db, Program, name)
+    slots = await _build_slots(db, payload.slots)
+    row = Program(order_index=await _next_order(db, Program))
+    _apply(row, payload, set(payload.model_fields_set) | {"name"}, skip=("slots",))
+    row.slots = slots
+    db.add(row)
+    await _commit(db, Program, name)
+    return await _reload(db, Program, row.id)
+
+
+async def update_program(db: AsyncSession, row_id: uuid.UUID, payload) -> Program:
+    row = await get_row(db, Program, row_id)
+    fields = set(payload.model_fields_set)
+    if payload.name is not None and payload.name.strip().lower() != row.name.lower():
+        await _assert_name_free(db, Program, payload.name.strip(), exclude=row.id)
+    slots = await _build_slots(db, payload.slots) if payload.slots is not None else None
+    _apply(row, payload, fields, skip=("slots",))
+    if slots is not None:
+        row.slots = slots
+    await _commit(db, Program, row.name)
+    return await _reload(db, Program, row_id)
+
+
+def level_out(row: ClassLevel) -> dict:
+    data = {c.key: getattr(row, c.key) for c in ClassLevel.__table__.columns}
+    data["used"] = getattr(row, "used", 0)
+    data["discipline_ids"] = [d.id for d in row.disciplines]
+    data["head_coach"] = row.head_coach
+    return data

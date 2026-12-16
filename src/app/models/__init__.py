@@ -6,6 +6,15 @@ from app.models.menu import Menu, MenuRole
 from app.models.notification import Notification
 from app.models.rbac import Permission, Role, RolePermission, UserRole
 from app.models.token import LoginAttempt, RefreshToken
+from app.models.training import (
+    ClassLevel,
+    ClassLevelDiscipline,
+    Program,
+    ProgramSlot,
+    TrainingDiscipline,
+    TrainingTier,
+    Venue,
+)
 from app.models.user import EmailVerification, PasswordHistory, PasswordReset, User, UserInvitation
 
 __all__ = [
@@ -28,4 +37,11 @@ __all__ = [
     "AppSetting",
     "Notification",
     "CurriculumCategory",
+    "TrainingDiscipline",
+    "TrainingTier",
+    "Venue",
+    "ClassLevel",
+    "ClassLevelDiscipline",
+    "Program",
+    "ProgramSlot",
 ]

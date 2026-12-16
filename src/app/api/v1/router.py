@@ -11,6 +11,7 @@ from app.api.v1.permissions import router as permissions_router
 from app.api.v1.profile import router as profile_router
 from app.api.v1.roles.router import router as roles_router
 from app.api.v1.settings import router as settings_router
+from app.api.v1.training.router import router as training_router
 from app.api.v1.users.router import router as users_router
 
 router = APIRouter()
@@ -18,6 +19,7 @@ router.include_router(auth_router)
 router.include_router(users_router)
 router.include_router(categories_router)
 router.include_router(curriculum_router)
+router.include_router(training_router)
 router.include_router(roles_router)
 router.include_router(permissions_router)
 router.include_router(menus_router)
