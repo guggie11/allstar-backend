@@ -10,7 +10,9 @@ from app.api.v1.auth.email import send_invitation_email
 from app.api.v1.training import coaches, service
 from app.core.audit import audit_after_commit
 from app.core.config import settings
+from app.core.exceptions import AppException
 from app.models.training import ClassLevel, Program, TrainingDiscipline, TrainingTier, Venue
+from app.models.user import User
 from app.schemas.common import SuccessResponse
 from app.schemas.training import (
     CertificationCreate,
@@ -43,7 +45,7 @@ UPDATE = require_permission("training.update")
 DELETE = require_permission("training.delete")
 
 
-async def _audit(db, request, user, action, module, entity_id, refresh=()):
+async def _audit(db, request, user, action, module, entity_id, refresh=(), **values):
     await audit_after_commit(
         db,
         user_id=user.get("sub"),
@@ -52,6 +54,7 @@ async def _audit(db, request, user, action, module, entity_id, refresh=()):
         entity_id=str(entity_id),
         request=request,
         refresh=refresh,
+        **values,
     )
 
 
@@ -225,9 +228,15 @@ async def create_coach_profile(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(CREATE),
 ):
-    coach_id, token = await coaches.create(db, payload)
-    await _audit(db, request, user, "create", "coaches", coach_id)
+    actor = await db.get(User, _actor(user))
+    coach_id, token, linked = await coaches.create(db, payload, actor.name if actor else None)
     coach = await coaches.read(db, coach_id)
+    # Who was made a coach, and whether an account that already existed was linked.
+    await _audit(
+        db, request, user, "create", "coaches", coach_id,
+        new_value={"email": coach["email"], "position": coach["position"],
+                   "account": "linked" if linked else "invited"},
+    )
     invite_sent, invite_link = True, None
     if token is not None:
         try:
@@ -249,8 +258,12 @@ async def update_coach_profile(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(UPDATE),
 ):
-    await coaches.update_coach(db, coach_id, payload, _actor(user))
-    await _audit(db, request, user, "update", "coaches", coach_id)
+    before = await coaches.update_coach(db, coach_id, payload, _actor(user))
+    sent = payload.model_dump(exclude_unset=True, mode="json")
+    await _audit(
+        db, request, user, "update", "coaches", coach_id,
+        old_value={k: v for k, v in before.items() if k in sent}, new_value=sent,
+    )
     return SuccessResponse(data=await coaches.read(db, coach_id))
 
 
@@ -312,8 +325,9 @@ async def set_coach_public_order(
     return SuccessResponse(data=await coaches.list_coaches(db))
 
 
-def _actor(user: dict) -> uuid.UUID | None:
+def _actor(user: dict) -> uuid.UUID:
+    """The caller's id. Fails closed: the self-edit guards depend on it."""
     try:
         return uuid.UUID(str(user.get("sub")))
     except ValueError:
-        return None
+        raise AppException(code="UNAUTHORIZED", message="Sesi tidak valid", status_code=401) from None

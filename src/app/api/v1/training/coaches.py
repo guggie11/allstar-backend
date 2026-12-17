@@ -10,6 +10,9 @@ Rules:
 - A coach who still leads a level cannot be deleted; switch them off instead.
 - Nobody changes their own position or deletes their own profile: a Head
   Coach demoting themselves would lock themselves out of this page.
+- An existing account is only turned into a coach when it holds nothing but
+  the standard and coach roles; an admin account is managed under Users. Its
+  owner is told, in the same transaction.
 """
 import os
 import uuid
@@ -21,13 +24,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException
 from app.models.coach import CoachCertification, CoachProfile
+from app.models.notification import Notification
 from app.models.rbac import Role, UserRole
 from app.models.training import ClassLevel, Program, TrainingDiscipline
 from app.models.user import User, UserInvitation
 
 ROLE_FOR = {"head_coach": "head-coach", "coach": "coach", "assistant": "coach"}
 COACH_ROLES = ("head-coach", "coach")
+#: Roles an existing account may hold and still be linked from this page.
+LINKABLE_ROLES = {"user", *COACH_ROLES}
 INVITE_DAYS = 7
+
+
+POSITION_LABEL = {"head_coach": "Head Coach", "coach": "Coach", "assistant": "Asisten"}
 
 
 def _now() -> datetime:
@@ -145,8 +154,9 @@ async def _refs(db, model, ids: list[uuid.UUID], label: str) -> list:
     return [by_id[i] for i in unique]
 
 
-async def create(db: AsyncSession, payload) -> tuple[uuid.UUID, str | None]:
-    """Returns the profile id and, for a new account, the raw invitation token."""
+async def create(db: AsyncSession, payload, actor_name: str | None = None) -> tuple[uuid.UUID, str | None, bool]:
+    """Returns the profile id, the raw invitation token for a new account, and
+    whether an existing account was linked."""
     email = payload.email.strip().lower()
     user = (
         await db.execute(select(User).where(User.email == email, User.deleted_at.is_(None)))
@@ -167,6 +177,28 @@ async def create(db: AsyncSession, payload) -> tuple[uuid.UUID, str | None]:
         taken = await db.execute(select(CoachProfile.id).where(CoachProfile.user_id == user.id))
         if taken.first() is not None:
             raise _error("CONFLICT", f"{user.name} sudah terdaftar sebagai coach", 409)
+        held = set(
+            (
+                await db.execute(
+                    select(Role.slug).join(UserRole, UserRole.role_id == Role.id)
+                    .where(UserRole.user_id == user.id)
+                )
+            ).scalars()
+        )
+        if held - LINKABLE_ROLES:
+            raise _error(
+                "CONFLICT",
+                "Akun dengan email ini dikelola admin. Jadikan coach lewat menu Users oleh admin.",
+                409,
+            )
+        db.add(Notification(
+            user_id=user.id,
+            title="Anda ditambahkan sebagai coach",
+            message=f"Akun Anda ditambahkan sebagai {POSITION_LABEL[payload.position]}"
+            + (f" oleh {actor_name}" if actor_name else "") + ".",
+            type="info",
+            link="/coaches",
+        ))
 
     row = CoachProfile(
         id=uuid.uuid4(), user_id=user.id, position=payload.position, status=payload.status,
@@ -176,12 +208,15 @@ async def create(db: AsyncSession, payload) -> tuple[uuid.UUID, str | None]:
     db.add(row)
     await _set_role(db, user.id, payload.position)
     await db.commit()
-    return row.id, token
+    return row.id, token, token is None
 
 
-async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id: uuid.UUID | None) -> None:
+async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id: uuid.UUID) -> dict:
+    """Returns the old values of what changed, for the audit log."""
     row = await _get(db, coach_id)
     fields = payload.model_fields_set
+    before = {"position": row.position, "status": row.status, "is_public": row.is_public,
+              "level_ids": [str(i) for i in (await _levels_led(db, [row.user_id])).get(row.user_id, [])]}
 
     if "position" in fields and payload.position and payload.position != row.position:
         if actor_id == row.user_id:
@@ -219,9 +254,10 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
                 update(ClassLevel).where(ClassLevel.id.in_(wanted)).values(head_coach_id=row.user_id)
             )
     await db.commit()
+    return before
 
 
-async def delete_coach(db: AsyncSession, coach_id: uuid.UUID, actor_id: uuid.UUID | None) -> None:
+async def delete_coach(db: AsyncSession, coach_id: uuid.UUID, actor_id: uuid.UUID) -> None:
     row = await _get(db, coach_id)
     if actor_id == row.user_id:
         raise _error("CONFLICT", "Profil coach sendiri tidak bisa dihapus.", 409)

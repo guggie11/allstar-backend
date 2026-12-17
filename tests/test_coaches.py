@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import select
 
-from app.core.seed import SEED_MENUS
+from app.core.seed import SEED_MENUS, seed_role_permissions
 from app.models.coach import CoachProfile
 from app.models.rbac import Role, UserRole
 from app.models.training import ClassLevel
@@ -93,7 +93,11 @@ async def test_an_existing_account_is_linked_once(async_client, test_db, actor, 
 
 @pytest.mark.asyncio
 async def test_changing_position_swaps_the_role_but_not_for_yourself(async_client, test_db, actor):  # noqa: F811
-    headers, me = await actor()
+    # A real Head Coach (only coach roles), so their own account can be linked.
+    await actor()  # seeds roles and permissions
+    await seed_role_permissions(test_db)
+    head = (await test_db.execute(select(Role).where(Role.slug == "head-coach"))).scalar_one()
+    headers, me = await actor(role=head)
     my_email = (await test_db.execute(select(User.email).where(User.id == me.id))).scalar_one()
     coach = await _add(async_client, headers)
     res = await async_client.patch(f"{API}/{coach['id']}", json={"position": "head_coach"}, headers=headers)
@@ -230,3 +234,42 @@ def test_the_menu_sits_between_kelola_pelatihan_and_master_data():
     coach = by_path["/coaches"]
     assert coach["required_permission"] == "training.read"
     assert by_path["/training"]["order_index"] < coach["order_index"] < by_path["/master-data"]["order_index"]
+
+
+@pytest.mark.asyncio
+async def test_an_admin_account_cannot_be_turned_into_a_coach_here(async_client, test_db, actor, create_test_user, create_role, assign_role):  # noqa: F811
+    headers, _ = await actor()
+    email = _email()
+    other = await create_test_user(email=email, password="Str0ng@Pass1")
+    await assign_role(other, await create_role(f"admin-{uuid.uuid4().hex[:6]}"))
+    with patch(SEND, new=AsyncMock()):
+        res = await async_client.post(API, json={"name": "X", "email": email, "position": "head_coach"}, headers=headers)
+    assert res.status_code == 409
+    assert "dikelola admin" in res.json()["error"]["message"]
+    assert not ({"coach", "head-coach"} & await _roles_of(test_db, other.id))
+
+
+@pytest.mark.asyncio
+async def test_linking_an_account_tells_its_owner_and_is_audited(async_client, test_db, actor, create_test_user):  # noqa: F811
+    from app.models.audit import AuditLog
+    from app.models.notification import Notification
+
+    headers, _ = await actor()
+    email = _email()
+    other = await create_test_user(email=email, password="Str0ng@Pass1")
+    with patch(SEND, new=AsyncMock()):
+        res = await async_client.post(API, json={"name": "X", "email": email, "position": "coach"}, headers=headers)
+    assert res.status_code == 201, res.text
+    coach_id = res.json()["data"]["coach"]["id"]
+    note = (await test_db.execute(select(Notification).where(Notification.user_id == other.id))).scalars().all()
+    assert [n.title for n in note] == ["Anda ditambahkan sebagai coach"]
+    assert "sebagai Coach oleh" in note[0].message
+
+    log = (await test_db.execute(
+        select(AuditLog).where(AuditLog.entity_id == coach_id, AuditLog.action == "create"))).scalar_one()
+    assert log.new_value == {"email": email, "position": "coach", "account": "linked"}
+
+    await async_client.patch(f"{API}/{coach_id}", json={"position": "head_coach"}, headers=headers)
+    log = (await test_db.execute(
+        select(AuditLog).where(AuditLog.entity_id == coach_id, AuditLog.action == "update"))).scalar_one()
+    assert (log.old_value, log.new_value) == ({"position": "coach"}, {"position": "head_coach"})
