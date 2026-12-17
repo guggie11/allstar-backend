@@ -16,10 +16,10 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Import all models so Alembic can detect them
-from app.models import Base  # noqa: E402
 from app.models import (  # noqa: E402, F401
-    AuditLog,
     AppSetting,
+    AuditLog,
+    Base,  # noqa: E402
     EmailVerification,
     LoginAttempt,
     Menu,

@@ -42,7 +42,7 @@ async def _actor(async_client, test_db, create_test_user, create_role, assign_ro
 
 
 async def _a_menu(test_db) -> Menu:
-    row = Menu(id=uuid.uuid4(), label="Probe", path="/probe", order_index=99,
+    row = Menu(id=uuid.uuid4(), label="Probe", path=f"/probe-{uuid.uuid4().hex[:8]}", order_index=99,
                is_active=True)
     test_db.add(row)
     await test_db.commit()

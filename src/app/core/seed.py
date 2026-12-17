@@ -1,7 +1,8 @@
 """Seed data: default roles, permissions, menu, and app settings."""
 import uuid
+from contextlib import asynccontextmanager
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -431,3 +432,31 @@ async def seed_menus(db: AsyncSession) -> None:
             ).scalar_one_or_none()
             if found is not None:
                 existing[entry["path"]] = found
+
+
+#: Arbitrary constant naming the boot-time seed in pg_advisory_lock.
+SEED_LOCK_KEY = 0x414C5354  # "ALST"
+
+
+@asynccontextmanager
+async def seed_lock():
+    """Let one worker at a time run the boot-time seed.
+
+    uvicorn starts several workers at once and each seeds on startup. Every
+    seed step checks before inserting, but two workers can both check before
+    either inserts: menus came out doubled and role grants clashed. A Postgres
+    advisory lock, held on its own connection for the whole seed, makes the
+    second worker wait and then find everything in place. Other databases
+    (SQLite in tests) run one process and need no lock.
+    """
+    from app.core.database import engine
+
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    async with engine.connect() as conn:
+        await conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": SEED_LOCK_KEY})
+        try:
+            yield
+        finally:
+            await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": SEED_LOCK_KEY})

@@ -44,3 +44,20 @@ async def test_create_menu_with_roles_is_serialisable(test_db):
     response = menu_to_response(menu)
     assert response.label == "Reports"
     assert [r.slug for r in response.roles] == ["editor"]
+
+
+async def test_a_second_menu_for_the_same_page_is_refused(test_db):
+    from app.core.exceptions import AppException
+
+    kw = dict(icon=None, parent_id=None, order_index=0, is_active=True, role_ids=[])
+    first = await service.create_menu(test_db, label="A", path="/same", **kw)
+    with pytest.raises(AppException) as err:
+        await service.create_menu(test_db, label="B", path="/same", **kw)
+    assert err.value.status_code == 409
+    other = await service.create_menu(test_db, label="C", path="/other", **kw)
+    with pytest.raises(AppException):
+        await service.update_menu(test_db, other.id, label=None, icon=None, path="/same",
+                                  parent_id=None, order_index=None, is_active=None, role_ids=None)
+    # Saving a menu with its own path is fine.
+    await service.update_menu(test_db, first.id, label="A2", icon=None, path="/same",
+                              parent_id=None, order_index=None, is_active=None, role_ids=None)

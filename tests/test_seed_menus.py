@@ -176,3 +176,22 @@ async def test_seed_repairs_an_install_that_only_has_categories(test_db):
     # And the pre-existing row is still there exactly once.
     rows = (await test_db.execute(select(Menu))).scalars().all()
     assert len([m for m in rows if m.path == "/categories"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_page_has_one_menu(test_db):
+    """The database refuses a second menu for the same page (issue #9)."""
+    import uuid as _uuid
+
+    from sqlalchemy.exc import IntegrityError
+
+    path = f"/dup-{_uuid.uuid4().hex[:6]}"
+    test_db.add(Menu(id=_uuid.uuid4(), label="A", path=path))
+    await test_db.commit()
+    test_db.add(Menu(id=_uuid.uuid4(), label="B", path=path))
+    with pytest.raises(IntegrityError):
+        await test_db.commit()
+    await test_db.rollback()
+    # Groups without a page are exempt.
+    test_db.add_all([Menu(id=_uuid.uuid4(), label="G1", path=None), Menu(id=_uuid.uuid4(), label="G2", path=None)])
+    await test_db.commit()

@@ -1,14 +1,22 @@
 """Menu models: Menu, MenuRole."""
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Uuid
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin
 
+# One menu per page: the boot-time seed relies on this to stay single when
+# several workers start at once. Menus without a page (groups) are exempt.
+_PATH_SET = text("path IS NOT NULL AND path <> ''")
+
 
 class Menu(Base, TimestampMixin):
     __tablename__ = "menus"
+    __table_args__ = (
+        Index("uq_menus_path", "path", unique=True,
+              postgresql_where=_PATH_SET, sqlite_where=_PATH_SET),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4

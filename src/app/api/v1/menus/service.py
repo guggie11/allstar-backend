@@ -62,6 +62,17 @@ async def _check_cycle(db: AsyncSession, menu_id: uuid.UUID, new_parent_id: uuid
         current_id = row
 
 
+async def _assert_path_free(db: AsyncSession, path: str | None, exclude: uuid.UUID | None = None) -> None:
+    """One menu per page (unique index uq_menus_path)."""
+    if not path:
+        return
+    query = select(Menu.id).where(Menu.path == path)
+    if exclude is not None:
+        query = query.where(Menu.id != exclude)
+    if (await db.execute(query)).first() is not None:
+        raise AppException(code="MENUS_PATH_TAKEN", message=f"Path {path} sudah dipakai menu lain", status_code=409)
+
+
 async def _invalidate_menu_cache() -> None:
     """Invalidate all menu_user:* cache keys."""
     with contextlib.suppress(Exception):
@@ -117,6 +128,7 @@ async def create_menu(
                 status_code=422,
             )
 
+    await _assert_path_free(db, path)
     menu = Menu(
         label=label,
         icon=icon,
@@ -183,6 +195,8 @@ async def update_menu(
     if icon is not None:
         menu.icon = icon
     if path is not None:
+        if path != menu.path:
+            await _assert_path_free(db, path, exclude=menu.id)
         menu.path = path
     if order_index is not None:
         menu.order_index = order_index

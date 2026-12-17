@@ -26,6 +26,7 @@ async def lifespan(app: FastAPI):
     try:
         from app.core.database import AsyncSessionLocal
         from app.core.seed import (
+            seed_lock,
             seed_menus,
             seed_permissions,
             seed_role_permissions,
@@ -33,7 +34,9 @@ async def lifespan(app: FastAPI):
             seed_settings,
         )
 
-        async with AsyncSessionLocal() as db:
+        # Workers start together; one seeds at a time, the rest then find
+        # everything in place (issues #6, #9).
+        async with seed_lock(), AsyncSessionLocal() as db:
             await seed_permissions(db)
             await seed_roles(db)
             # Must run after both: this is what actually grants rights.
