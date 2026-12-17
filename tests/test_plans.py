@@ -199,6 +199,7 @@ async def test_saving_checks_dates_coaches_and_materials(async_client, test_db, 
     assert (await put(_session_body(s, [str(not_coach.id)]))).status_code == 422
     assert (await put(_session_body(s, [], [{"material_id": str(uuid.uuid4()), "minutes": 10}]))).status_code == 422
     assert (await put({**_session_body(s), "end_time": s["start_time"]})).status_code == 422
+    assert (await put({**_session_body(s), "venue_id": str(uuid.uuid4())})).status_code == 422  # no such venue
     # A session added by hand on another day of the month is fine.
     extra = {**_session_body(s), "date": "2027-05-31"}
     res = await put(extra)
