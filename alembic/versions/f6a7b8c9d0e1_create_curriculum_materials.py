@@ -99,6 +99,25 @@ def upgrade() -> None:
         ["prerequisite_id"],
     )
 
+    # Design v3 colours and icons for the five seeded categories (and the
+    # subcategories that inherited them), only where nobody changed them.
+    for code, old_color, old_icon, color, icon in (
+        ("teknik", "#d8452a", "Footprints", "#1b1c1e", "Footprints"),
+        ("trik", "#7c3aed", "Sparkles", "#5b87a8", "Sparkles"),
+        ("fisik", "#0f766e", "Dumbbell", "#1f7d52", "Zap"),
+        ("pemanasan-pendinginan-pemulihan", "#d97706", "Flame", "#96731a", "Sun"),
+        ("tambahan-pengayaan", "#2563eb", "BookOpen", "#6c6e70", "Plus"),
+    ):
+        params = {"code": code, "oc": old_color, "oi": old_icon, "c": color, "i": icon}
+        op.get_bind().execute(
+            sa.text(
+                "UPDATE curriculum_categories SET color = :c, icon = :i"
+                " WHERE lower(color) = :oc AND icon = :oi AND (code = :code OR parent_id ="
+                " (SELECT id FROM curriculum_categories WHERE code = :code AND parent_id IS NULL))"
+            ),
+            params,
+        )
+
     # The separate Kurikulum page is gone; drop its menu entry and role links.
     op.execute(
         "DELETE FROM menu_roles WHERE menu_id IN (SELECT id FROM menus WHERE path = '/curriculum')"
