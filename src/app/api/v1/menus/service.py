@@ -5,9 +5,11 @@ import contextlib
 import uuid
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.core.redis import redis_client
 from app.models.menu import Menu, MenuRole
@@ -70,7 +72,24 @@ async def _assert_path_free(db: AsyncSession, path: str | None, exclude: uuid.UU
     if exclude is not None:
         query = query.where(Menu.id != exclude)
     if (await db.execute(query)).first() is not None:
-        raise AppException(code="MENUS_PATH_TAKEN", message=f"Path {path} sudah dipakai menu lain", status_code=409)
+        raise _path_taken(path)
+
+
+def _path_taken(path: str) -> AppException:
+    return AppException(code="MENUS_PATH_TAKEN", message=f"Path {path} sudah dipakai menu lain", status_code=409)
+
+
+@contextlib.asynccontextmanager
+async def _path_race(db: AsyncSession, path: str | None):
+    """Two admins saving the same path at once both pass _assert_path_free;
+    the unique index stops the second. Answer it as the 409 it is."""
+    try:
+        yield
+    except IntegrityError as exc:
+        await db.rollback()
+        if path and is_unique_violation(exc):
+            raise _path_taken(path) from None
+        raise
 
 
 async def _invalidate_menu_cache() -> None:
@@ -138,16 +157,17 @@ async def create_menu(
         is_active=is_active,
         required_permission=required_permission,
     )
-    db.add(menu)
-    await db.flush()
+    async with _path_race(db, path):
+        db.add(menu)
+        await db.flush()
 
-    # Assign roles
-    if role_ids:
-        for role_id in role_ids:
-            menu_role = MenuRole(menu_id=menu.id, role_id=role_id)
-            db.add(menu_role)
+        # Assign roles
+        if role_ids:
+            for role_id in role_ids:
+                menu_role = MenuRole(menu_id=menu.id, role_id=role_id)
+                db.add(menu_role)
 
-    await db.commit()
+        await db.commit()
     await _invalidate_menu_cache()
     # Re-query eagerly: db.refresh() does not reload selectinload relations,
     # so serialising the stale instance triggers lazy IO (MissingGreenlet).
@@ -213,7 +233,8 @@ async def update_menu(
         for role_id in role_ids:
             db.add(MenuRole(menu_id=menu_id, role_id=role_id))
 
-    await db.commit()
+    async with _path_race(db, path):
+        await db.commit()
     await _invalidate_menu_cache()
     return await _get_menu_or_404(db, menu_id)
 

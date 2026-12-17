@@ -1,4 +1,5 @@
 """Seed data: default roles, permissions, menu, and app settings."""
+import asyncio
 import uuid
 from contextlib import asynccontextmanager
 
@@ -439,7 +440,7 @@ SEED_LOCK_KEY = 0x414C5354  # "ALST"
 
 
 @asynccontextmanager
-async def seed_lock():
+async def seed_lock(timeout: float = 60.0):
     """Let one worker at a time run the boot-time seed.
 
     uvicorn starts several workers at once and each seeds on startup. Every
@@ -455,7 +456,13 @@ async def seed_lock():
         yield
         return
     async with engine.connect() as conn:
-        await conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": SEED_LOCK_KEY})
+        # Bounded wait: a stuck seeder must not hang every other worker's
+        # startup. Giving up raises, and the caller logs "seeding skipped".
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not (await conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": SEED_LOCK_KEY})).scalar():
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError(f"another worker held the seed lock for over {timeout:g}s")
+            await asyncio.sleep(0.5)
         try:
             yield
         finally:
