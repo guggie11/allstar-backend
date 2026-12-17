@@ -1,6 +1,7 @@
 """Models package — import all models so Alembic can detect them."""
 from app.models.audit import AppSetting, AuditLog
 from app.models.base import Base, TimestampMixin
+from app.models.coach import CoachCertification, CoachDiscipline, CoachProfile, CoachProgram
 from app.models.curriculum import (
     CurriculumCategory,
     CurriculumMaterial,
@@ -27,6 +28,10 @@ from app.models.user import EmailVerification, PasswordHistory, PasswordReset, U
 __all__ = [
     "Base",
     "TimestampMixin",
+    "CoachProfile",
+    "CoachDiscipline",
+    "CoachProgram",
+    "CoachCertification",
     "User",
     "EmailVerification",
     "PasswordReset",

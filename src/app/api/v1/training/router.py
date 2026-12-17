@@ -1,30 +1,40 @@
 """Training reference data API (PRD v1.4, F-31)."""
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_permission
-from app.api.v1.training import service
+from app.api.v1.auth.email import send_invitation_email
+from app.api.v1.training import coaches, service
 from app.core.audit import audit_after_commit
+from app.core.config import settings
 from app.models.training import ClassLevel, Program, TrainingDiscipline, TrainingTier, Venue
 from app.schemas.common import SuccessResponse
 from app.schemas.training import (
+    CertificationCreate,
     ClassLevelCreate,
     ClassLevelResponse,
     ClassLevelUpdate,
+    CoachCreate,
+    CoachCreated,
+    CoachProfileResponse,
     CoachRef,
+    CoachUpdate,
     ColoredCreate,
     ColoredResponse,
     ColoredUpdate,
     ProgramCreate,
     ProgramResponse,
     ProgramUpdate,
+    PublicOrder,
     VenueCreate,
     VenueResponse,
     VenueUpdate,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/training", tags=["training"])
 
 READ = require_permission("training.read")
@@ -198,3 +208,112 @@ async def delete_program(
     await service.delete_row(db, Program, row_id)
     await _audit(db, request, user, "delete", "programs", row_id)
     return SuccessResponse(data={"deleted": True})
+
+
+# ── Coaches (design v3, board 10) ──────────────────────────────────────────
+
+
+@router.get("/coach-profiles", response_model=SuccessResponse[list[CoachProfileResponse]])
+async def list_coach_profiles(db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
+    return SuccessResponse(data=await coaches.list_coaches(db))
+
+
+@router.post("/coach-profiles", response_model=SuccessResponse[CoachCreated], status_code=201)
+async def create_coach_profile(
+    payload: CoachCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(CREATE),
+):
+    coach_id, token = await coaches.create(db, payload)
+    await _audit(db, request, user, "create", "coaches", coach_id)
+    coach = await coaches.read(db, coach_id)
+    invite_sent, invite_link = True, None
+    if token is not None:
+        try:
+            await send_invitation_email(coach["email"], token)
+        except Exception:  # noqa: BLE001 - mail failure must not undo the coach
+            logger.warning("coach invitation email to %s not sent", coach["email"], exc_info=True)
+            invite_sent = False
+            invite_link = f"{settings.FRONTEND_URL}/accept-invitation?token={token}"
+    return SuccessResponse(
+        data={"coach": coach, "invite_sent": invite_sent, "invite_link": invite_link}
+    )
+
+
+@router.patch("/coach-profiles/{coach_id}", response_model=SuccessResponse[CoachProfileResponse])
+async def update_coach_profile(
+    coach_id: uuid.UUID,
+    payload: CoachUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(UPDATE),
+):
+    await coaches.update_coach(db, coach_id, payload, _actor(user))
+    await _audit(db, request, user, "update", "coaches", coach_id)
+    return SuccessResponse(data=await coaches.read(db, coach_id))
+
+
+@router.delete("/coach-profiles/{coach_id}", response_model=SuccessResponse[dict])
+async def delete_coach_profile(
+    coach_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(DELETE),
+):
+    await coaches.delete_coach(db, coach_id, _actor(user))
+    await _audit(db, request, user, "delete", "coaches", coach_id)
+    return SuccessResponse(data={"deleted": True})
+
+
+@router.post(
+    "/coach-profiles/{coach_id}/certifications",
+    response_model=SuccessResponse[CoachProfileResponse],
+    status_code=201,
+)
+async def add_coach_certification(
+    coach_id: uuid.UUID,
+    payload: CertificationCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(UPDATE),
+):
+    await coaches.add_certification(db, coach_id, payload)
+    await _audit(db, request, user, "update", "coaches", coach_id)
+    return SuccessResponse(data=await coaches.read(db, coach_id))
+
+
+@router.delete(
+    "/coach-profiles/{coach_id}/certifications/{cert_id}",
+    response_model=SuccessResponse[CoachProfileResponse],
+)
+async def delete_coach_certification(
+    coach_id: uuid.UUID,
+    cert_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(UPDATE),
+):
+    await coaches.delete_certification(db, coach_id, cert_id)
+    await _audit(db, request, user, "update", "coaches", coach_id)
+    return SuccessResponse(data=await coaches.read(db, coach_id))
+
+
+@router.put("/coach-profiles/public-order", response_model=SuccessResponse[list[CoachProfileResponse]])
+async def set_coach_public_order(
+    payload: PublicOrder,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(UPDATE),
+):
+    """Order of the coaches shown on the landing page, all at once."""
+    await coaches.set_public_order(db, payload.coach_ids)
+    await _audit(db, request, user, "update", "coaches", "public-order")
+    return SuccessResponse(data=await coaches.list_coaches(db))
+
+
+def _actor(user: dict) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(user.get("sub")))
+    except ValueError:
+        return None

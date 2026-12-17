@@ -1,0 +1,232 @@
+"""Manajemen coach (design v3, board 10)."""
+import uuid
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from sqlalchemy import select
+
+from app.core.seed import SEED_MENUS
+from app.models.coach import CoachProfile
+from app.models.rbac import Role, UserRole
+from app.models.training import ClassLevel
+from app.models.user import User, UserInvitation
+from tests.test_training import _seeded, actor  # noqa: F401  (fixture)
+
+API = "/api/v1/training/coach-profiles"
+SEND = "app.api.v1.training.router.send_invitation_email"
+
+
+def _email():
+    return f"coach-{uuid.uuid4().hex[:8]}@example.com"
+
+
+async def _roles_of(test_db, user_id):
+    rows = await test_db.execute(
+        select(Role.slug).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user_id)
+    )
+    return set(rows.scalars())
+
+
+async def _add(async_client, headers, **extra):
+    body = {"name": f"Coach {uuid.uuid4().hex[:4]}", "email": _email(), **extra}
+    with patch(SEND, new=AsyncMock()):
+        res = await async_client.post(API, json=body, headers=headers)
+    assert res.status_code == 201, res.text
+    return res.json()["data"]["coach"]
+
+
+@pytest.mark.asyncio
+async def test_adding_a_coach_creates_an_invited_account_with_the_matching_role(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    email = _email()
+    sent = AsyncMock()
+    with patch(SEND, new=sent):
+        res = await async_client.post(
+            API,
+            json={"name": "Rina", "email": email.upper(), "position": "head_coach", "phone": "0812",
+                  "specialization": "Speed Slalom", "bio": "Pembina atlet Pro"},
+            headers=headers,
+        )
+    assert res.status_code == 201, res.text
+    data = res.json()["data"]
+    coach = data["coach"]
+    assert (coach["name"], coach["email"], coach["position"], coach["status"]) == ("Rina", email, "head_coach", "active")
+    assert coach["account_status"] == "pending" and coach["is_public"] is False
+    assert data["invite_sent"] is True and data["invite_link"] is None
+    sent.assert_awaited_once()
+    assert sent.await_args.args[0] == email
+
+    user = (await test_db.execute(select(User).where(User.email == email))).scalar_one()
+    assert await _roles_of(test_db, user.id) >= {"head-coach"}
+    assert "coach" not in await _roles_of(test_db, user.id)
+    assert (await test_db.execute(select(UserInvitation).where(UserInvitation.user_id == user.id))).first()
+
+
+@pytest.mark.asyncio
+async def test_without_a_mail_server_the_invite_link_is_returned_once(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    with patch(SEND, new=AsyncMock(side_effect=OSError("no smtp"))):
+        res = await async_client.post(API, json={"name": "Budi", "email": _email()}, headers=headers)
+    assert res.status_code == 201, res.text
+    data = res.json()["data"]
+    assert data["invite_sent"] is False
+    assert "/accept-invitation?token=" in data["invite_link"]
+    assert data["coach"]["position"] == "coach"
+
+
+@pytest.mark.asyncio
+async def test_an_existing_account_is_linked_once(async_client, test_db, actor, create_test_user):  # noqa: F811
+    headers, _ = await actor()
+    email = _email()
+    user = await create_test_user(email=email, password="Str0ng@Pass1")
+    with patch(SEND, new=AsyncMock()) as sent:
+        res = await async_client.post(API, json={"name": "X", "email": email, "position": "assistant"}, headers=headers)
+        assert res.status_code == 201, res.text
+        sent.assert_not_awaited()  # an account that exists already has a login
+    assert res.json()["data"]["coach"]["user_id"] == str(user.id)
+    assert "coach" in await _roles_of(test_db, user.id)
+
+    with patch(SEND, new=AsyncMock()):
+        again = await async_client.post(API, json={"name": "X", "email": email}, headers=headers)
+    assert again.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_changing_position_swaps_the_role_but_not_for_yourself(async_client, test_db, actor):  # noqa: F811
+    headers, me = await actor()
+    my_email = (await test_db.execute(select(User.email).where(User.id == me.id))).scalar_one()
+    coach = await _add(async_client, headers)
+    res = await async_client.patch(f"{API}/{coach['id']}", json={"position": "head_coach"}, headers=headers)
+    assert res.status_code == 200, res.text
+    roles = await _roles_of(test_db, uuid.UUID(coach["user_id"]))
+    assert "head-coach" in roles and "coach" not in roles
+
+    with patch(SEND, new=AsyncMock()):
+        mine = (await async_client.post(API, json={"name": "Me", "email": my_email, "position": "head_coach"},
+                                        headers=headers)).json()["data"]["coach"]
+    res = await async_client.patch(f"{API}/{mine['id']}", json={"position": "coach"}, headers=headers)
+    assert res.status_code == 409
+    # Other fields of your own profile are fine.
+    res = await async_client.patch(f"{API}/{mine['id']}", json={"phone": "0899"}, headers=headers)
+    assert res.status_code == 200 and res.json()["data"]["phone"] == "0899"
+
+
+@pytest.mark.asyncio
+async def test_one_level_one_lead_coach(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    d = await _seeded(test_db)
+    swift, sirius = d["level"]["Swift"].id, d["level"]["Sirius"].id
+    a = await _add(async_client, headers)
+    b = await _add(async_client, headers)
+
+    res = await async_client.patch(f"{API}/{a['id']}", json={"level_ids": [str(swift), str(sirius)]}, headers=headers)
+    assert sorted(res.json()["data"]["level_ids"]) == sorted([str(swift), str(sirius)])
+
+    # Giving Swift to B takes it from A.
+    res = await async_client.patch(f"{API}/{b['id']}", json={"level_ids": [str(swift)]}, headers=headers)
+    assert res.json()["data"]["level_ids"] == [str(swift)]
+    listed = {c["id"]: c for c in (await async_client.get(API, headers=headers)).json()["data"]}
+    assert listed[a["id"]]["level_ids"] == [str(sirius)]
+
+    # Dropping a level leaves it without a lead coach.
+    await async_client.patch(f"{API}/{a['id']}", json={"level_ids": []}, headers=headers)
+    test_db.expire_all()
+    assert (await test_db.get(ClassLevel, sirius)).head_coach_id is None
+    # Put the shared seed back for other tests.
+    await async_client.patch(f"{API}/{b['id']}", json={"level_ids": []}, headers=headers)
+
+
+@pytest.mark.asyncio
+async def test_a_coach_who_leads_a_level_cannot_be_deleted(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    d = await _seeded(test_db)
+    level = d["level"]["Canopus 3"].id
+    coach = await _add(async_client, headers)
+    await async_client.patch(f"{API}/{coach['id']}", json={"level_ids": [str(level)]}, headers=headers)
+
+    res = await async_client.delete(f"{API}/{coach['id']}", headers=headers)
+    assert res.status_code == 409
+
+    await async_client.patch(f"{API}/{coach['id']}", json={"level_ids": []}, headers=headers)
+    res = await async_client.delete(f"{API}/{coach['id']}", headers=headers)
+    assert res.status_code == 200, res.text
+    # The account stays, without the coach role.
+    assert await test_db.get(User, uuid.UUID(coach["user_id"])) is not None
+    assert not ({"coach", "head-coach"} & await _roles_of(test_db, uuid.UUID(coach["user_id"])))
+    assert (await test_db.execute(select(CoachProfile).where(CoachProfile.id == uuid.UUID(coach["id"])))).first() is None
+
+
+@pytest.mark.asyncio
+async def test_profile_fields_disciplines_programs_and_certificates(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    d = await _seeded(test_db)
+    disc = d["disc"]["Speed Slalom"].id
+    prog = next(iter(d["program"].values())).id
+    coach = await _add(async_client, headers)
+    res = await async_client.patch(
+        f"{API}/{coach['id']}",
+        json={"status": "leave", "experience": "6 tahun melatih", "discipline_ids": [str(disc)],
+              "program_ids": [str(prog)], "name": "Nama Baru"},
+        headers=headers,
+    )
+    data = res.json()["data"]
+    assert (data["status"], data["experience"], data["name"]) == ("leave", "6 tahun melatih", "Nama Baru")
+    assert data["discipline_ids"] == [str(disc)] and data["program_ids"] == [str(prog)]
+
+    res = await async_client.post(f"{API}/{coach['id']}/certifications",
+                                  json={"name": "Lisensi pelatih", "valid_until": "2027-12-31"}, headers=headers)
+    assert res.status_code == 201, res.text
+    cert = res.json()["data"]["certifications"][0]
+    assert (cert["name"], cert["valid_until"]) == ("Lisensi pelatih", "2027-12-31")
+    res = await async_client.delete(f"{API}/{coach['id']}/certifications/{cert['id']}", headers=headers)
+    assert res.json()["data"]["certifications"] == []
+
+    res = await async_client.patch(f"{API}/{coach['id']}", json={"discipline_ids": [str(uuid.uuid4())]}, headers=headers)
+    assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_public_order(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    # Start from no public coaches so the order covers exactly ours.
+    for c in (await async_client.get(API, headers=headers)).json()["data"]:
+        if c["is_public"]:
+            await async_client.patch(f"{API}/{c['id']}", json={"is_public": False}, headers=headers)
+    a = await _add(async_client, headers)
+    b = await _add(async_client, headers)
+    for c in (a, b):
+        await async_client.patch(f"{API}/{c['id']}", json={"is_public": True}, headers=headers)
+    listed = {c["id"]: c for c in (await async_client.get(API, headers=headers)).json()["data"]}
+    assert listed[a["id"]]["public_order"] < listed[b["id"]]["public_order"]
+
+    res = await async_client.put(f"{API}/public-order", json={"coach_ids": [b["id"], a["id"]]}, headers=headers)
+    assert res.status_code == 200, res.text
+    order = {c["id"]: c["public_order"] for c in res.json()["data"]}
+    assert (order[b["id"]], order[a["id"]]) == (1, 2)
+
+    # Leaving one out is refused: the order must name every public coach.
+    res = await async_client.put(f"{API}/public-order", json={"coach_ids": [a["id"]]}, headers=headers)
+    assert res.status_code == 422
+
+    res = await async_client.patch(f"{API}/{a['id']}", json={"is_public": False}, headers=headers)
+    assert res.json()["data"]["public_order"] == 0
+    for c in (a, b):
+        await async_client.patch(f"{API}/{c['id']}", json={"is_public": False}, headers=headers)
+
+
+@pytest.mark.asyncio
+async def test_reading_needs_training_read_and_changing_needs_more(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor(["dashboard.read"])
+    assert (await async_client.get(API, headers=headers)).status_code == 403
+    headers, _ = await actor(["training.read"])
+    assert (await async_client.get(API, headers=headers)).status_code == 200
+    with patch(SEND, new=AsyncMock()):
+        res = await async_client.post(API, json={"name": "X", "email": _email()}, headers=headers)
+    assert res.status_code == 403
+
+
+def test_the_menu_sits_between_kelola_pelatihan_and_master_data():
+    by_path = {m["path"]: m for m in SEED_MENUS}
+    coach = by_path["/coaches"]
+    assert coach["required_permission"] == "training.read"
+    assert by_path["/training"]["order_index"] < coach["order_index"] < by_path["/master-data"]["order_index"]

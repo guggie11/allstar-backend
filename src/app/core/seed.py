@@ -359,8 +359,10 @@ SEED_MENUS = [
     # The curriculum lives inside Kelola pelatihan; there is no separate page.
     {"label": "Kelola pelatihan", "path": "/training", "icon": "CalendarDays",
      "parent": None, "order_index": 4, "required_permission": "training.read"},
-    {"label": "Master data", "path": "/master-data", "icon": "Database",
+    {"label": "Manajemen coach", "path": "/coaches", "icon": "UserCog",
      "parent": None, "order_index": 5, "required_permission": "training.read"},
+    {"label": "Master data", "path": "/master-data", "icon": "Database",
+     "parent": None, "order_index": 6, "required_permission": "training.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",
