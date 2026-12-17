@@ -23,7 +23,19 @@ def slugify(value: str) -> str:
 # Colours and icons follow design v3 (board 07/08); subcategories follow the
 # club's curriculum workbook (kurikulum_inline_skate_lengkap, Detail Materi).
 # (name, measurement, required) per subcategory; None = inherit the category.
+# Listed in session order: warm-up first, then technique, tricks, fitness.
 CURRICULUM_CATEGORIES = [
+    {
+        "name": "Pemanasan, Pendinginan & Pemulihan", "color": "#96731a", "icon": "Sun",
+        "measurement": "none", "required": False,
+        "children": [
+            ("Raise", None, None),
+            ("Activate & Mobilise", None, None),
+            ("Potentiate", None, None),
+            ("Pendinginan aktif", None, None),
+            ("Fleksibilitas pemulihan", None, None),
+        ],
+    },
     {
         "name": "Teknik", "color": "#1b1c1e", "icon": "Footprints",
         "measurement": "rubric", "required": True,
@@ -66,17 +78,6 @@ CURRICULUM_CATEGORIES = [
             ("Bilateral & asimetri", None, None),
             ("Pemulihan & kesiapan", None, None),
             ("Asesmen & monitoring", None, None),
-        ],
-    },
-    {
-        "name": "Pemanasan, Pendinginan & Pemulihan", "color": "#96731a", "icon": "Sun",
-        "measurement": "none", "required": False,
-        "children": [
-            ("Raise", None, None),
-            ("Activate & Mobilise", None, None),
-            ("Potentiate", None, None),
-            ("Pendinginan aktif", None, None),
-            ("Fleksibilitas pemulihan", None, None),
         ],
     },
     {
