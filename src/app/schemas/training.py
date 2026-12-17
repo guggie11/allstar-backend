@@ -1,9 +1,9 @@
 """Training reference data schemas (F-31)."""
 import uuid
-from datetime import datetime, time
+from datetime import date, datetime, time
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 HEX_COLOR = r"^#[0-9a-fA-F]{6}$"
 ProgramKind = Literal["regular", "private", "seasonal", "event"]
@@ -153,3 +153,84 @@ class ProgramUpdate(_Write):
     level_ids: list[uuid.UUID] | None = Field(default=None, max_length=100)
     #: Omitted = untouched; a list replaces every slot.
     slots: list[SlotIn] | None = Field(default=None, max_length=30)
+
+
+# ── Coaches (design v3, board 10) ──────────────────────────────────────────
+
+CoachPosition = Literal["head_coach", "coach", "assistant"]
+CoachStatus = Literal["active", "leave", "inactive"]
+
+
+class CertificationResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    valid_until: date | None = None
+
+    model_config = {"from_attributes": True}
+
+
+class CertificationCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    valid_until: date | None = None
+
+
+class CoachProfileResponse(BaseModel):
+    id: uuid.UUID
+    user_id: uuid.UUID
+    name: str
+    email: str
+    avatar: str | None = None
+    #: Account state: "pending" until the invitation is accepted.
+    account_status: str
+    position: CoachPosition
+    status: CoachStatus
+    specialization: str | None = None
+    phone: str | None = None
+    experience: str | None = None
+    bio: str | None = None
+    joined_year: int | None = None
+    is_public: bool
+    public_order: int
+    discipline_ids: list[uuid.UUID]
+    program_ids: list[uuid.UUID]
+    #: Class levels this coach leads (class_levels.head_coach_id).
+    level_ids: list[uuid.UUID]
+    certifications: list[CertificationResponse]
+
+
+class _CoachFields(BaseModel):
+    position: CoachPosition | None = None
+    status: CoachStatus | None = None
+    specialization: str | None = Field(default=None, max_length=200)
+    phone: str | None = Field(default=None, max_length=30)
+    experience: str | None = Field(default=None, max_length=100)
+    bio: str | None = Field(default=None, max_length=2000)
+    joined_year: int | None = Field(default=None, ge=1990, le=2100)
+
+
+class CoachCreate(_CoachFields):
+    name: str = Field(min_length=1, max_length=100)
+    email: EmailStr
+    position: CoachPosition = "coach"
+    status: CoachStatus = "active"
+
+
+class CoachUpdate(_CoachFields):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    is_public: bool | None = None
+    discipline_ids: list[uuid.UUID] | None = None
+    program_ids: list[uuid.UUID] | None = None
+    #: The full set this coach should lead; a level led by someone else moves here.
+    level_ids: list[uuid.UUID] | None = None
+
+
+class CoachCreated(BaseModel):
+    coach: CoachProfileResponse
+    #: False when the invitation email could not be sent (no mail server).
+    invite_sent: bool
+    #: Shown once, only when the email was not sent, so it can be passed on by hand.
+    invite_link: str | None = None
+
+
+class PublicOrder(BaseModel):
+    coach_ids: list[uuid.UUID]
