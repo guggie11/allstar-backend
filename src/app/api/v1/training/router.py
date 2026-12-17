@@ -1,13 +1,14 @@
 """Training reference data API (PRD v1.4, F-31)."""
 import logging
 import uuid
+from datetime import date
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_permission
 from app.api.v1.auth.email import send_invitation_email
-from app.api.v1.training import coaches, service
+from app.api.v1.training import coaches, plans, service
 from app.core.audit import audit_after_commit
 from app.core.config import settings
 from app.core.exceptions import AppException
@@ -27,10 +28,15 @@ from app.schemas.training import (
     ColoredCreate,
     ColoredResponse,
     ColoredUpdate,
+    PlanCreate,
+    PlanOut,
+    PlanSave,
+    PlanSummary,
     ProgramCreate,
     ProgramResponse,
     ProgramUpdate,
     PublicOrder,
+    SlotSession,
     VenueCreate,
     VenueResponse,
     VenueUpdate,
@@ -331,3 +337,71 @@ def _actor(user: dict) -> uuid.UUID:
         return uuid.UUID(str(user.get("sub")))
     except ValueError:
         raise AppException(code="UNAUTHORIZED", message="Sesi tidak valid", status_code=401) from None
+
+
+# ── Pelatihan studio (F-33) ────────────────────────────────────────────────
+
+
+@router.get("/plans", response_model=SuccessResponse[list[PlanSummary]])
+async def list_plans(
+    month: date | None = None, db: AsyncSession = Depends(get_db), _: dict = Depends(READ)
+):
+    return SuccessResponse(data=await plans.list_plans(db, month))
+
+
+@router.get("/plans/preview", response_model=SuccessResponse[list[SlotSession]])
+async def preview_plan(
+    class_level_id: uuid.UUID,
+    program_id: uuid.UUID,
+    month: date,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(READ),
+):
+    """The sessions a new plan would get, before it is created."""
+    return SuccessResponse(data=await plans.preview(db, class_level_id, program_id, month))
+
+
+@router.post("/plans", response_model=SuccessResponse[PlanOut], status_code=201)
+async def create_plan(
+    payload: PlanCreate, request: Request, db: AsyncSession = Depends(get_db), user: dict = Depends(CREATE)
+):
+    plan_id = await plans.create_plan(db, payload, _actor(user))
+    await _audit(db, request, user, "create", "plans", plan_id)
+    return SuccessResponse(data=await plans.get_plan(db, plan_id))
+
+
+@router.get("/plans/{plan_id}", response_model=SuccessResponse[PlanOut])
+async def get_plan(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
+    return SuccessResponse(data=await plans.get_plan(db, plan_id))
+
+
+@router.put("/plans/{plan_id}", response_model=SuccessResponse[PlanOut])
+async def save_plan(
+    plan_id: uuid.UUID,
+    payload: PlanSave,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(UPDATE),
+):
+    """Autosave: the whole plan, sessions replaced."""
+    await plans.save_plan(db, plan_id, payload, _actor(user))
+    await _audit(db, request, user, "update", "plans", plan_id)
+    return SuccessResponse(data=await plans.get_plan(db, plan_id))
+
+
+@router.post("/plans/{plan_id}/publish", response_model=SuccessResponse[PlanOut])
+async def publish_plan(
+    plan_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE)
+):
+    await plans.publish_plan(db, plan_id, _actor(user))
+    await _audit(db, request, user, "publish", "plans", plan_id)
+    return SuccessResponse(data=await plans.get_plan(db, plan_id))
+
+
+@router.delete("/plans/{plan_id}", response_model=SuccessResponse[dict])
+async def delete_plan(
+    plan_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), user: dict = Depends(DELETE)
+):
+    await plans.delete_plan(db, plan_id)
+    await _audit(db, request, user, "delete", "plans", plan_id)
+    return SuccessResponse(data={"deleted": True})
