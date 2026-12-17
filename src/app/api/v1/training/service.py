@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
+from app.models.curriculum import CurriculumMaterial, MaterialDiscipline
 from app.models.rbac import Role, UserRole
 from app.models.training import (
     ClassLevel,
@@ -55,12 +56,27 @@ def _invalid(message: str) -> AppException:
 
 async def _usage(db: AsyncSession, model) -> dict[uuid.UUID, int]:
     """How many rows point at each row of `model`."""
-    if model is TrainingDiscipline:
-        stmt = select(ClassLevelDiscipline.discipline_id, func.count()).group_by(
-            ClassLevelDiscipline.discipline_id
-        )
-    elif model is TrainingTier:
-        stmt = select(ClassLevel.tier_id, func.count()).group_by(ClassLevel.tier_id)
+    if model in (TrainingDiscipline, TrainingTier):
+        # Class levels and curriculum materials both point at these.
+        if model is TrainingDiscipline:
+            stmts = (
+                select(ClassLevelDiscipline.discipline_id, func.count()).group_by(
+                    ClassLevelDiscipline.discipline_id
+                ),
+                select(MaterialDiscipline.discipline_id, func.count()).group_by(
+                    MaterialDiscipline.discipline_id
+                ),
+            )
+        else:
+            stmts = (
+                select(ClassLevel.tier_id, func.count()).group_by(ClassLevel.tier_id),
+                select(CurriculumMaterial.tier_id, func.count()).group_by(CurriculumMaterial.tier_id),
+            )
+        usage: dict[uuid.UUID, int] = {}
+        for stmt in stmts:
+            for key, n in (await db.execute(stmt)).all():
+                usage[key] = usage.get(key, 0) + n
+        return usage
     elif model is Venue:
         stmt = (
             select(ProgramSlot.venue_id, func.count())

@@ -20,10 +20,11 @@ def slugify(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
 
 
+# Colours and icons follow design v3 (board 07/08).
 # (name, measurement, required) per subcategory; None = inherit the category.
 CURRICULUM_CATEGORIES = [
     {
-        "name": "Teknik", "color": "#d8452a", "icon": "Footprints",
+        "name": "Teknik", "color": "#1b1c1e", "icon": "Footprints",
         "measurement": "rubric", "required": True,
         "children": [
             ("Posisi & keseimbangan", None, None),
@@ -40,12 +41,12 @@ CURRICULUM_CATEGORIES = [
         ],
     },
     {
-        "name": "Trik", "color": "#7c3aed", "icon": "Sparkles",
+        "name": "Trik", "color": "#5b87a8", "icon": "Sparkles",
         "measurement": "rubric_count", "required": True,
         "children": [("Slalom cone", None, None), ("Lompatan", None, None), ("Sliding", None, None)],
     },
     {
-        "name": "Fisik", "color": "#0f766e", "icon": "Dumbbell",
+        "name": "Fisik", "color": "#1f7d52", "icon": "Zap",
         "measurement": "numeric", "required": True,
         "children": [
             ("Kekuatan", None, None),
@@ -58,7 +59,7 @@ CURRICULUM_CATEGORIES = [
         ],
     },
     {
-        "name": "Pemanasan, Pendinginan & Pemulihan", "color": "#d97706", "icon": "Flame",
+        "name": "Pemanasan, Pendinginan & Pemulihan", "color": "#96731a", "icon": "Sun",
         "measurement": "none", "required": False,
         "children": [
             ("Pemanasan dinamis", None, None),
@@ -68,7 +69,7 @@ CURRICULUM_CATEGORIES = [
         ],
     },
     {
-        "name": "Tambahan / Pengayaan", "color": "#2563eb", "icon": "BookOpen",
+        "name": "Tambahan / Pengayaan", "color": "#6c6e70", "icon": "Plus",
         "measurement": "none", "required": False,
         "children": [
             ("Perawatan perlengkapan", None, None),

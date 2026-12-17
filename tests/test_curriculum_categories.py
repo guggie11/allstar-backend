@@ -162,9 +162,11 @@ async def test_head_coach_manages_and_coach_only_reads(test_db):
     assert "users.read" not in head and "roles.update" not in head
 
 
-def test_curriculum_menu_is_gated():
+def test_curriculum_has_no_menu_of_its_own():
+    """The curriculum lives inside Kelola pelatihan (/training)."""
     by_path = {m["path"]: m for m in SEED_MENUS}
-    assert by_path["/curriculum"]["required_permission"] == "curriculum.read"
+    assert "/curriculum" not in by_path
+    assert by_path["/training"]["required_permission"] == "training.read"
     orders = [m["order_index"] for m in SEED_MENUS if m["parent"] is None]
     assert len(orders) == len(set(orders)), "top-level menu order must not tie"
 
