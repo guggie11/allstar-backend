@@ -93,6 +93,7 @@ class MaterialResponse(BaseModel):
     sources: str | None = None
     video_note: str | None = None
     prerequisite_note: str | None = None
+    unlock_note: str | None = None
     order_index: int
     is_active: bool
     discipline_ids: list[uuid.UUID] = []
@@ -122,6 +123,7 @@ class _MaterialFields(BaseModel):
     sources: str | None = Field(default=None, max_length=200)
     video_note: str | None = Field(default=None, max_length=300)
     prerequisite_note: str | None = Field(default=None, max_length=300)
+    unlock_note: str | None = Field(default=None, max_length=300)
     discipline_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
     prerequisite_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
     order_index: int | None = Field(default=None, ge=0)

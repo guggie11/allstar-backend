@@ -58,8 +58,23 @@ DISCIPLINES = [
 MATERIAL_FIELDS = (
     "name", "modality", "age_group", "measurement", "required", "is_active", "objective",
     "steps", "mistakes", "rubric", "risk", "protective_gear", "equipment", "dose",
-    "video_note", "prerequisite_note", "sources", "safety_notes",
+    "video_note", "prerequisite_note", "unlock_note", "sources", "safety_notes",
 )
+
+
+def _too_long(item: dict) -> list[str]:
+    """Fields longer than their column, named per material code.
+
+    Checked before anything is written, so a revised workbook fails with the
+    codes to fix instead of a raw database error halfway through.
+    """
+    columns = CurriculumMaterial.__table__.c
+    problems = []
+    for key in ("code", "name", *MATERIAL_FIELDS):
+        value, limit = item.get(key), getattr(columns[key].type, "length", None)
+        if isinstance(value, str) and limit and len(value) > limit:
+            problems.append(f"{item.get('code')}: {key} {len(value)} karakter, batas {limit}")
+    return problems
 
 
 def _slug(value: str) -> str:
@@ -160,6 +175,9 @@ async def _references(db: AsyncSession, refs: list[dict], report: Report) -> Non
 
 async def import_curriculum(db: AsyncSession, data: dict) -> Report:
     report = Report()
+    problems = [p for item in data["materials"] for p in _too_long(item)]
+    if problems:
+        raise SystemExit("Isian terlalu panjang:\n  " + "\n  ".join(problems))
     discs = await _disciplines(db, report)
     subs = await _subcategories(db, data["subcategories"], report)
     await _references(db, data.get("references", []), report)

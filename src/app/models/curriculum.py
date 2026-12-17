@@ -181,6 +181,8 @@ class CurriculumMaterial(Base, TimestampMixin):
     video_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
     #: Readiness that is not another material ("mampu berhenti dengan andal").
     prerequisite_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    #: What a material leads to that is not another material ("Simulasi lomba").
+    unlock_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
     order_index: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )

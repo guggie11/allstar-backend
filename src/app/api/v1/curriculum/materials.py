@@ -167,7 +167,7 @@ async def _reload(db, material_id: uuid.UUID) -> CurriculumMaterial:
 _PLAIN = (
     "measurement", "objective", "steps", "rubric", "risk", "protective_gear",
     "equipment", "dose", "video_url", "order_index", "is_active",
-    "code", "modality", "age_group", "safety_notes", "sources", "video_note", "prerequisite_note",
+    "code", "modality", "age_group", "safety_notes", "sources", "video_note", "prerequisite_note", "unlock_note",
 )
 
 

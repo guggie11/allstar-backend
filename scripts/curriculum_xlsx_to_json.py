@@ -15,9 +15,8 @@ import re
 import sys
 from collections import OrderedDict
 
-import openpyxl
-
 CODE = re.compile(r"\b[A-Z]{2,3}-\d{2}\b")
+RANGE = re.compile(rf"({CODE.pattern})\s+sampai\s+({CODE.pattern})")
 AGE = re.compile(r"usia\s+(\d+\s*[–-]\s*\d+|\d+\+)", re.IGNORECASE)
 
 #: World Skate discipline names used by the workbook. "Inline Speed" is its
@@ -62,7 +61,32 @@ def sheet_rows(ws):
     return [dict(zip(head, r, strict=False)) for r in rows[1:]]
 
 
+def parse_unlocks(raw: str, known: set[str], code: str = "?") -> tuple[list[str], str | None]:
+    """Split "Membuka materi" into material codes and the rest as text.
+
+    "CD-05 sampai CD-09" is a range and means every code in between.
+    """
+    unlocks: list[str] = []
+    for a, b in RANGE.findall(raw):
+        prefix, lo, hi = a[:3], int(a[3:]), int(b[3:])
+        if prefix != b[:3] or lo > hi:
+            raise SystemExit(f"{code}: rentang tidak sah {a} sampai {b}")
+        span = [f"{prefix}{n:02d}" for n in range(lo, hi + 1)]
+        missing = [c for c in span if c not in known]
+        if missing:
+            raise SystemExit(f"{code}: rentang {a} sampai {b} memuat kode tak dikenal {missing}")
+        unlocks += span
+    rest = RANGE.sub("", raw)
+    unlocks += [c for c in CODE.findall(rest) if c not in unlocks]
+    leftover = re.sub(rf"{CODE.pattern}\s*,?\s*((dan|serta)\s+)?", "", rest).strip(" ,;.")
+    note = leftover if leftover and leftover.lower() != "tidak ada" else None
+    return unlocks, note
+
+
 def main(src: str, dst: str) -> None:
+    import openpyxl  # only needed to read the workbook
+
+
     wb = openpyxl.load_workbook(src, data_only=True)
     notes: list[str] = []
     materials = []
@@ -162,13 +186,17 @@ def main(src: str, dst: str) -> None:
             "video_note": text(row["Video referensi"]),
             "prerequisites": prereqs,
             "prerequisite_note": prerequisite_note,
-            "unlocks": CODE.findall(text(row["Membuka materi"]) or ""),
+            "unlocks_raw": text(row["Membuka materi"]) or "",
             # Either-or prerequisites: never linked, even when the other side
             # lists this material under "Membuka materi".
             "optional_prerequisites": sorted(optional),
             "sources": text(row["Sumber"]),
             "safety_notes": text(row["Catatan keselamatan"]),
         })
+
+    known = {m["code"] for m in materials}
+    for m in materials:
+        m["unlocks"], m["unlock_note"] = parse_unlocks(m.pop("unlocks_raw"), known, m["code"])
 
     references = [
         {

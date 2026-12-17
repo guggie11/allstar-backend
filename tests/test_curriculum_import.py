@@ -72,7 +72,7 @@ async def test_subcategories_and_materials_follow_the_workbook(test_db, sandbox)
             _material(f"A{tag[:3]}-01", c, "Baru A", "Pemula",
                       disciplines=["General Inline Skating", "Freestyle Slides"], age_group="6–9"),
             _material(f"A{tag[:3]}-02", c, "Baru B", "Menengah", prerequisites=[f"A{tag[:3]}-01"],
-                      prerequisite_note="Mampu berhenti"),
+                      prerequisite_note="Mampu berhenti", unlock_note="Simulasi lomba"),
         ],
     }
     report = await import_curriculum(test_db, data)
@@ -95,7 +95,7 @@ async def test_subcategories_and_materials_follow_the_workbook(test_db, sandbox)
     assert (first.age_group, first.modality, first.video_note, first.sources) == ("6–9", "skates", "Rekam dari samping", "S1")
     assert first.mistakes == [{"mistake": "Lutut lurus", "cue": "Tekuk"}]
     assert [p.id for p in second.prerequisites] == [first.id]
-    assert second.prerequisite_note == "Mampu berhenti"
+    assert (second.prerequisite_note, second.unlock_note) == ("Mampu berhenti", "Simulasi lomba")
     ref = (await test_db.execute(
         select(CurriculumReference).where(CurriculumReference.code == f"Z{tag[:3]}"))).scalar_one()
     assert ref.title == "Buku"
@@ -181,3 +181,14 @@ async def test_disciplines_become_the_world_skate_names(test_db, sandbox):
     assert {"General Inline Skating", "Classic Freestyle Slalom", "Speed Slalom",
             "Inline Speed Skating", "Freestyle Slides"} <= names
     assert "Battle Slide" not in names
+
+
+@pytest.mark.asyncio
+async def test_a_too_long_field_is_refused_before_anything_is_written(test_db, sandbox):
+    top, tag = sandbox
+    c = top.name
+    item = _material(f"D{tag[:3]}-01", c, "Panjang", "Pemula", unlock_note="x" * 301)
+    with pytest.raises(SystemExit, match=f"D{tag[:3]}-01: unlock_note 301 karakter, batas 300"):
+        await import_curriculum(test_db, {"subcategories": {c: ["Panjang"]}, "materials": [item]})
+    await test_db.rollback()
+    assert "Panjang" not in await _children(test_db, top)

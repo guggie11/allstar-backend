@@ -26,6 +26,7 @@ COLUMNS = (
     ("sources", sa.String(200)),
     ("video_note", sa.String(300)),
     ("prerequisite_note", sa.String(300)),
+    ("unlock_note", sa.String(300)),
 )
 
 

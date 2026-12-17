@@ -32,7 +32,7 @@ DISCIPLINES = [
 ]
 
 TIERS = [
-    ("Pemula", "#2e9e6b", "Beginner · pengenalan & keselamatan"),
+    ("Pemula", "#2e9e6b", "Pengenalan & keselamatan"),
     ("Menengah", "#5b87a8", "Elite · pembinaan teknik & slalom"),
     ("Mahir", "#d8452a", "Pro · atlet senior & persiapan lomba"),
 ]
