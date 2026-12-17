@@ -11,6 +11,7 @@ from app.models.curriculum import (
 )
 from app.models.menu import Menu, MenuRole
 from app.models.notification import Notification
+from app.models.plan import PlanItem, PlanSession, PlanSessionCoach, TrainingPlan
 from app.models.rbac import Permission, Role, RolePermission, UserRole
 from app.models.token import LoginAttempt, RefreshToken
 from app.models.training import (
@@ -28,6 +29,10 @@ from app.models.user import EmailVerification, PasswordHistory, PasswordReset, U
 __all__ = [
     "Base",
     "TimestampMixin",
+    "TrainingPlan",
+    "PlanSession",
+    "PlanSessionCoach",
+    "PlanItem",
     "CoachProfile",
     "CoachDiscipline",
     "CoachProgram",

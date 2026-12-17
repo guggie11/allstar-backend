@@ -234,3 +234,96 @@ class CoachCreated(BaseModel):
 
 class PublicOrder(BaseModel):
     coach_ids: list[uuid.UUID]
+
+
+# ── Training plans (Pelatihan studio, F-33) ───────────────────────────────
+
+PlanStatus = Literal["draft", "published"]
+
+
+class PlanItemIn(BaseModel):
+    material_id: uuid.UUID
+    minutes: int = Field(ge=1, le=600)
+
+
+class PlanItemOut(PlanItemIn):
+    id: uuid.UUID
+
+    model_config = {"from_attributes": True}
+
+
+class PlanSessionIn(BaseModel):
+    date: date
+    start_time: time
+    end_time: time
+    venue_id: uuid.UUID | None = None
+    coach_ids: list[uuid.UUID] = Field(default_factory=list, max_length=10)
+    items: list[PlanItemIn] = Field(default_factory=list, max_length=40)
+
+    @model_validator(mode="after")
+    def _ends_after_start(self):
+        if self.end_time <= self.start_time:
+            raise ValueError("Jam selesai harus setelah jam mulai")
+        return self
+
+
+class PlanSessionOut(BaseModel):
+    id: uuid.UUID
+    date: date
+    start_time: time
+    end_time: time
+    venue_id: uuid.UUID | None = None
+    coach_ids: list[uuid.UUID]
+    items: list[PlanItemOut]
+
+    model_config = {"from_attributes": True}
+
+
+class PlanCreate(BaseModel):
+    class_level_id: uuid.UUID
+    program_id: uuid.UUID
+    #: Any day of the month; stored as its first day.
+    month: date
+    discipline_id: uuid.UUID | None = None
+
+
+class PlanSave(BaseModel):
+    """The whole plan as the studio holds it; sessions are replaced."""
+
+    discipline_id: uuid.UUID | None = None
+    sessions: list[PlanSessionIn] = Field(max_length=62)
+
+
+class PlanOut(BaseModel):
+    id: uuid.UUID
+    class_level_id: uuid.UUID
+    program_id: uuid.UUID
+    month: date
+    discipline_id: uuid.UUID | None = None
+    status: PlanStatus
+    published_at: datetime | None = None
+    updated_at: datetime
+    sessions: list[PlanSessionOut]
+
+    model_config = {"from_attributes": True}
+
+
+class PlanSummary(BaseModel):
+    id: uuid.UUID
+    class_level_id: uuid.UUID
+    program_id: uuid.UUID
+    month: date
+    discipline_id: uuid.UUID | None = None
+    status: PlanStatus
+    sessions_total: int
+    sessions_filled: int
+    updated_at: datetime
+
+
+class SlotSession(BaseModel):
+    """A session the program's slots give a class in a month (step 1 preview)."""
+
+    date: date
+    start_time: time
+    end_time: time
+    venue_id: uuid.UUID | None = None
