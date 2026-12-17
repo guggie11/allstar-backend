@@ -449,6 +449,9 @@ async def seed_lock(timeout: float = 60.0):
     advisory lock, held on its own connection for the whole seed, makes the
     second worker wait and then find everything in place. Other databases
     (SQLite in tests) run one process and need no lock.
+
+    Needs two free pool connections per worker: this one holds the lock while
+    the seed session uses another. A pool of one would wait on itself.
     """
     from app.core.database import engine
 

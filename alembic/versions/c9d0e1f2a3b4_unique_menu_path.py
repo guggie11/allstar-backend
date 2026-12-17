@@ -46,4 +46,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # One way only: the merged duplicates are gone and are not recreated.
     op.drop_index("uq_menus_path", table_name="menus")
