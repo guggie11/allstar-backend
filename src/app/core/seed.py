@@ -202,7 +202,7 @@ SEED_ROLES = [
      "is_system": True, "kind": "built-in"},
     # PRD §3 (v1.3): the head coach keeps the curriculum standard; coaches use it.
     {"name": "Head Coach", "slug": "head-coach",
-     "description": "Pelatih kepala: mengelola dan menyetujui kurikulum",
+     "description": "Pelatih kepala: mengelola kurikulum dan pelatihan",
      "is_system": True, "kind": "built-in"},
     {"name": "Pelatih", "slug": "coach", "description": "Pelatih: memakai kurikulum di sesi latihan",
      "is_system": True, "kind": "built-in"},
@@ -217,10 +217,16 @@ USER_ROLE_PERMISSIONS = [
 
 COACH_ROLE_PERMISSIONS = USER_ROLE_PERMISSIONS + ["curriculum.read"]
 
+# The Head Coach runs Kelola pelatihan: the curriculum (written without an
+# approval step) and the training reference data around it.
 HEAD_COACH_ROLE_PERMISSIONS = COACH_ROLE_PERMISSIONS + [
     "curriculum.create",
     "curriculum.update",
     "curriculum.delete",
+    "training.read",
+    "training.create",
+    "training.update",
+    "training.delete",
 ]
 
 SEED_SETTINGS = [
@@ -350,10 +356,7 @@ SEED_MENUS = [
      "parent": None, "order_index": 1, "required_permission": None},
     {"label": "Administration", "path": "/administration", "icon": "ShieldCheck",
      "parent": None, "order_index": 2, "required_permission": None},
-    # 3, not 1: Profile already holds 1 and a tie leaves the order to chance.
-    {"label": "Kurikulum", "path": "/curriculum", "icon": "BookOpen",
-     "parent": None, "order_index": 3, "required_permission": "curriculum.read"},
-    # Management only: coaches keep /curriculum, which reads the same categories.
+    # The curriculum lives inside Kelola pelatihan; there is no separate page.
     {"label": "Kelola pelatihan", "path": "/training", "icon": "CalendarDays",
      "parent": None, "order_index": 4, "required_permission": "training.read"},
     {"label": "Master data", "path": "/master-data", "icon": "Database",

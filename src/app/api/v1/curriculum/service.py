@@ -207,6 +207,15 @@ async def delete_category(db: AsyncSession, category_id: uuid.UUID) -> None:
     row = await get_category(db, category_id)
     label = row.name  # read now: a failed delete expires the instance
 
+    from app.api.v1.curriculum.materials import material_count
+
+    materials = await material_count(db, category_id)
+    if materials:
+        raise AppException(
+            code="CONFLICT",
+            message=f"'{label}' masih berisi {materials} materi. Nonaktifkan saja agar data tetap utuh.",
+            status_code=409,
+        )
     children = await _child_count(db, category_id)
     if children:
         raise AppException(

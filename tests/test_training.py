@@ -132,29 +132,35 @@ async def test_seed_never_resurrects_a_deleted_program(test_db):
 
 
 @pytest.mark.asyncio
-async def test_coaches_do_not_get_training_management(test_db):
+async def test_only_the_head_coach_gets_training_management(test_db):
+    """Kelola pelatihan belongs to the Head Coach; coaches get none of it."""
     await seed_permissions(test_db)
     await seed_roles(test_db)
     await seed_role_permissions(test_db)
-    for slug in ("coach", "head-coach"):
+
+    async def granted(slug):
         role = (await test_db.execute(select(Role).where(Role.slug == slug))).scalar_one()
-        granted = set(
-            (
+        return {
+            p
+            for p in (
                 await test_db.execute(
                     select(Permission.slug)
                     .join(RolePermission, RolePermission.permission_id == Permission.id)
                     .where(RolePermission.role_id == role.id)
                 )
             ).scalars()
-        )
-        assert not {p for p in granted if p.startswith("training.")}, slug
+            if p.startswith("training.")
+        }
+
+    assert await granted("head-coach") == set(ALL)
+    assert await granted("coach") == set()
 
 
 def test_master_data_menu_is_management_only_and_kategori_child_is_gone():
     by_path = {m["path"]: m for m in SEED_MENUS}
     assert by_path["/master-data"]["required_permission"] == "training.read"
     assert "/curriculum/categories" not in by_path
-    assert by_path["/curriculum"]["required_permission"] == "curriculum.read"
+    assert "/curriculum" not in by_path
     orders = [m["order_index"] for m in SEED_MENUS if m["parent"] is None]
     assert len(orders) == len(set(orders))
 

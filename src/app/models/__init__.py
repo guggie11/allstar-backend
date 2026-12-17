@@ -1,7 +1,12 @@
 """Models package — import all models so Alembic can detect them."""
 from app.models.audit import AppSetting, AuditLog
 from app.models.base import Base, TimestampMixin
-from app.models.curriculum import CurriculumCategory
+from app.models.curriculum import (
+    CurriculumCategory,
+    CurriculumMaterial,
+    MaterialDiscipline,
+    MaterialPrerequisite,
+)
 from app.models.menu import Menu, MenuRole
 from app.models.notification import Notification
 from app.models.rbac import Permission, Role, RolePermission, UserRole
@@ -38,6 +43,9 @@ __all__ = [
     "AppSetting",
     "Notification",
     "CurriculumCategory",
+    "CurriculumMaterial",
+    "MaterialDiscipline",
+    "MaterialPrerequisite",
     "TrainingDiscipline",
     "TrainingTier",
     "Venue",
