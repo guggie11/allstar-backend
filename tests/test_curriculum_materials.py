@@ -105,6 +105,20 @@ async def test_a_material_without_rubric_is_fine(async_client, test_db, actor): 
 
 
 @pytest.mark.asyncio
+async def test_clearing_the_measurement_falls_back_to_the_subcategory(async_client, test_db, actor):  # noqa: F811
+    cats, tiers, _ = await _refs(test_db)
+    headers, _ = await actor(MANAGE)
+    res = await async_client.post(API, json=_body(cats, tiers, measurement="numeric"), headers=headers)
+    assert res.status_code == 201 and res.json()["data"]["measurement"] == "numeric"
+    mid = res.json()["data"]["id"]
+    res = await async_client.patch(f"{API}/{mid}", json={"measurement": None}, headers=headers)
+    assert res.status_code == 200 and res.json()["data"]["measurement"] is None
+    # Other fields stay as they were when not sent.
+    res = await async_client.patch(f"{API}/{mid}", json={"name": f"Ganti {uuid.uuid4().hex[:4]}"}, headers=headers)
+    assert res.json()["data"]["measurement"] is None
+
+
+@pytest.mark.asyncio
 async def test_names_are_unique_ignoring_case(async_client, test_db, actor):  # noqa: F811
     cats, tiers, _ = await _refs(test_db)
     headers, _ = await actor(MANAGE)
