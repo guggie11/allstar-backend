@@ -22,11 +22,13 @@ from app.models.training import (
 
 logger = logging.getLogger(__name__)
 
+# World Skate discipline names, as in the club's curriculum workbook.
 DISCIPLINES = [
-    ("Beginner", "#2e9e6b", "Dasar untuk atlet baru sebelum memilih disiplin"),
-    ("Classic Slalom", "#5b87a8", "Rangkaian trik di antara cone, dinilai teknik & gaya"),
+    ("General Inline Skating", "#2e9e6b", "Skating umum: keselamatan, keseimbangan, stride, belok, dan pengereman"),
+    ("Classic Freestyle Slalom", "#5b87a8", "Rangkaian trik di antara cone, dinilai teknik dan gaya"),
     ("Speed Slalom", "#1b1c1e", "Slalom satu kaki secepat mungkin, dinilai waktu"),
-    ("Battle Slide", "#d8452a", "Kompetisi teknik slide / pengereman"),
+    ("Inline Speed Skating", "#7ba7c7", "Balap kecepatan di lintasan dan jalan raya"),
+    ("Freestyle Slides", "#d8452a", "Slide dan pengereman kompetitif, termasuk battle slide"),
 ]
 
 TIERS = [
@@ -38,15 +40,15 @@ TIERS = [
 # name, tier, capacity, disciplines, description,
 # move-up requirements (attendance %, required material %, minimum months)
 CLASS_LEVELS = [
-    ("Swift", "Pemula", 20, ["Beginner"],
+    ("Swift", "Pemula", 20, ["General Inline Skating"],
      "Kelas dasar untuk pemula: keseimbangan, meluncur, dan berhenti dengan aman.", (75, 100, 3)),
-    ("Canopus 1", "Menengah", 8, ["Classic Slalom"],
+    ("Canopus 1", "Menengah", 8, ["Classic Freestyle Slalom"],
      "Tahap awal Elite, mulai masuk Classic Slalom.", (80, 100, 4)),
-    ("Canopus 2", "Menengah", 8, ["Classic Slalom", "Speed Slalom"],
+    ("Canopus 2", "Menengah", 8, ["Classic Freestyle Slalom", "Speed Slalom"],
      "Classic Slalom lanjutan dan pengenalan Speed Slalom.", (80, 100, 4)),
     ("Canopus 3", "Menengah", 8, ["Speed Slalom"],
      "Fokus Speed Slalom menuju level Pro.", (85, 100, 6)),
-    ("Sirius", "Mahir", 20, ["Classic Slalom", "Speed Slalom", "Battle Slide"],
+    ("Sirius", "Mahir", 20, ["Classic Freestyle Slalom", "Speed Slalom", "Freestyle Slides"],
      "Level puncak: semua disiplin dan persiapan lomba.", (85, 100, 6)),
 ]
 ALL_LEVELS = [row[0] for row in CLASS_LEVELS]

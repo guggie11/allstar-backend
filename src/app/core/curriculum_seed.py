@@ -20,7 +20,8 @@ def slugify(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
 
 
-# Colours and icons follow design v3 (board 07/08).
+# Colours and icons follow design v3 (board 07/08); subcategories follow the
+# club's curriculum workbook (kurikulum_inline_skate_lengkap, Detail Materi).
 # (name, measurement, required) per subcategory; None = inherit the category.
 CURRICULUM_CATEGORIES = [
     {
@@ -31,51 +32,60 @@ CURRICULUM_CATEGORIES = [
             ("Jatuh & bangun aman", None, None),
             ("Pengereman", None, None),
             ("Dorongan & meluncur", None, None),
-            ("Meluncur mundur", None, None),
-            ("Belok & crossover", None, None),
-            ("Transisi", None, None),
-            ("Start", "rubric_time", None),
-            ("Taktik lomba", "rubric_time", None),
-            # Scored, but never a gate: most athletes are children.
-            ("Mental", "scale", False),
+            ("Edge & belok", None, None),
+            ("Mundur & transisi", None, None),
+            ("Start & akselerasi", None, None),
+            ("Lintasan & rombongan", None, None),
         ],
     },
     {
         "name": "Trik", "color": "#5b87a8", "icon": "Sparkles",
         "measurement": "rubric_count", "required": True,
-        "children": [("Slalom cone", None, None), ("Lompatan", None, None), ("Sliding", None, None)],
+        "children": [
+            ("Others", None, None),
+            ("Sitting", None, None),
+            ("Jumping", None, None),
+            ("Wheeling", None, None),
+            ("Spinning", None, None),
+            ("Freestyle Slide", None, None),
+        ],
     },
     {
         "name": "Fisik", "color": "#1f7d52", "icon": "Zap",
         "measurement": "numeric", "required": True,
         "children": [
-            ("Kekuatan", None, None),
             ("Daya ledak", None, None),
-            ("Daya tahan", None, None),
-            ("Kecepatan & sprint", None, None),
-            ("Kelincahan", None, None),
-            ("Keseimbangan & koordinasi", None, None),
-            ("Kelenturan", None, None),
+            ("Keseimbangan & propriosepsi", None, None),
+            ("Koordinasi & kontrol motorik", None, None),
+            ("Agility & perubahan arah", None, None),
+            ("Deselerasi & kontrol eksentrik", None, None),
+            ("Stabilitas batang tubuh", None, None),
+            ("Ketahanan postural skating", None, None),
+            ("Resiliensi jaringan", None, None),
+            ("Reaksi & pengambilan keputusan", None, None),
+            ("Bilateral & asimetri", None, None),
+            ("Pemulihan & kesiapan", None, None),
+            ("Asesmen & monitoring", None, None),
         ],
     },
     {
         "name": "Pemanasan, Pendinginan & Pemulihan", "color": "#96731a", "icon": "Sun",
         "measurement": "none", "required": False,
         "children": [
-            ("Pemanasan dinamis", None, None),
-            ("Peregangan", None, None),
-            ("Pendinginan", None, None),
-            ("Pemulihan", None, None),
+            ("Raise", None, None),
+            ("Activate & Mobilise", None, None),
+            ("Potentiate", None, None),
+            ("Pendinginan aktif", None, None),
+            ("Fleksibilitas pemulihan", None, None),
         ],
     },
     {
         "name": "Tambahan / Pengayaan", "color": "#6c6e70", "icon": "Plus",
         "measurement": "none", "required": False,
         "children": [
-            ("Perawatan perlengkapan", None, None),
-            ("Gizi & hidrasi", None, None),
-            ("Peraturan lomba", None, None),
-            ("Materi tamu/workshop", None, None),
+            ("Yoga", None, None),
+            ("Dance", None, None),
+            ("Hiking", None, None),
         ],
     },
 ]

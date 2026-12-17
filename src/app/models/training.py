@@ -51,7 +51,7 @@ class _Reference:
 
 
 class TrainingDiscipline(_Reference, Base, TimestampMixin):
-    """Beginner, Classic Slalom, Speed Slalom, Battle Slide."""
+    """World Skate disciplines: General Inline Skating, Classic Freestyle Slalom, ..."""
 
     __tablename__ = "training_disciplines"
     __table_args__ = (_unique_name("training_disciplines"),)

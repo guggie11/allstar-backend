@@ -35,7 +35,7 @@ def _sub(cats, name):
 
 def _body(cats, tiers, name=None, **extra):
     return {
-        "subcategory_id": str(_sub(cats, "Belok & crossover").id),
+        "subcategory_id": str(_sub(cats, "Edge & belok").id),
         "name": name or f"Materi {uuid.uuid4().hex[:6]}",
         "tier_id": str(tiers["Menengah"].id),
         **extra,
@@ -63,7 +63,7 @@ async def test_a_full_material_card_is_saved_and_read_back(async_client, test_db
     assert data["mistakes"] == body["mistakes"] and data["risk"] == "medium"
     assert data["discipline_ids"] == [str(discs["Speed Slalom"].id)]
     # "Wajib naik level" comes from the subcategory when not given.
-    assert data["required"] is _sub(cats, "Belok & crossover").default_required
+    assert data["required"] is _sub(cats, "Edge & belok").default_required
     assert data["is_active"] is True
 
     listed = (await async_client.get(API, headers=headers)).json()["data"]
@@ -192,13 +192,13 @@ async def test_a_material_others_build_on_is_switched_off_not_deleted(async_clie
 async def test_things_a_material_uses_cannot_be_deleted(async_client, test_db, actor):  # noqa: F811
     cats, tiers, discs = await _refs(test_db)
     headers, _ = await actor(MANAGE + ["training.read", "training.create", "training.delete"])
-    sub = _sub(cats, "Transisi")
+    sub = _sub(cats, "Mundur & transisi")
     tier = (
         await async_client.post(
             "/api/v1/training/tiers", json={"name": f"Tier {uuid.uuid4().hex[:5]}"}, headers=headers
         )
     ).json()["data"]
-    disc_id = str(discs["Battle Slide"].id)
+    disc_id = str(discs["Freestyle Slides"].id)
     res = await async_client.post(
         API,
         json=_body(cats, tiers, subcategory_id=str(sub.id), tier_id=tier["id"], discipline_ids=[disc_id]),

@@ -79,14 +79,14 @@ def _name(prefix="X"):
 @pytest.mark.asyncio
 async def test_seed_matches_the_owner_decisions(test_db):
     d = await _seeded(test_db)
-    assert {"Beginner", "Classic Slalom", "Speed Slalom", "Battle Slide"} <= set(d["disc"])
+    assert {"General Inline Skating", "Classic Freestyle Slalom", "Speed Slalom", "Freestyle Slides"} <= set(d["disc"])
     assert {"Pemula", "Menengah", "Mahir"} <= set(d["tier"])
     levels = d["level"]
     assert levels["Swift"].tier_id == d["tier"]["Pemula"].id
     assert levels["Canopus 2"].tier_id == d["tier"]["Menengah"].id
     assert levels["Sirius"].tier_id == d["tier"]["Mahir"].id
     assert {x.name for x in levels["Sirius"].disciplines} == {
-        "Classic Slalom", "Speed Slalom", "Battle Slide",
+        "Classic Freestyle Slalom", "Speed Slalom", "Freestyle Slides",
     }
     weekend = d["program"]["Reguler Weekend"]
     swift = [s for s in weekend.slots if s.class_level_id == levels["Swift"].id]
@@ -108,7 +108,7 @@ async def test_seed_is_idempotent(test_db):
         for m in (TrainingDiscipline, TrainingTier, Venue, ClassLevel, Program, ProgramSlot)
     ]
     assert counts == again
-    assert counts[:5] == [4, 3, 2, 5, 6]
+    assert counts[:5] == [5, 3, 2, 5, 6]
 
 
 @pytest.mark.asyncio
@@ -183,7 +183,7 @@ async def test_every_endpoint_needs_its_permission(async_client, test_db, actor)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path,taken", [
-    ("disciplines", "battle slide"),
+    ("disciplines", "freestyle slides"),
     ("tiers", "PEMULA"),
     ("venues", "lucky square lt. 5"),
     ("programs", "privat"),
@@ -217,7 +217,7 @@ async def test_negative_order_is_rejected(async_client, test_db, actor):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path,kind,name", [
     ("tiers", "tier", "Pemula"),
-    ("disciplines", "disc", "Beginner"),
+    ("disciplines", "disc", "General Inline Skating"),
     ("venues", "venue", "Lucky Square Lt. 5"),
     ("class-levels", "level", "Swift"),
 ])
@@ -296,11 +296,11 @@ async def test_head_coach_must_hold_a_coach_role(
     # Replace disciplines, clear the coach.
     res = await async_client.patch(
         f"{API}/class-levels/{data['id']}",
-        json={"discipline_ids": [str(d["disc"]["Beginner"].id)], "head_coach_id": None},
+        json={"discipline_ids": [str(d["disc"]["General Inline Skating"].id)], "head_coach_id": None},
         headers=headers,
     )
     assert res.status_code == 200, res.text
-    assert res.json()["data"]["discipline_ids"] == [str(d["disc"]["Beginner"].id)]
+    assert res.json()["data"]["discipline_ids"] == [str(d["disc"]["General Inline Skating"].id)]
     assert res.json()["data"]["head_coach"] is None
     await async_client.delete(f"{API}/class-levels/{data['id']}", headers=headers)
 

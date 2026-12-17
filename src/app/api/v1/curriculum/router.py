@@ -14,6 +14,7 @@ from app.schemas.curriculum import (
     CurriculumCategoryNode,
     CurriculumCategoryResponse,
     MaterialResponse,
+    ReferenceResponse,
     UpdateCurriculumCategoryRequest,
     UpdateMaterialRequest,
 )
@@ -83,6 +84,15 @@ async def delete_category(
 
 
 # ── Materials ──────────────────────────────────────────────────────────────
+
+
+@router.get("/references", response_model=SuccessResponse[list[ReferenceResponse]])
+async def list_references(
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(require_permission("curriculum.read")),
+):
+    """Sources the curriculum was built from; materials cite them by code."""
+    return SuccessResponse(data=await materials.list_references(db))
 
 
 @router.get("/materials", response_model=SuccessResponse[list[MaterialResponse]])
