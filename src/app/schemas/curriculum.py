@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Measurement = Literal["rubric", "rubric_time", "rubric_count", "numeric", "scale", "none"]
 HEX_COLOR = r"^#[0-9a-fA-F]{6}$"
@@ -100,8 +100,8 @@ class _MaterialFields(BaseModel):
     objective: str | None = Field(default=None, max_length=2000)
     steps: list[str] | None = Field(default=None, max_length=20)
     mistakes: list[Mistake] | None = Field(default=None, max_length=20)
-    #: Exactly four when given: Belum bisa, Dalam proses, Cukup baik, Mahir.
-    rubric: list[str] | None = Field(default=None, min_length=4, max_length=4)
+    #: Four levels (Belum bisa, Dalam proses, Cukup baik, Mahir), or none yet.
+    rubric: list[str] | None = Field(default=None, max_length=4)
     risk: Risk | None = None
     protective_gear: str | None = Field(default=None, max_length=200)
     equipment: str | None = Field(default=None, max_length=200)
@@ -111,6 +111,14 @@ class _MaterialFields(BaseModel):
     prerequisite_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
     order_index: int | None = Field(default=None, ge=0)
     is_active: bool | None = None
+
+
+    @field_validator("rubric")
+    @classmethod
+    def _four_or_none(cls, value):
+        if value is not None and len(value) not in (0, 4):
+            raise ValueError("Rubrik berisi empat tingkat, atau kosong")
+        return value
 
 
 class CreateMaterialRequest(_MaterialFields):

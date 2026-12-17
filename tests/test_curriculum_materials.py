@@ -83,6 +83,7 @@ async def test_material_goes_in_a_subcategory_not_a_top_category(async_client, t
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad", [
     {"rubric": ["satu", "dua", "tiga"]},
+    {"rubric": ["satu"]},
     {"risk": "extreme"},
     {"video_url": "bukan tautan"},
     {"measurement": "feeling"},
@@ -92,6 +93,15 @@ async def test_bad_card_fields_are_refused(async_client, test_db, actor, bad):  
     headers, _ = await actor(MANAGE)
     res = await async_client.post(API, json=_body(cats, tiers, **bad), headers=headers)
     assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_material_without_rubric_is_fine(async_client, test_db, actor):  # noqa: F811
+    cats, tiers, _ = await _refs(test_db)
+    headers, _ = await actor(MANAGE)
+    res = await async_client.post(API, json=_body(cats, tiers, rubric=[]), headers=headers)
+    assert res.status_code == 201, res.text
+    assert res.json()["data"]["rubric"] == []
 
 
 @pytest.mark.asyncio
