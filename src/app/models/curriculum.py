@@ -6,7 +6,19 @@ pick from a short list, not a tree. The service enforces it.
 """
 import uuid
 
-from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, Text, Uuid, func, text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin
@@ -15,6 +27,7 @@ from app.models.base import Base, TimestampMixin
 MEASUREMENTS = ("rubric", "rubric_time", "rubric_count", "numeric", "scale", "none")
 #: How dangerous a material is to practise; decides the protective gear.
 RISKS = ("low", "medium", "high")
+MODALITIES = ("skates", "no_skates")
 
 
 class CurriculumCategory(Base, TimestampMixin):
@@ -113,6 +126,7 @@ class CurriculumMaterial(Base, TimestampMixin):
     __tablename__ = "curriculum_materials"
     __table_args__ = (
         Index("uq_curriculum_materials_name", func.lower(text("name")), unique=True),
+        UniqueConstraint("code", name="uq_curriculum_materials_code"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -153,6 +167,22 @@ class CurriculumMaterial(Base, TimestampMixin):
     equipment: Mapped[str | None] = mapped_column(String(200), nullable=True)
     dose: Mapped[str | None] = mapped_column(String(100), nullable=True)
     video_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # From the club's curriculum workbook (Detail Materi sheet).
+    #: Stable short code, e.g. WU-01; the key a workbook import matches on.
+    code: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    #: "skates" (dengan inline skate) or "no_skates" (tanpa inline skate).
+    modality: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    #: Planning age group, e.g. "6–9" or "16+"; empty = every age.
+    age_group: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    safety_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Reference codes, e.g. "S1; S3", pointing at CurriculumReference.code.
+    sources: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    #: What to film when there is no video link yet.
+    video_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    #: Readiness that is not another material ("mampu berhenti dengan andal").
+    prerequisite_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    #: What a material leads to that is not another material ("Simulasi lomba").
+    unlock_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
     order_index: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
@@ -181,3 +211,17 @@ class CurriculumMaterial(Base, TimestampMixin):
     @property
     def prerequisite_ids(self) -> list[uuid.UUID]:
         return [m.id for m in self.prerequisites]
+
+
+class CurriculumReference(Base, TimestampMixin):
+    """A source the curriculum was built from (workbook sheet Referensi)."""
+
+    __tablename__ = "curriculum_references"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    code: Mapped[str] = mapped_column(String(10), unique=True, nullable=False)
+    author: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    year: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    used_for: Mapped[str | None] = mapped_column(Text, nullable=True)
+    url: Mapped[str | None] = mapped_column(String(500), nullable=True)

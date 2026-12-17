@@ -79,12 +79,15 @@ async def test_seed_creates_the_five_categories_and_their_subcategories(test_db)
     def children(code):
         return {r.name for r in rows.values() if r.parent_id == rows[code].id}
 
-    assert len(children("teknik")) == 10
-    assert len(children("trik")) == 3
-    assert len(children("fisik")) == 7
-    assert len(children("pemanasan-pendinginan-pemulihan")) == 4
-    assert len(children("tambahan-pengayaan")) == 4
+    # Subcategories follow the club's curriculum workbook (Detail Materi).
+    assert len(children("teknik")) == 8
+    assert len(children("trik")) == 6
+    assert len(children("fisik")) == 12
+    assert len(children("pemanasan-pendinginan-pemulihan")) == 5
+    assert len(children("tambahan-pengayaan")) == 3
     assert "Jatuh & bangun aman" in children("teknik")
+    assert "Freestyle Slide" in children("trik")
+    assert {"Raise", "Activate & Mobilise", "Potentiate"} <= children("pemanasan-pendinginan-pemulihan")
 
 
 @pytest.mark.asyncio
@@ -92,22 +95,20 @@ async def test_seed_defaults_follow_the_prd(test_db):
     rows = await _seeded(test_db)
     by_name = {r.name: r for r in rows.values() if r.parent_id is not None}
 
-    assert (by_name["Mental"].default_measurement, by_name["Mental"].default_required) == ("scale", False)
-    assert by_name["Start"].default_measurement == "rubric_time"
-    assert by_name["Taktik lomba"].default_measurement == "rubric_time"
+    # Every subcategory inherits its category's defaults.
     assert by_name["Pengereman"].default_measurement == "rubric"
     assert by_name["Pengereman"].default_required is True
-    assert by_name["Slalom cone"].default_measurement == "rubric_count"
-    assert by_name["Kekuatan"].default_measurement == "numeric"
-    assert (by_name["Peregangan"].default_measurement, by_name["Peregangan"].default_required) == ("none", False)
-    assert by_name["Gizi & hidrasi"].default_required is False
+    assert by_name["Spinning"].default_measurement == "rubric_count"
+    assert by_name["Daya ledak"].default_measurement == "numeric"
+    assert (by_name["Raise"].default_measurement, by_name["Raise"].default_required) == ("none", False)
+    assert by_name["Yoga"].default_required is False
 
 
 @pytest.mark.asyncio
 async def test_seed_is_idempotent(test_db):
     first = len(await _seeded(test_db))
     second = len(await _seeded(test_db))
-    assert first == second == 33
+    assert first == second == 39
 
 
 @pytest.mark.asyncio
@@ -115,13 +116,13 @@ async def test_seed_never_resurrects_a_deleted_subcategory(test_db):
     """The data is a starting point the club then owns: once anything exists,
     the boot-time seed must leave the table alone."""
     rows = await _seeded(test_db)
-    gone = rows["tambahan-pengayaan-gizi-hidrasi"]
+    gone = rows["tambahan-pengayaan-hiking"]
     snapshot = {c.key: getattr(gone, c.key) for c in CurriculumCategory.__table__.columns}
     await test_db.execute(delete(CurriculumCategory).where(CurriculumCategory.id == gone.id))
     await test_db.commit()
     try:
         again = await _seeded(test_db)
-        assert "tambahan-pengayaan-gizi-hidrasi" not in again
+        assert "tambahan-pengayaan-hiking" not in again
     finally:
         # The test database is shared; put the row back for the other tests.
         test_db.add(CurriculumCategory(**snapshot))
@@ -185,9 +186,9 @@ async def test_tree_lists_categories_with_their_subcategories(async_client, test
     assert res.status_code == 200, res.text
     tree = res.json()["data"]
     teknik = next(n for n in tree if n["code"] == "teknik")
-    assert len(teknik["children"]) == 10
+    assert len(teknik["children"]) == 8
     names = [c["name"] for c in teknik["children"]]
-    assert names.index("Posisi & keseimbangan") < names.index("Mental")
+    assert names.index("Posisi & keseimbangan") < names.index("Lintasan & rombongan")
 
 
 @pytest.mark.asyncio
@@ -271,7 +272,7 @@ async def test_invalid_measurement_is_rejected(async_client, test_db, manager):
     rows = await _seeded(test_db)
     headers = await manager()
     res = await async_client.patch(
-        f"{PREFIX}/{rows['teknik-start'].id}", json={"default_measurement": "stopwatch"}, headers=headers
+        f"{PREFIX}/{rows['teknik-start-akselerasi'].id}", json={"default_measurement": "stopwatch"}, headers=headers
     )
     assert res.status_code == 422
 
@@ -340,7 +341,7 @@ async def test_active_only_hides_inactive_rows_and_their_children(async_client, 
         # The management view keeps it, or it could never be switched back on.
         res = await async_client.get(PREFIX, headers=headers)
         node = next(n for n in res.json()["data"] if n["code"] == "tambahan-pengayaan")
-        assert node["is_active"] is False and len(node["children"]) == 4
+        assert node["is_active"] is False and len(node["children"]) == 3
     finally:
         await async_client.patch(
             f"{PREFIX}/{rows['tambahan-pengayaan'].id}", json={"is_active": True}, headers=headers
@@ -351,13 +352,13 @@ async def test_active_only_hides_inactive_rows_and_their_children(async_client, 
 async def test_active_only_hides_an_inactive_subcategory(async_client, test_db, manager):
     rows = await _seeded(test_db)
     headers = await manager()
-    sub = rows["trik-sliding"]
+    sub = rows["trik-freestyle-slide"]
     res = await async_client.patch(f"{PREFIX}/{sub.id}", json={"is_active": False}, headers=headers)
     assert res.status_code == 200, res.text
     try:
         res = await async_client.get(f"{PREFIX}?active_only=true", headers=headers)
         trik = next(n for n in res.json()["data"] if n["code"] == "trik")
-        assert "trik-sliding" not in {c["code"] for c in trik["children"]}
+        assert "trik-freestyle-slide" not in {c["code"] for c in trik["children"]}
     finally:
         await async_client.patch(f"{PREFIX}/{sub.id}", json={"is_active": True}, headers=headers)
 
@@ -391,7 +392,7 @@ async def test_names_are_unique_per_level_ignoring_case(async_client, test_db, m
 
     # Moving a subcategory next to one with the same name.
     res = await async_client.post(
-        PREFIX, json={"name": "Kekuatan", "parent_id": str(rows["trik"].id)}, headers=headers
+        PREFIX, json={"name": "Daya ledak", "parent_id": str(rows["trik"].id)}, headers=headers
     )
     assert res.status_code == 201, res.text
     sid = res.json()["data"]["id"]

@@ -16,7 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
-from app.models.curriculum import CurriculumCategory, CurriculumMaterial, MaterialPrerequisite
+from app.models.curriculum import (
+    CurriculumCategory,
+    CurriculumMaterial,
+    CurriculumReference,
+    MaterialPrerequisite,
+)
 from app.models.training import TrainingDiscipline, TrainingTier
 
 logger = logging.getLogger(__name__)
@@ -117,6 +122,22 @@ async def _prerequisites(
     return [by_id[i] for i in unique]
 
 
+async def _assert_code_free(db, code: str | None, exclude: uuid.UUID | None = None) -> None:
+    if not code:
+        return
+    query = select(CurriculumMaterial.id).where(CurriculumMaterial.code == code)
+    if exclude is not None:
+        query = query.where(CurriculumMaterial.id != exclude)
+    if (await db.execute(query)).first() is not None:
+        raise _conflict(f"Kode materi '{code}' sudah dipakai")
+
+
+async def list_references(db: AsyncSession) -> list[CurriculumReference]:
+    return list(
+        (await db.execute(select(CurriculumReference).order_by(CurriculumReference.code))).scalars()
+    )
+
+
 async def _assert_name_free(db, name: str, exclude: uuid.UUID | None = None) -> None:
     query = select(CurriculumMaterial.id).where(func.lower(CurriculumMaterial.name) == name.lower())
     if exclude is not None:
@@ -132,7 +153,7 @@ async def _commit(db: AsyncSession, name: str) -> None:
         await db.rollback()
         logger.warning("curriculum material write refused: %s", exc.orig)
         if is_unique_violation(exc):
-            raise _conflict(f"Nama materi '{name}' sudah dipakai") from None
+            raise _conflict(f"Nama atau kode materi '{name}' sudah dipakai") from None
         raise _conflict("Data terkait berubah saat menyimpan; muat ulang lalu coba lagi") from None
 
 
@@ -146,6 +167,7 @@ async def _reload(db, material_id: uuid.UUID) -> CurriculumMaterial:
 _PLAIN = (
     "measurement", "objective", "steps", "rubric", "risk", "protective_gear",
     "equipment", "dose", "video_url", "order_index", "is_active",
+    "code", "modality", "age_group", "safety_notes", "sources", "video_note", "prerequisite_note", "unlock_note",
 )
 
 
@@ -167,6 +189,7 @@ async def create_material(db: AsyncSession, payload) -> CurriculumMaterial:
     if await db.get(TrainingTier, payload.tier_id) is None:
         raise _invalid("Level tidak ditemukan")
     await _assert_name_free(db, name)
+    await _assert_code_free(db, payload.code)
     disciplines = await _disciplines(db, payload.discipline_ids or [])
     prerequisites = await _prerequisites(db, None, payload.tier_id, payload.prerequisite_ids or [])
     order = payload.order_index
@@ -207,6 +230,8 @@ async def update_material(db: AsyncSession, material_id: uuid.UUID, payload) -> 
     name = payload.name.strip() if payload.name is not None else row.name
     if name.lower() != row.name.lower():
         await _assert_name_free(db, name, exclude=row.id)
+    if "code" in fields:
+        await _assert_code_free(db, payload.code, exclude=row.id)
     disciplines = (
         await _disciplines(db, payload.discipline_ids) if payload.discipline_ids is not None else None
     )

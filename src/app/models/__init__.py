@@ -4,6 +4,7 @@ from app.models.base import Base, TimestampMixin
 from app.models.curriculum import (
     CurriculumCategory,
     CurriculumMaterial,
+    CurriculumReference,
     MaterialDiscipline,
     MaterialPrerequisite,
 )
@@ -44,6 +45,7 @@ __all__ = [
     "Notification",
     "CurriculumCategory",
     "CurriculumMaterial",
+    "CurriculumReference",
     "MaterialDiscipline",
     "MaterialPrerequisite",
     "TrainingDiscipline",

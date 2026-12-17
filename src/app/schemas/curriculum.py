@@ -62,6 +62,7 @@ class UpdateCurriculumCategoryRequest(BaseModel):
 # ── Materials (design v3 board 07/08) ──────────────────────────────────────
 
 Risk = Literal["low", "medium", "high"]
+Modality = Literal["skates", "no_skates"]
 
 
 class Mistake(BaseModel):
@@ -85,6 +86,14 @@ class MaterialResponse(BaseModel):
     equipment: str | None = None
     dose: str | None = None
     video_url: str | None = None
+    code: str | None = None
+    modality: str | None = None
+    age_group: str | None = None
+    safety_notes: str | None = None
+    sources: str | None = None
+    video_note: str | None = None
+    prerequisite_note: str | None = None
+    unlock_note: str | None = None
     order_index: int
     is_active: bool
     discipline_ids: list[uuid.UUID] = []
@@ -107,6 +116,14 @@ class _MaterialFields(BaseModel):
     equipment: str | None = Field(default=None, max_length=200)
     dose: str | None = Field(default=None, max_length=100)
     video_url: str | None = Field(default=None, max_length=500, pattern=r"^https?://\S+$")
+    code: str | None = Field(default=None, min_length=1, max_length=20)
+    modality: Modality | None = None
+    age_group: str | None = Field(default=None, max_length=20)
+    safety_notes: str | None = Field(default=None, max_length=2000)
+    sources: str | None = Field(default=None, max_length=200)
+    video_note: str | None = Field(default=None, max_length=300)
+    prerequisite_note: str | None = Field(default=None, max_length=300)
+    unlock_note: str | None = Field(default=None, max_length=300)
     discipline_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
     prerequisite_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
     order_index: int | None = Field(default=None, ge=0)
@@ -134,3 +151,15 @@ class UpdateMaterialRequest(_MaterialFields):
     name: str | None = Field(default=None, min_length=1, max_length=150)
     tier_id: uuid.UUID | None = None
     required: bool | None = None
+
+
+class ReferenceResponse(BaseModel):
+    id: uuid.UUID
+    code: str
+    author: str | None = None
+    title: str
+    year: str | None = None
+    used_for: str | None = None
+    url: str | None = None
+
+    model_config = {"from_attributes": True}
