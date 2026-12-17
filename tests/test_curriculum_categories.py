@@ -74,6 +74,10 @@ async def _seeded(test_db):
 async def test_seed_creates_the_five_categories_and_their_subcategories(test_db):
     rows = await _seeded(test_db)
     top = {c for c, r in rows.items() if r.parent_id is None}
+    order = sorted((r for r in rows.values() if r.parent_id is None), key=lambda r: r.order_index)
+    assert [r.code for r in order][:5] == [
+        "pemanasan-pendinginan-pemulihan", "teknik", "trik", "fisik", "tambahan-pengayaan",
+    ]
     assert {"teknik", "trik", "fisik", "pemanasan-pendinginan-pemulihan", "tambahan-pengayaan"} <= top
 
     def children(code):
