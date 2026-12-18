@@ -107,6 +107,18 @@ async def _active_program(db: AsyncSession, program_id: uuid.UUID) -> Program:
 
 # ── Account ─────────────────────────────────────────────────────────────────
 
+async def registrant_role(db: AsyncSession, kind: str) -> Role:
+    """The role a new registrant gets: Orang tua / wali, or Atlet."""
+    role = (await db.execute(
+        select(Role).where(Role.slug == ROLE_FOR_KIND[kind], Role.is_active.is_(True))
+    )).scalar_one_or_none()
+    if role is None:
+        # The seed creates both roles at start-up. Missing or switched off, the
+        # account would hold no working role and be unusable.
+        raise AppException("REGISTRATION_UNAVAILABLE", "Pendaftaran belum siap. Coba lagi nanti.", 503)
+    return role
+
+
 async def create_account(db: AsyncSession, body: AccountCreate) -> tuple[User, str]:
     """A new, active but unverified account with its profile and role.
 
@@ -117,13 +129,7 @@ async def create_account(db: AsyncSession, body: AccountCreate) -> tuple[User, s
     if taken.first() is not None:
         raise exc.auth_email_already_exists()
 
-    role = (await db.execute(
-        select(Role).where(Role.slug == ROLE_FOR_KIND[body.kind], Role.is_active.is_(True))
-    )).scalar_one_or_none()
-    if role is None:
-        # The seed creates both roles at start-up. Missing or switched off, the
-        # account would hold no working role and be unusable.
-        raise AppException("REGISTRATION_UNAVAILABLE", "Pendaftaran belum siap. Coba lagi nanti.", 503)
+    role = await registrant_role(db, body.kind)
 
     user = User(
         id=uuid.uuid4(),

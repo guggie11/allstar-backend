@@ -8,7 +8,6 @@ from sqlalchemy import func, select
 from app.api.v1.auth import oauth
 from app.api.v1.auth.oauth import get_or_create_oauth_user
 from app.core.config import settings
-from app.core.exceptions import AppException
 from app.models.user import User
 
 
@@ -18,11 +17,12 @@ async def _count(db, email: str) -> int:
 
 async def test_unknown_email_rejected_when_registration_closed(test_db):
     email = "orang-asing@example.com"
-    with pytest.raises(AppException) as exc:
+    with pytest.raises(oauth.UnknownAccount) as exc:
         await get_or_create_oauth_user(
             test_db, email=email, name="Asing", provider="google", oauth_id="g-1", allow_create=False
         )
-    assert exc.value.code == "REGISTRATION_DISABLED"
+    # What Google said travels with it, for the registration offer.
+    assert (exc.value.email, exc.value.oauth_id, exc.value.name) == (email, "g-1", "Asing")
     assert await _count(test_db, email) == 0
 
 

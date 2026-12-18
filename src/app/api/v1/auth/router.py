@@ -300,30 +300,47 @@ _SUPPORTED_PROVIDERS = {"google", "microsoft", "tgsso"}
 #: (the page shows its own wording; a message in the URL could be forged).
 _OAUTH_ERROR_CODES = {
     "OAUTH_INVALID_STATE": "expired",
-    "REGISTRATION_DISABLED": "not_registered",
     "OAUTH_ACCOUNT_INACTIVE": "account_inactive",
     "OAUTH_EMAIL_UNVERIFIED": "email_unverified",
     "OAUTH_MISSING_EMAIL": "email_unverified",
 }
 
 
-def _oauth_error(code: str):
+def _page(intent: str) -> str:
+    """The page a sign-in started from: the login page or the Daftar page."""
+    if intent == "register":
+        return f"{settings.FRONTEND_URL}/daftar"
+    return settings.OAUTH_ERROR_REDIRECT
+
+
+def _oauth_error(code: str, intent: str = "login"):
     from urllib.parse import urlencode
 
     from fastapi.responses import RedirectResponse
 
-    return RedirectResponse(url=f"{settings.OAUTH_ERROR_REDIRECT}?{urlencode({'oauth_error': code})}")
+    return RedirectResponse(url=f"{_page(intent)}?{urlencode({'oauth_error': code})}")
+
+
+def _set_session_cookies(response, raw_refresh: str) -> None:
+    common = {"samesite": "lax", "secure": settings.COOKIE_SECURE, "max_age": 7 * 24 * 3600}
+    response.set_cookie("refresh_token", raw_refresh, httponly=True, **common)
+    response.set_cookie("csrf_token", str(uuid.uuid4()), httponly=False, **common)
 
 
 @router.get("/oauth/{provider}")
-async def oauth_redirect(provider: str):
-    """Redirect browser to the OAuth provider's authorization page."""
+async def oauth_redirect(provider: str, intent: str = "login"):
+    """Redirect browser to the OAuth provider's authorization page.
+
+    ``intent=register`` comes from the Daftar page: the browser is sent back
+    there, with the Google details ready when the address is new.
+    """
     from fastapi.responses import RedirectResponse
 
+    intent = intent if intent in oauth_service.INTENTS else "login"
     # The browser navigates here: answer with a page, not JSON.
     if provider not in _SUPPORTED_PROVIDERS or not oauth_service.is_provider_configured(provider, settings):
-        return _oauth_error("not_configured")
-    auth_url = await oauth_service.get_oauth_redirect_url(provider, settings)
+        return _oauth_error("not_configured", intent)
+    auth_url = await oauth_service.get_oauth_redirect_url(provider, settings, intent)
     return RedirectResponse(url=auth_url)
 
 
@@ -341,29 +358,49 @@ async def oauth_callback(
     On success only cookies travel back: the refresh token (httpOnly) and the
     CSRF token. The login page then asks /auth/refresh for an access token, so
     no token ever sits in a URL (browser history, proxy logs).
+
+    A new address, while self-registration is open, gets a short-lived
+    sign-up ticket instead (httpOnly cookie for /api/v1/registration only) and
+    is sent to the Daftar page, which offers to finish the registration.
     """
     from fastapi.responses import RedirectResponse
 
+    from app.api.v1.registration import google as google_signup
     from app.core.exceptions import AppException
 
     if provider not in _SUPPORTED_PROVIDERS:
         return _oauth_error("failed")
+
+    intent = "login"
+    if state:
+        try:
+            intent = await oauth_service.read_state(provider, state)
+        except AppException:
+            return _oauth_error("expired")
     if error:
         # access_denied = the user pressed Cancel at the provider.
-        return _oauth_error("cancelled" if error == "access_denied" else "failed")
+        return _oauth_error("cancelled" if error == "access_denied" else "failed", intent)
     if not code or not state:
-        return _oauth_error("failed")
+        return _oauth_error("failed", intent)
 
     try:
-        _access, raw_refresh, user = await oauth_service.handle_oauth_callback(provider, code, state, db, settings)
+        _access, raw_refresh, user = await oauth_service.handle_oauth_callback(provider, code, db, settings)
+    except oauth_service.UnknownAccount as unknown:
+        if not (settings.REGISTRATION_OPEN and provider == "google"):
+            return _oauth_error("not_registered", intent)
+        ticket = await google_signup.create_ticket(unknown)
+        target = f"{settings.FRONTEND_URL}/daftar?google=1" if intent == "register" else None
+        response = RedirectResponse(url=target) if target else _oauth_error("no_account", intent)
+        google_signup.set_ticket_cookie(response, ticket)
+        return response
     except AppException as exc:
         known = _OAUTH_ERROR_CODES.get(exc.code)
         if known is None:  # provider trouble (token exchange, userinfo): worth a look
             logger.warning("oauth %s callback failed: %s %s", provider, exc.code, exc.message)
-        return _oauth_error(known or "failed")
+        return _oauth_error(known or "failed", intent)
     except Exception:  # noqa: BLE001 - the browser gets a page, the log gets the trace
         logger.exception("oauth %s callback crashed", provider)
-        return _oauth_error("failed")
+        return _oauth_error("failed", intent)
 
     try:
         await log_action(
@@ -374,21 +411,9 @@ async def oauth_callback(
     except Exception:  # noqa: BLE001 - an audit hiccup must not undo a good login
         logger.warning("audit of %s login for user %s not saved", provider, user.id, exc_info=True)
 
-    response = RedirectResponse(url=settings.OAUTH_SUCCESS_REDIRECT)
-    response.set_cookie(
-        "refresh_token",
-        raw_refresh,
-        httponly=True,
-        samesite="lax",
-        secure=settings.COOKIE_SECURE,
-        max_age=7 * 24 * 3600,
-    )
-    response.set_cookie(
-        "csrf_token",
-        str(uuid.uuid4()),
-        httponly=False,
-        samesite="lax",
-        secure=settings.COOKIE_SECURE,
-        max_age=7 * 24 * 3600,
-    )
+    # From the Daftar page with an address that already has an account: the
+    # account is now linked to Google; the app carries on with registration.
+    url = settings.OAUTH_SUCCESS_REDIRECT + ("?next=/daftar" if intent == "register" else "")
+    response = RedirectResponse(url=url)
+    _set_session_cookies(response, raw_refresh)
     return response
