@@ -208,6 +208,11 @@ SEED_ROLES = [
      "is_system": True, "kind": "built-in"},
     {"name": "Pelatih", "slug": "coach", "description": "Pelatih: memakai kurikulum di sesi latihan",
      "is_system": True, "kind": "built-in"},
+    # Given by self-service registration, never by an admin invitation.
+    {"name": "Orang tua / wali", "slug": "parent", "description": "Mendaftarkan dan memantau anak",
+     "is_system": True, "kind": "built-in"},
+    {"name": "Atlet", "slug": "athlete", "description": "Atlet dewasa (18+) yang mendaftar sendiri",
+     "is_system": True, "kind": "built-in"},
 ]
 
 # What a standard user may do: their own workspace, nothing administrative.
@@ -221,6 +226,13 @@ COACH_ROLE_PERMISSIONS = USER_ROLE_PERMISSIONS + ["curriculum.read"]
 
 # The Head Coach runs Kelola pelatihan: the curriculum (written without an
 # approval step) and the training reference data around it.
+# Registrants see only their own registration (checked by owner, not by
+# permission). Not dashboard.read: the dashboard shows club-wide figures.
+REGISTRANT_ROLE_PERMISSIONS = [
+    "profile.update",
+    "notifications.read",
+]
+
 HEAD_COACH_ROLE_PERMISSIONS = COACH_ROLE_PERMISSIONS + [
     "curriculum.create",
     "curriculum.update",
@@ -305,6 +317,8 @@ async def seed_role_permissions(db: AsyncSession) -> None:
         "user": USER_ROLE_PERMISSIONS,
         "head-coach": HEAD_COACH_ROLE_PERMISSIONS,
         "coach": COACH_ROLE_PERMISSIONS,
+        "parent": REGISTRANT_ROLE_PERMISSIONS,
+        "athlete": REGISTRANT_ROLE_PERMISSIONS,
     }
 
     for role_slug, slugs in wanted.items():

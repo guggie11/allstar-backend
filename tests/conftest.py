@@ -53,6 +53,7 @@ async def create_tables():
     import app.models.curriculum  # noqa: F401
     import app.models.menu  # noqa: F401
     import app.models.rbac  # noqa: F401
+    import app.models.registration  # noqa: F401
     import app.models.token  # noqa: F401
     import app.models.training  # noqa: F401
     import app.models.user  # noqa: F401

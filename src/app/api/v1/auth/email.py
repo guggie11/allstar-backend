@@ -124,3 +124,17 @@ async def send_reset_email(to_email: str, token: str) -> None:
         "Buat password baru", link,
         "Tautan berlaku 1 jam. Kalau Anda tidak meminta reset password, abaikan email ini; password Anda tidak berubah.",
     ))
+
+
+async def send_registration_received_email(to_email: str, names_and_numbers: list[tuple[str, str]]) -> None:
+    """Confirmation after a registration is sent: one line per athlete with its REG number."""
+    lines = [f"{name} · {reg_no}" for name, reg_no in names_and_numbers]
+    await deliver(build_message(
+        to_email, "Pendaftaran diterima · Klub ALLSTAR Inline Skate", "Pendaftaran sudah kami terima",
+        ["Terima kasih sudah mendaftar di Klub ALLSTAR Inline Skate. Pendaftaran berikut sudah masuk:",
+         *lines,
+         "Admin akan meninjau data dalam 1×24 jam. Kabar berikutnya, termasuk jadwal sesi coba, "
+         "kami kirim lewat email ini. Tidak ada biaya pendaftaran."],
+        "Lihat status pendaftaran", f"{settings.FRONTEND_URL}/daftar",
+        "Kalau Anda tidak merasa mendaftar, balas email ini supaya kami bisa memeriksanya.",
+    ))

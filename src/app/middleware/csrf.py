@@ -13,6 +13,8 @@ CSRF_EXEMPT_PATHS = {
     "/api/v1/auth/verify-email",
     "/api/v1/auth/resend-verification",
     "/api/v1/auth/accept-invitation",
+    # Like /auth/register: no session (so no CSRF cookie) exists yet.
+    "/api/v1/registration/account",
     "/health",
     "/docs",
     "/openapi.json",
