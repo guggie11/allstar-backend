@@ -179,3 +179,22 @@ async def test_not_configured_sends_the_browser_back_to_login(async_client, monk
     monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "")
     resp = await async_client.get("/api/v1/auth/oauth/google")
     assert resp.status_code in (302, 307) and _error(resp) == "not_configured"
+
+
+async def test_a_changed_google_account_moves_the_link_and_leaves_a_trace(async_client, test_db, google, caplog):
+    email = f"chg-{uuid.uuid4().hex[:6]}@example.com"
+    uid = await _member(test_db, email, oauth_provider="google", oauth_id="g-old")
+    state = await google(email, sub="g-new")
+    with caplog.at_level(logging.WARNING, logger="app.api.v1.auth.oauth"):
+        resp = await async_client.get(f"/api/v1/auth/oauth/google/callback?code=c&state={state}")
+    assert _error(resp) is None
+    test_db.expire_all()
+    assert (await test_db.get(User, uid)).oauth_id == "g-new"
+    assert any("g-old" in r.getMessage() and "g-new" in r.getMessage() for r in caplog.records)
+
+    # The same account again: no warning.
+    caplog.clear()
+    state = await google(email, sub="g-new")
+    with caplog.at_level(logging.WARNING, logger="app.api.v1.auth.oauth"):
+        await async_client.get(f"/api/v1/auth/oauth/google/callback?code=c&state={state}")
+    assert not [r for r in caplog.records if "link changed" in r.getMessage()]

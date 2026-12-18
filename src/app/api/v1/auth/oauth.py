@@ -1,4 +1,5 @@
 """Provider-agnostic OAuth/SSO helper (Google, Microsoft, TGSSO via OIDC)."""
+import logging
 import uuid
 from typing import TYPE_CHECKING
 
@@ -7,6 +8,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import redis_client
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -263,6 +266,14 @@ async def get_or_create_oauth_user(
             # address, just as the invitation or verification link would.
             user.status = "active"
             user.is_verified = True
+        if user.oauth_id and (user.oauth_provider, user.oauth_id) != (provider, oauth_id):
+            # Same address, different provider account (e.g. the Google account
+            # was recreated). Still the verified owner of the address, so the
+            # link moves, but leave a trace.
+            logger.warning(
+                "user %s: %s sign-in link changed from %s:%s to %s:%s",
+                user.id, email, user.oauth_provider, user.oauth_id, provider, oauth_id,
+            )
         user.oauth_provider = provider
         user.oauth_id = oauth_id
         await db.commit()
