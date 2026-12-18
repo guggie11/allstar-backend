@@ -26,7 +26,7 @@ from app.schemas.registration import AccountCreate, AccountUpdate, AthleteIn, At
 CLUB_TZ = ZoneInfo("Asia/Jakarta")
 DAYS = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
 MIN_AGE = 4
-MAX_AGE = 70
+MAX_AGE = 70  # only reachable on the adult path now
 ADULT = 18
 ROLE_FOR_KIND = {"parent": "parent", "self": "athlete"}
 
@@ -117,10 +117,12 @@ async def create_account(db: AsyncSession, body: AccountCreate) -> tuple[User, s
     if taken.first() is not None:
         raise exc.auth_email_already_exists()
 
-    role = (await db.execute(select(Role).where(Role.slug == ROLE_FOR_KIND[body.kind]))).scalar_one_or_none()
+    role = (await db.execute(
+        select(Role).where(Role.slug == ROLE_FOR_KIND[body.kind], Role.is_active.is_(True))
+    )).scalar_one_or_none()
     if role is None:
-        # The seed creates both roles at start-up; without them the account
-        # would hold no role at all and be unusable.
+        # The seed creates both roles at start-up. Missing or switched off, the
+        # account would hold no working role and be unusable.
         raise AppException("REGISTRATION_UNAVAILABLE", "Pendaftaran belum siap. Coba lagi nanti.", 503)
 
     user = User(
@@ -206,6 +208,14 @@ def _check_age(birth: date, kind: str) -> None:
         raise AppException(
             "REGISTRATION_NOT_ADULT", "Atlet di bawah 18 tahun didaftarkan oleh orang tua.", 422
         )
+    if kind == "parent" and age >= ADULT:
+        # Owner decision: adults register themselves, with their own
+        # emergency contact, one athlete per account.
+        raise AppException(
+            "REGISTRATION_ADULT_SELF",
+            "Atlet 18 tahun ke atas mendaftar sendiri lewat pilihan \"untuk diri sendiri\".",
+            422,
+        )
 
 
 def _apply(a: Athlete, body: AthleteIn) -> None:
@@ -277,10 +287,11 @@ async def _reload(db: AsyncSession, athlete_id: uuid.UUID) -> Athlete:
 
 async def _next_numbers(db: AsyncSession, count: int, today: date) -> list[str]:
     prefix = f"REG-{today:%y%m}-"
-    last = (
-        await db.execute(select(func.max(Athlete.reg_no)).where(Athlete.reg_no.like(f"{prefix}%")))
-    ).scalar_one_or_none()
-    start = int(last[len(prefix):]) + 1 if last else 1
+    taken = (await db.execute(select(Athlete.reg_no).where(Athlete.reg_no.like(f"{prefix}%")))).scalars().all()
+    # Read the numbers, not max() of the strings: 10000 sorts before 9999, and
+    # a number typed in by hand in another shape must not stop everyone else.
+    seq = [int(n[len(prefix):]) for n in taken if n[len(prefix):].isdigit()]
+    start = max(seq, default=0) + 1
     return [f"{prefix}{n:04d}" for n in range(start, start + count)]
 
 

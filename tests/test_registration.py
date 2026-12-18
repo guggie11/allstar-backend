@@ -421,3 +421,122 @@ async def test_a_failed_confirmation_mail_does_not_undo_the_registration(async_c
     assert kid["status"] == "pending"
     # No photo/video permission given: the athlete is not publishable.
     assert kid["media_consent"] is False
+
+
+# ── Review follow-ups ───────────────────────────────────────────────────────
+
+async def test_the_parent_path_is_for_children_under_eighteen(async_client, test_db):
+    prog = await _program(test_db)
+    res, _, _ = await _account(async_client, test_db)
+    h = _h(res)
+    adult = await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog, birth_date=_birth(18)))
+    assert adult.status_code == 422
+    assert adult.json()["error"]["code"] == "REGISTRATION_ADULT_SELF"
+    almost = await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog, birth_date=_birth(18, days_after=1)))
+    assert almost.status_code == 201, almost.text
+
+
+async def test_drafts_can_be_tidied_while_registration_is_closed(async_client, test_db, monkeypatch):
+    prog = await _program(test_db)
+    res, body, _ = await _account(async_client, test_db)
+    h = _h(res)
+    keep = (await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog))).json()["data"]["id"]
+    drop = (await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog, name="Nadia"))).json()["data"]["id"]
+    await _verify(test_db, body["email"])
+    monkeypatch.setattr(settings, "REGISTRATION_OPEN", False)
+    assert (await async_client.put(f"{API}/athletes/{keep}", headers=h, json=_kid(prog, name="Raka P"))).status_code == 200
+    assert (await async_client.delete(f"{API}/athletes/{drop}", headers=h)).status_code == 200
+    # ...but nothing new comes in and nothing is sent.
+    assert (await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog))).status_code == 403
+    assert (await async_client.post(f"{API}/submit", headers=h, json=CONSENT)).status_code == 403
+
+
+async def test_a_switched_off_registrant_role_stops_new_accounts(async_client, test_db):
+    await seed_roles(test_db)
+    role = (await test_db.execute(select(Role).where(Role.slug == "parent"))).scalar_one()
+    role.is_active = False
+    await test_db.commit()
+    try:
+        res, body, sent = await _account(async_client, test_db)
+        assert res.status_code == 503
+        assert res.json()["error"]["code"] == "REGISTRATION_UNAVAILABLE"
+        sent.assert_not_awaited()
+        assert (await test_db.execute(select(User).where(User.email == body["email"]))).first() is None
+    finally:
+        await test_db.rollback()
+        role = (await test_db.execute(select(Role).where(Role.slug == "parent"))).scalar_one()
+        role.is_active = True
+        await test_db.commit()
+
+
+async def test_a_lost_audit_entry_does_not_fail_the_new_account(async_client, test_db):
+    from sqlalchemy import text
+
+    async def fails_mid_transaction(db, **_kw):
+        # Like a real failure: the audit row's transaction has begun, so the
+        # rollback that follows expires every loaded object, the user included.
+        await db.execute(text("select 1"))
+        raise RuntimeError("audit down")
+
+    with patch("app.core.audit.log_action", new=fails_mid_transaction):
+        res, body, _ = await _account(async_client, test_db)
+    assert res.status_code == 201, res.text
+    assert res.json()["data"]["user"]["email"] == body["email"]
+
+
+async def test_writes_need_the_csrf_header(async_client, test_db):
+    prog = await _program(test_db)
+    res, _, _ = await _account(async_client, test_db)
+    bearer = {"Authorization": _h(res)["Authorization"]}
+    for method, url, payload in (
+        ("PATCH", f"{API}/me", {"name": "Sari X"}),
+        ("POST", f"{API}/athletes", _kid(prog)),
+        ("POST", f"{API}/submit", CONSENT),
+    ):
+        missing = await async_client.request(method, url, headers=bearer, json=payload)
+        assert missing.status_code == 403
+        assert missing.json()["error"]["code"] == "CSRF_TOKEN_INVALID"
+        wrong = await async_client.request(method, url, headers={**bearer, "X-CSRF-Token": "x"}, json=payload)
+        assert wrong.json()["error"]["code"] == "CSRF_TOKEN_INVALID"
+
+
+async def test_numbering_reads_numbers_and_skips_hand_typed_ones(async_client, test_db):
+    prog = await _program(test_db)
+    prefix = f"REG-{club_today():%y%m}-"
+    old, _, _ = await _account(async_client, test_db)
+    h = _h(old)
+    ids = [(await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog, name=n))).json()["data"]["id"]
+           for n in ("Lama Satu", "Lama Dua")]
+    for athlete_id, number in zip(ids, (f"{prefix}12345", f"{prefix}ketik-manual"), strict=True):
+        a = await test_db.get(Athlete, uuid.UUID(athlete_id))
+        a.reg_no, a.status = number, "pending"
+    await test_db.commit()
+
+    res, body, _ = await _account(async_client, test_db)
+    h = _h(res)
+    await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog))
+    await _verify(test_db, body["email"])
+    with patch(f"{MAIL}.send_registration_received_email", new=AsyncMock()):
+        sent = await async_client.post(f"{API}/submit", headers=h, json=CONSENT)
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["data"]["athletes"][0]["reg_no"] == f"{prefix}12346"
+
+
+async def test_a_lost_audit_entry_does_not_fail_sending(async_client, test_db):
+    from sqlalchemy import text
+
+    async def fails_mid_transaction(db, **_kw):
+        await db.execute(text("select 1"))
+        raise RuntimeError("audit down")
+
+    prog = await _program(test_db)
+    res, body, _ = await _account(async_client, test_db)
+    h = _h(res)
+    await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog))
+    await _verify(test_db, body["email"])
+    with patch("app.core.audit.log_action", new=fails_mid_transaction), \
+            patch(f"{MAIL}.send_registration_received_email", new=AsyncMock()) as mail:
+        sent = await async_client.post(f"{API}/submit", headers=h, json=CONSENT)
+    assert sent.status_code == 200, sent.text
+    assert mail.await_args.args[0] == body["email"]
+

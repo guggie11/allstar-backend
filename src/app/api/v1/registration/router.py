@@ -99,7 +99,7 @@ async def create_account(
     access_token, raw_refresh = await _issue_tokens(db, user)
     await audit_after_commit(
         db, action="create", module="registration", user_id=user.id, entity_id=str(user.id),
-        new_value={"kind": body.kind}, request=request,
+        new_value={"kind": body.kind}, request=request, refresh=(user,),
     )
     _set_session(response, raw_refresh)
     return SuccessResponse(
@@ -144,6 +144,8 @@ async def add_athlete(body: AthleteIn, user: User = Depends(_me), db: AsyncSessi
     return SuccessResponse(data=service.athlete_out(athlete), message="Data disimpan")
 
 
+# Changing or removing a draft stays possible while registration is closed:
+# a parent can still tidy up what they began. Nothing new gets in, nothing is sent.
 @router.put("/athletes/{athlete_id}", response_model=SuccessResponse[AthleteOut])
 async def update_athlete(
     athlete_id: uuid.UUID, body: AthleteIn, user: User = Depends(_me), db: AsyncSession = Depends(get_db)
@@ -168,7 +170,7 @@ async def submit(
     pairs = [(a.name, a.reg_no) for a in sent]
     await audit_after_commit(
         db, action="submit", module="registration", user_id=user.id, entity_id=str(user.id),
-        new_value={"reg_no": [n for _, n in pairs], "media": body.media}, request=request,
+        new_value={"reg_no": [n for _, n in pairs], "media": body.media}, request=request, refresh=(user,),
     )
     try:
         await email_service.send_registration_received_email(user.email, pairs)
