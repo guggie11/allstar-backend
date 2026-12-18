@@ -1,0 +1,122 @@
+"""Self-service registration (design v4 board 09, docs/alur-pendaftaran.md).
+
+A parent opens one account and registers any number of children; an adult
+(18+) registers themself. Each child is an *athlete* owned by that account.
+An athlete starts as a draft, gets a REG number when the account sends it,
+and then moves through the club's steps:
+
+    draft -> pending -> trial -> accepted -> active
+                    \\-> declined
+
+The level is never chosen here: a coach sets it after the trial session.
+"""
+import uuid
+from datetime import date, datetime
+
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    String,
+    Text,
+    Uuid,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.models.base import Base, TimestampMixin
+
+ACCOUNT_KINDS = ("parent", "self")
+RELATIONS = ("Ayah", "Ibu", "Wali")
+SEXES = ("L", "P")
+EXPERIENCE = ("none", "self_taught", "club")
+GEAR = ("complete", "skates_only", "advice")
+STATUSES = ("draft", "pending", "trial", "accepted", "active", "declined")
+CONSENTS = ("rules", "risk", "data", "media")
+#: Consents the account must give before anything is sent.
+REQUIRED_CONSENTS = ("rules", "risk", "data")
+
+
+class RegistrantProfile(Base, TimestampMixin):
+    """What a self-registered account adds to a user: who they are to the club."""
+
+    __tablename__ = "registrant_profiles"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    phone: Mapped[str] = mapped_column(String(20), nullable=False)
+    # Ayah / Ibu / Wali for a parent account; empty for an adult athlete.
+    relation: Mapped[str | None] = mapped_column(String(10), nullable=True)
+
+
+class Athlete(Base, TimestampMixin):
+    """A person who will train: a child of the account, or the adult account holder."""
+
+    __tablename__ = "athletes"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # CASCADE: removing an account removes the children's data with it (UU PDP).
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    is_self: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    birth_date: Mapped[date] = mapped_column(Date, nullable=False)
+    sex: Mapped[str] = mapped_column(String(1), nullable=False)
+    experience: Mapped[str] = mapped_column(String(20), nullable=False)
+    previous_club: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    gear: Mapped[str] = mapped_column(String(20), nullable=False)
+
+    # Health: seen by coaches and admins only.
+    health_condition: Mapped[str | None] = mapped_column(Text, nullable=True)
+    allergy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    injury: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Emergency contact. For a child it defaults to the account holder.
+    emergency_same_as_account: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    emergency_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    emergency_phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
+    # RESTRICT: a program someone signed up for cannot be deleted, only switched off.
+    program_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("training_programs.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+
+    status: Mapped[str] = mapped_column(String(20), default="draft", server_default="draft", nullable=False, index=True)
+    reg_no: Mapped[str | None] = mapped_column(String(20), unique=True, nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    media_consent: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+
+    program = relationship("Program", lazy="selectin")
+    consents: Mapped[list["RegistrationConsent"]] = relationship(
+        back_populates="athlete", cascade="all, delete-orphan", lazy="selectin"
+    )
+
+
+class RegistrationConsent(Base):
+    """One consent, as given when the registration was sent.
+
+    Kept per athlete and per kind, with the terms version and who gave it, so
+    the club can show later what was agreed to and when.
+    """
+
+    __tablename__ = "registration_consents"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    athlete_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("athletes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    granted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    terms_version: Mapped[str] = mapped_column(String(20), nullable=False)
+    given_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    given_at: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)
+
+    athlete: Mapped[Athlete] = relationship(back_populates="consents")

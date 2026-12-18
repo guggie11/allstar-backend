@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     # Replies to automatic mail land here (a person reads it); empty = none.
     MAIL_REPLY_TO: str = ""
     MAIL_LOGO_URL: str = "https://allstarinlineskate.com/apple-touch-icon.png"
+    # Self-service registration for parents and adult athletes (design board 09).
+    # Separate from ALLOW_REGISTRATION, which opens the generic template sign-up
+    # and lets Google create bare accounts; this one only opens /registration.
+    REGISTRATION_OPEN: bool = False
+    # Date of the Terms of Service / Privacy Policy agreed to at registration.
+    REGISTRATION_TERMS_VERSION: str = "2026-12-18"
     FRONTEND_URL: str = "http://localhost:5173"
     # Tandai cookie auth Secure; wajib true bila situs dilayani lewat HTTPS.
     COOKIE_SECURE: bool = False
