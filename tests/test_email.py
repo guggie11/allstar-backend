@@ -110,3 +110,14 @@ async def test_a_mail_failure_is_logged_and_the_answer_unchanged(async_client, c
         res = await async_client.post("/api/v1/auth/forgot-password", json={"email": email})
     assert res.status_code == 200
     assert any("password reset email" in r.getMessage() and r.exc_info for r in caplog.records)
+
+
+def test_ssl_and_starttls_together_are_refused_at_start_up():
+    import pytest
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+
+    with pytest.raises(ValidationError, match="exclusive"):
+        Settings(SMTP_SSL=True, SMTP_STARTTLS=True)
+    assert Settings(SMTP_SSL=True).SMTP_SSL is True

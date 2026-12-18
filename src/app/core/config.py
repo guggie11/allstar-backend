@@ -1,3 +1,4 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,6 +33,14 @@ class Settings(BaseSettings):
     # Pendaftaran mandiri lewat /auth/register; mati kecuali diaktifkan.
     ALLOW_REGISTRATION: bool = False
     ALGORITHM: str = "HS256"
+
+    @model_validator(mode="after")
+    def _one_tls_mode(self) -> "Settings":
+        # aiosmtplib refuses both at once, but only when the first mail goes
+        # out; a typo in the env would otherwise silence every email.
+        if self.SMTP_SSL and self.SMTP_STARTTLS:
+            raise ValueError("SMTP_SSL and SMTP_STARTTLS are exclusive: 465 uses SSL, 587 uses STARTTLS")
+        return self
 
     # OAuth / SSO (C2) — all optional, empty = provider disabled
     # Google OAuth
