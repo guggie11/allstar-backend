@@ -1,5 +1,6 @@
 """Auth API router — all /api/v1/auth/* endpoints."""
 import contextlib
+import logging
 import uuid
 
 from fastapi import APIRouter, Cookie, Depends, Request, Response
@@ -30,6 +31,8 @@ from app.schemas.auth import (
     UserResponse,
 )
 from app.schemas.common import SuccessResponse
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 limiter = Limiter(key_func=get_remote_address)
@@ -285,29 +288,33 @@ async def get_me(
 _SUPPORTED_PROVIDERS = {"google", "microsoft", "tgsso"}
 
 
+#: What the login page is told when SSO fails: a fixed code, never free text
+#: (the page shows its own wording; a message in the URL could be forged).
+_OAUTH_ERROR_CODES = {
+    "OAUTH_INVALID_STATE": "expired",
+    "REGISTRATION_DISABLED": "not_registered",
+    "OAUTH_ACCOUNT_INACTIVE": "account_inactive",
+    "OAUTH_EMAIL_UNVERIFIED": "email_unverified",
+    "OAUTH_MISSING_EMAIL": "email_unverified",
+}
+
+
+def _oauth_error(code: str):
+    from urllib.parse import urlencode
+
+    from fastapi.responses import RedirectResponse
+
+    return RedirectResponse(url=f"{settings.OAUTH_ERROR_REDIRECT}?{urlencode({'oauth_error': code})}")
+
+
 @router.get("/oauth/{provider}")
-async def oauth_redirect(
-    provider: str,
-    db: AsyncSession = Depends(get_db),
-):
+async def oauth_redirect(provider: str):
     """Redirect browser to the OAuth provider's authorization page."""
     from fastapi.responses import RedirectResponse
 
-    from app.core.config import settings
-    from app.core.exceptions import AppException
-
-    if provider not in _SUPPORTED_PROVIDERS:
-        raise AppException(
-            "OAUTH_UNSUPPORTED_PROVIDER",
-            f"Provider '{provider}' is not supported. Use: {', '.join(sorted(_SUPPORTED_PROVIDERS))}",
-            400,
-        )
-    if not oauth_service.is_provider_configured(provider, settings):
-        raise AppException(
-            "OAUTH_PROVIDER_NOT_CONFIGURED",
-            f"Provider '{provider}' is not configured. Set the required environment variables.",
-            400,
-        )
+    # The browser navigates here: answer with a page, not JSON.
+    if provider not in _SUPPORTED_PROVIDERS or not oauth_service.is_provider_configured(provider, settings):
+        return _oauth_error("not_configured")
     auth_url = await oauth_service.get_oauth_redirect_url(provider, settings)
     return RedirectResponse(url=auth_url)
 
@@ -315,45 +322,51 @@ async def oauth_redirect(
 @router.get("/oauth/{provider}/callback")
 async def oauth_callback(
     provider: str,
+    request: Request,
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Handle the callback from an OAuth provider."""
+    """Handle the callback from an OAuth provider.
+
+    On success only cookies travel back: the refresh token (httpOnly) and the
+    CSRF token. The login page then asks /auth/refresh for an access token, so
+    no token ever sits in a URL (browser history, proxy logs).
+    """
     from fastapi.responses import RedirectResponse
 
-    from app.core.config import settings
     from app.core.exceptions import AppException
 
-    error_redirect_base = settings.OAUTH_ERROR_REDIRECT
-
     if provider not in _SUPPORTED_PROVIDERS:
-        return RedirectResponse(url=f"{error_redirect_base}?error=unsupported_provider")
-
+        return _oauth_error("failed")
     if error:
-        return RedirectResponse(url=f"{error_redirect_base}?error={error}")
-
+        # access_denied = the user pressed Cancel at the provider.
+        return _oauth_error("cancelled" if error == "access_denied" else "failed")
     if not code or not state:
-        return RedirectResponse(url=f"{error_redirect_base}?error=missing_code_or_state")
+        return _oauth_error("failed")
 
     try:
-        access_token, raw_refresh = await oauth_service.handle_oauth_callback(
-            provider, code, state, db, settings
-        )
+        _access, raw_refresh, user = await oauth_service.handle_oauth_callback(provider, code, state, db, settings)
     except AppException as exc:
-        import urllib.parse
-        err_msg = urllib.parse.quote(exc.message or exc.code)
-        return RedirectResponse(url=f"{error_redirect_base}?error={err_msg}")
-    except Exception:
-        return RedirectResponse(url=f"{error_redirect_base}?error=internal_error")
+        known = _OAUTH_ERROR_CODES.get(exc.code)
+        if known is None:  # provider trouble (token exchange, userinfo): worth a look
+            logger.warning("oauth %s callback failed: %s %s", provider, exc.code, exc.message)
+        return _oauth_error(known or "failed")
+    except Exception:  # noqa: BLE001 - the browser gets a page, the log gets the trace
+        logger.exception("oauth %s callback crashed", provider)
+        return _oauth_error("failed")
 
-    success_url = (
-        f"{settings.OAUTH_SUCCESS_REDIRECT}"
-        f"?access_token={access_token}"
-        f"&token_type=bearer"
-    )
-    response = RedirectResponse(url=success_url)
+    try:
+        await log_action(
+            db, user_id=user.id, action="login", module="auth", entity_id=str(user.id),
+            new_value={"method": provider}, request=request,
+        )
+        await db.commit()
+    except Exception:  # noqa: BLE001 - an audit hiccup must not undo a good login
+        logger.warning("audit of %s login for user %s not saved", provider, user.id, exc_info=True)
+
+    response = RedirectResponse(url=settings.OAUTH_SUCCESS_REDIRECT)
     response.set_cookie(
         "refresh_token",
         raw_refresh,
@@ -362,10 +375,9 @@ async def oauth_callback(
         secure=settings.COOKIE_SECURE,
         max_age=7 * 24 * 3600,
     )
-    csrf_token = str(uuid.uuid4())
     response.set_cookie(
         "csrf_token",
-        csrf_token,
+        str(uuid.uuid4()),
         httponly=False,
         samesite="lax",
         secure=settings.COOKIE_SECURE,

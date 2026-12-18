@@ -76,7 +76,7 @@ class _FakeGoogle:
         return _Resp({"access_token": "provider-token"})
 
     async def get(self, *args, **kwargs):
-        return _Resp({"sub": "g-http", "email": self.email, "name": "Asing"})
+        return _Resp({"sub": "g-http", "email": self.email, "name": "Asing", "email_verified": True})
 
 
 async def test_callback_redirects_unknown_email_to_error_page(async_client, test_db, fake_redis, monkeypatch):
@@ -94,6 +94,6 @@ async def test_callback_redirects_unknown_email_to_error_page(async_client, test
     assert resp.status_code in (302, 307)
     location = urlsplit(resp.headers["location"])
     assert f"{location.scheme}://{location.netloc}{location.path}" == settings.OAUTH_ERROR_REDIRECT
-    assert "belum terdaftar" in parse_qs(location.query)["error"][0]
+    assert parse_qs(location.query)["oauth_error"] == ["not_registered"]
     assert "refresh_token" not in resp.cookies
     assert await _count(test_db, email) == 0
