@@ -2,6 +2,7 @@
 import contextlib
 import csv
 import io
+import logging
 import uuid
 from datetime import date
 
@@ -27,6 +28,8 @@ from app.schemas.user import (
     UpdateUserStatusRequest,
     UserWithRolesResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -108,10 +111,12 @@ async def create_user(
     current_user: dict = Depends(require_permission("users.create")),
 ):
     user, raw_token = await service.create_user(db, name=body.name, email=body.email, role_ids=body.role_ids)
-    # Send invitation email (fire and forget)
-    with contextlib.suppress(Exception):
+    # The user is created either way; a mail failure is logged, not hidden.
+    try:
         from app.api.v1.auth.email import send_invitation_email
         await send_invitation_email(user.email, raw_token)
+    except Exception:  # noqa: BLE001
+        logger.warning("invitation email to %s not sent", user.email, exc_info=True)
 
     with contextlib.suppress(Exception):
         actor_id = current_user.get("sub")
