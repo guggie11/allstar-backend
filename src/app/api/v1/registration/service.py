@@ -1,4 +1,5 @@
 """Self-service registration: accounts, athletes, sending (design v4 board 09)."""
+import re
 import uuid
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
@@ -19,7 +20,7 @@ from app.models.registration import (
     RegistrantProfile,
     RegistrationConsent,
 )
-from app.models.training import Program, Venue
+from app.models.training import ClassLevel, Program, Venue
 from app.models.user import EmailVerification, User
 from app.schemas.registration import AccountCreate, AccountUpdate, AthleteIn, AthleteOut, SubmitIn
 
@@ -70,20 +71,56 @@ def _hhmm(t) -> str:
     return t.strftime("%H.%M")
 
 
-def schedule_text(program: Program, venues: dict[uuid.UUID, str]) -> str:
-    """'Sabtu & Minggu · 10.00–14.00 · Lucky Square Lt. 5', one part per distinct time and place."""
-    groups: dict[tuple, list[int]] = defaultdict(list)
+def _level_group(names: list[str]) -> str:
+    """'Canopus 1', 'Canopus 2', 'Sirius' -> 'Canopus & Sirius' (as the design writes it)."""
+    bases: list[str] = []
+    for name in names:
+        base = re.sub(r"\s+\d+$", "", name)
+        if base not in bases:
+            bases.append(base)
+    return bases[0] if len(bases) == 1 else ", ".join(bases[:-1]) + " & " + bases[-1]
+
+
+def _day_list(days: list[int]) -> str:
+    names = [DAYS[d] for d in sorted(days)]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " & " + names[-1]
+
+
+def schedule_text(program: Program, venues: dict[uuid.UUID, str], levels: dict[uuid.UUID, tuple[int, str]]) -> str:
+    """'Sabtu & Minggu · Swift 10.00–12.00, Canopus & Sirius 10.00–14.00 · Lucky Square Lt. 5'.
+
+    One part per set of days and place; within it one time per group of
+    classes (a slot without a class meets with all of them).
+    """
+    # (start, end, venue) -> days, and the classes meeting then
+    times: dict[tuple, dict] = {}
     for slot in program.slots:
-        key = (slot.start_time, slot.end_time, venues.get(slot.venue_id) if slot.venue_id else None)
-        if slot.weekday not in groups[key]:
-            groups[key].append(slot.weekday)
-    if not groups:
+        venue = venues.get(slot.venue_id) if slot.venue_id else None
+        t = times.setdefault((slot.start_time, slot.end_time, venue), {"days": set(), "levels": set()})
+        t["days"].add(slot.weekday)
+        t["levels"].add(slot.class_level_id)
+    if not times:
         return "Jadwal disepakati bersama coach" if program.kind == "private" else "Jadwal diumumkan"
+
+    places: dict[tuple, list] = defaultdict(list)
+    for (start, end, venue), t in times.items():
+        places[(frozenset(t["days"]), venue)].append((start, end, t["levels"]))
+
     parts = []
-    for (start, end, venue), days in sorted(groups.items(), key=lambda kv: (min(kv[1]), kv[0][0])):
-        names = [DAYS[d] for d in sorted(days)]
-        when = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " & " + names[-1]
-        parts.append(" · ".join(x for x in (when, f"{_hhmm(start)}–{_hhmm(end)}", venue) if x))
+    for (days, venue), entries in sorted(places.items(), key=lambda kv: (min(kv[0][0]), kv[0][1] or "")):
+        def order(entry):
+            known = [levels[i][0] for i in entry[2] if i in levels]
+            return (min(known) if known else -1, entry[0])
+
+        shown = []
+        for start, end, ids in sorted(entries, key=order):
+            when = f"{_hhmm(start)}–{_hhmm(end)}"
+            if None in ids or not ids:
+                shown.append(when)
+            else:
+                names = [levels[i][1] for i in sorted((i for i in ids if i in levels), key=lambda i: levels[i][0])]
+                shown.append(f"{_level_group(names)} {when}" if names else when)
+        parts.append(" · ".join(x for x in (_day_list(list(days)), ", ".join(shown), venue) if x))
     return "; ".join(parts)
 
 
@@ -92,8 +129,9 @@ async def list_programs(db: AsyncSession) -> list[dict]:
         await db.execute(select(Program).where(Program.is_active.is_(True)).order_by(Program.order_index, Program.name))
     ).scalars().all()
     venues = {v.id: v.name for v in (await db.execute(select(Venue))).scalars().all()}
+    levels = {lv.id: (lv.order_index, lv.name) for lv in (await db.execute(select(ClassLevel))).scalars().all()}
     return [
-        {"id": p.id, "name": p.name, "kind": p.kind, "schedule": schedule_text(p, venues)}
+        {"id": p.id, "name": p.name, "kind": p.kind, "schedule": schedule_text(p, venues, levels)}
         for p in programs
     ]
 

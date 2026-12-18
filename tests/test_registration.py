@@ -236,6 +236,35 @@ async def test_programs_list_active_ones_with_their_weekly_times(async_client, t
     assert rows[on]["schedule"].startswith("Sabtu & Minggu · 10.00–14.00 · Reg venue ")
 
 
+async def test_the_schedule_names_the_classes_like_the_design(async_client, test_db):
+    from tests.test_training import _seeded
+
+    d = await _seeded(test_db)
+    lv = d["level"]
+    venue = Venue(id=uuid.uuid4(), name=f"Reg venue {uuid.uuid4().hex[:6]}")
+    prog = Program(id=uuid.uuid4(), name=f"Reg prog {uuid.uuid4().hex[:6]}", kind="regular", order_index=99)
+    test_db.add_all([venue, prog])
+    await test_db.flush()
+    for day in (5, 6):
+        test_db.add(ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=day, start_time=time(10),
+                                end_time=time(12), venue_id=venue.id, class_level_id=lv["Swift"].id))
+        for name in ("Sirius", "Canopus 1", "Canopus 2", "Canopus 3"):
+            test_db.add(ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=day, start_time=time(10),
+                                    end_time=time(14), venue_id=venue.id, class_level_id=lv[name].id))
+    # Another place, another day, every class.
+    other = Venue(id=uuid.uuid4(), name=f"Reg venue {uuid.uuid4().hex[:6]}")
+    test_db.add(other)
+    await test_db.flush()
+    test_db.add(ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=2, start_time=time(18, 30),
+                            end_time=time(20, 30), venue_id=other.id))
+    await test_db.commit()
+    rows = {r["id"]: r for r in (await async_client.get(f"{API}/programs")).json()["data"]}
+    assert rows[str(prog.id)]["schedule"] == (
+        f"Rabu · 18.30–20.30 · {other.name}; "
+        f"Sabtu & Minggu · Swift 10.00–12.00, Canopus & Sirius 10.00–14.00 · {venue.name}"
+    )
+
+
 # ── Athletes ────────────────────────────────────────────────────────────────
 
 async def test_a_parent_saves_several_children_with_age_and_category(async_client, test_db):
@@ -540,3 +569,16 @@ async def test_a_lost_audit_entry_does_not_fail_sending(async_client, test_db):
     assert sent.status_code == 200, sent.text
     assert mail.await_args.args[0] == body["email"]
 
+
+
+def test_schedule_orders_classes_by_their_place_not_their_id():
+    from types import SimpleNamespace
+
+    from app.api.v1.registration.service import schedule_text
+
+    sirius, canopus, swift = uuid.UUID(int=1), uuid.UUID(int=2), uuid.UUID(int=3)
+    levels = {sirius: (4, "Sirius"), canopus: (1, "Canopus 1"), swift: (0, "Swift")}
+    slots = [SimpleNamespace(weekday=5, start_time=time(10), end_time=e, venue_id=None, class_level_id=i)
+             for i, e in ((sirius, time(14)), (canopus, time(14)), (swift, time(12)))]
+    prog = SimpleNamespace(slots=slots, kind="regular")
+    assert schedule_text(prog, {}, levels) == "Sabtu · Swift 10.00–12.00, Canopus & Sirius 10.00–14.00"
