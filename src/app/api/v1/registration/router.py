@@ -7,13 +7,14 @@ club's side of the process (reviewing, trial session, accepting) comes later.
 import logging
 import uuid
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Cookie, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db
 from app.api.v1.auth import email as email_service
 from app.api.v1.auth.oauth import _issue_tokens
 from app.api.v1.auth.router import limiter  # one limiter: tests switch it off in one place
+from app.api.v1.registration import google as google_signup
 from app.api.v1.registration import service
 from app.core.audit import audit_after_commit
 from app.core.config import settings
@@ -26,6 +27,8 @@ from app.schemas.registration import (
     AccountUpdate,
     AthleteIn,
     AthleteOut,
+    GoogleAccountCreate,
+    GoogleSignupOut,
     ProgramOption,
     RegistrationOut,
     SubmitIn,
@@ -105,6 +108,40 @@ async def create_account(
     return SuccessResponse(
         data=TokenResponse(access_token=access_token, user=UserBriefResponse.model_validate(user)),
         message="Akun dibuat. Cek email untuk verifikasi.",
+    )
+
+
+@router.get("/google", response_model=SuccessResponse[GoogleSignupOut])
+async def google_details(allstar_signup: str | None = Cookie(default=None)):
+    """The name and email Google gave, to show on the Daftar page."""
+    _require_open()
+    g = await google_signup.peek(allstar_signup)
+    return SuccessResponse(data=GoogleSignupOut(email=g["email"], name=g["name"]), message="OK")
+
+
+@router.post("/google/account", response_model=SuccessResponse[TokenResponse], status_code=201)
+@limiter.limit("5/hour")
+async def create_google_account(
+    request: Request,
+    response: Response,
+    body: GoogleAccountCreate,
+    allstar_signup: str | None = Cookie(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Step 1 with Google: the account is verified and linked to Google, no password."""
+    _require_open()
+    google = await google_signup.take(allstar_signup)
+    user = await google_signup.create_account(db, google, body.kind, body.name, body.phone, body.relation)
+    access_token, raw_refresh = await _issue_tokens(db, user)
+    await audit_after_commit(
+        db, action="create", module="registration", user_id=user.id, entity_id=str(user.id),
+        new_value={"kind": body.kind, "method": google["provider"]}, request=request, refresh=(user,),
+    )
+    _set_session(response, raw_refresh)
+    google_signup.clear_ticket_cookie(response)
+    return SuccessResponse(
+        data=TokenResponse(access_token=access_token, user=UserBriefResponse.model_validate(user)),
+        message="Akun dibuat dengan Google",
     )
 
 

@@ -11,6 +11,12 @@ from app.core.redis import redis_client
 
 logger = logging.getLogger(__name__)
 
+
+def _utcnow():
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).replace(tzinfo=None)
+
 if TYPE_CHECKING:
     from app.models.user import User
 
@@ -38,6 +44,23 @@ PROVIDERS: dict[str, dict] = {
 }
 
 _STATE_TTL = 300  # 5 minutes
+
+#: Where the sign-in started. "register" = the Daftar page (design board 09).
+INTENTS = ("login", "register")
+
+
+class UnknownAccount(Exception):
+    """The provider vouched for an address that has no account here.
+
+    Carries what the provider said, so the caller can offer registration.
+    """
+
+    def __init__(self, provider: str, oauth_id: str, email: str, name: str):
+        super().__init__(email)
+        self.provider = provider
+        self.oauth_id = oauth_id
+        self.email = email
+        self.name = name
 
 
 def _get_provider_config(provider: str, settings) -> dict:
@@ -74,11 +97,15 @@ def is_provider_configured(provider: str, settings) -> bool:
     return bool(cfg.get("client_id"))
 
 
-async def get_oauth_redirect_url(provider: str, settings) -> str:
-    """Generate the authorization URL and persist state in Redis (5 min TTL)."""
+async def get_oauth_redirect_url(provider: str, settings, intent: str = "login") -> str:
+    """Generate the authorization URL and persist state in Redis (5 min TTL).
+
+    The state remembers where the sign-in started, so the callback can send
+    the browser back to the same page.
+    """
     cfg = _get_provider_config(provider, settings)
     state = str(uuid.uuid4())
-    await redis_client.setex(f"oauth_state:{state}", _STATE_TTL, provider)
+    await redis_client.setex(f"oauth_state:{state}", _STATE_TTL, f"{provider}:{intent}")
 
     import urllib.parse
 
@@ -97,27 +124,39 @@ async def get_oauth_redirect_url(provider: str, settings) -> str:
     return cfg["auth_url"] + "?" + urllib.parse.urlencode(params)
 
 
+async def read_state(provider: str, state: str) -> str:
+    """Consume the state; return the intent it was created with.
+
+    Raises OAUTH_INVALID_STATE when it is unknown, expired, used, or belongs
+    to another provider.
+    """
+    from app.core.exceptions import AppException
+
+    # GETDEL: a state works once, even when two callbacks race.
+    stored = await redis_client.getdel(f"oauth_state:{state}")
+    if not stored:
+        raise AppException("OAUTH_INVALID_STATE", "Invalid or expired OAuth state", 400)
+    stored = stored if isinstance(stored, str) else stored.decode()
+    # States written before intents existed hold just the provider.
+    stored_provider, _, intent = stored.partition(":")
+    if stored_provider != provider:
+        raise AppException("OAUTH_INVALID_STATE", "State mismatch", 400)
+    return intent if intent in INTENTS else "login"
+
+
 async def handle_oauth_callback(
     provider: str,
     code: str,
-    state: str,
     db: AsyncSession,
     settings,
 ) -> tuple[str, str, "User"]:
     """
-    Validate state, exchange code for tokens, fetch user info.
+    Exchange the code, fetch the user's details, sign them in.
+    The caller has already consumed the state (read_state).
     Returns (jwt_access_token, raw_refresh_token, user).
+    Raises UnknownAccount when the address has no account and sign-up is closed.
     """
     from app.core.exceptions import AppException
-
-    # 1. Validate state from Redis
-    stored_provider = await redis_client.get(f"oauth_state:{state}")
-    if not stored_provider:
-        raise AppException("OAUTH_INVALID_STATE", "Invalid or expired OAuth state", 400)
-    stored = stored_provider if isinstance(stored_provider, str) else stored_provider.decode()
-    if stored != provider:
-        raise AppException("OAUTH_INVALID_STATE", "State mismatch", 400)
-    await redis_client.delete(f"oauth_state:{state}")
 
     cfg = _get_provider_config(provider, settings)
 
@@ -264,6 +303,23 @@ async def get_or_create_oauth_user(
         if user.status == "pending" or not user.is_verified:
             # Invited or unverified: signing in with the provider proves the
             # address, just as the invitation or verification link would.
+            if not user.is_verified and user.password_hash:
+                # Anyone can open a self-registration with someone else's
+                # address and a password of their choosing. Once the real owner
+                # proves the address, that password must not open the account:
+                # drop it and every session it started. The owner can set a new
+                # one through "Lupa kata sandi".
+                from sqlalchemy import update
+
+                from app.models.token import RefreshToken
+
+                user.password_hash = None
+                await db.execute(
+                    update(RefreshToken)
+                    .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+                    .values(revoked_at=_utcnow())
+                )
+                logger.warning("user %s: unverified password dropped on %s sign-in", user.id, provider)
             user.status = "active"
             user.is_verified = True
         if user.oauth_id and (user.oauth_provider, user.oauth_id) != (provider, oauth_id):
@@ -281,11 +337,9 @@ async def get_or_create_oauth_user(
         return user
 
     if not allow_create:
-        raise AppException(
-            "REGISTRATION_DISABLED",
-            "Email ini belum terdaftar. Hubungi pengurus klub untuk dibuatkan akun.",
-            403,
-        )
+        # The router turns this into "no account": an offer to register when
+        # self-registration is open, a polite refusal when it is not.
+        raise UnknownAccount(provider, oauth_id, email, name)
 
     # Create new user
     import uuid as _uuid

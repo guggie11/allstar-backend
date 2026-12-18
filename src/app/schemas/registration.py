@@ -21,6 +21,13 @@ def normalize_phone(value: str) -> str:
     return digits
 
 
+def full_name(value: str) -> str:
+    value = " ".join((value or "").split())
+    if len(value) < 3 or len(value) > 100:
+        raise ValueError("Isi nama lengkap.")
+    return value
+
+
 def _clean(value: str | None) -> str | None:
     value = (value or "").strip()
     return value or None
@@ -36,10 +43,7 @@ class AccountCreate(RegisterRequest):
     @field_validator("name")
     @classmethod
     def _name(cls, v: str) -> str:
-        v = " ".join(v.split())
-        if len(v) < 3 or len(v) > 100:
-            raise ValueError("Isi nama lengkap.")
-        return v
+        return full_name(v)
 
     @field_validator("phone")
     @classmethod
@@ -55,6 +59,38 @@ class AccountCreate(RegisterRequest):
         return self
 
 
+class GoogleAccountCreate(BaseModel):
+    """Step 1 with Google: name and email came from Google, no password."""
+
+    kind: Literal["parent", "self"]
+    name: str
+    phone: str
+    relation: Literal["Ayah", "Ibu", "Wali"] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        return full_name(v)
+
+    @field_validator("phone")
+    @classmethod
+    def _phone(cls, v: str) -> str:
+        return normalize_phone(v)
+
+    @model_validator(mode="after")
+    def _relation(self) -> "GoogleAccountCreate":
+        if self.kind == "parent" and self.relation is None:
+            raise ValueError("Pilih hubungan dengan anak.")
+        if self.kind == "self":
+            self.relation = None
+        return self
+
+
+class GoogleSignupOut(BaseModel):
+    email: EmailStr
+    name: str
+
+
 class AccountUpdate(BaseModel):
     name: str | None = None
     phone: str | None = None
@@ -63,12 +99,7 @@ class AccountUpdate(BaseModel):
     @field_validator("name")
     @classmethod
     def _name(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        v = " ".join(v.split())
-        if len(v) < 3 or len(v) > 100:
-            raise ValueError("Isi nama lengkap.")
-        return v
+        return None if v is None else full_name(v)
 
     @field_validator("phone")
     @classmethod
@@ -96,10 +127,7 @@ class AthleteIn(BaseModel):
     @field_validator("name")
     @classmethod
     def _name(cls, v: str) -> str:
-        v = " ".join(v.split())
-        if len(v) < 3 or len(v) > 100:
-            raise ValueError("Isi nama lengkap.")
-        return v
+        return full_name(v)
 
     @field_validator("previous_club", "health_condition", "allergy", "injury", "emergency_name")
     @classmethod
