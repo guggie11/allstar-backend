@@ -45,7 +45,8 @@ class Settings(BaseSettings):
 
     # Frontend redirect URLs after OAuth
     OAUTH_SUCCESS_REDIRECT: str = "http://localhost:5173/oauth/callback"
-    OAUTH_ERROR_REDIRECT: str = "http://localhost:5173/oauth/error"
+    # Gets ?oauth_error=<code>; the login page shows the matching message.
+    OAUTH_ERROR_REDIRECT: str = "http://localhost:5173/login"
 
     @property
     def cors_origins_list(self) -> list[str]:

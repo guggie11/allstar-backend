@@ -1,11 +1,15 @@
 """Provider-agnostic OAuth/SSO helper (Google, Microsoft, TGSSO via OIDC)."""
 import uuid
+from typing import TYPE_CHECKING
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import redis_client
+
+if TYPE_CHECKING:
+    from app.models.user import User
 
 # ---------------------------------------------------------------------------
 # Provider registry
@@ -82,9 +86,10 @@ async def get_oauth_redirect_url(provider: str, settings) -> str:
         "scope": cfg["scope"],
         "state": state,
     }
-    # Google requires access_type for offline access
     if provider == "google":
         params["access_type"] = "online"
+        # Families share devices: let the user pick which Google account.
+        params["prompt"] = "select_account"
 
     return cfg["auth_url"] + "?" + urllib.parse.urlencode(params)
 
@@ -95,10 +100,10 @@ async def handle_oauth_callback(
     state: str,
     db: AsyncSession,
     settings,
-) -> tuple[str, str]:
+) -> tuple[str, str, "User"]:
     """
     Validate state, exchange code for tokens, fetch user info.
-    Returns (jwt_access_token, raw_refresh_token).
+    Returns (jwt_access_token, raw_refresh_token, user).
     """
     from app.core.exceptions import AppException
 
@@ -171,6 +176,12 @@ async def handle_oauth_callback(
 
     if not email:
         raise AppException("OAUTH_MISSING_EMAIL", "Provider did not return an email address", 400)
+    # Linking by email is only safe when the provider vouches for it: Google
+    # says so in email_verified. Anyone else who says False is refused too.
+    verified = userinfo.get("email_verified")
+    if verified is False or (provider == "google" and verified is not True):
+        raise AppException("OAUTH_EMAIL_UNVERIFIED", "The provider has not verified this email address", 400)
+    email = email.strip().lower()
 
     # 4. Get or create user
     user = await get_or_create_oauth_user(
@@ -184,7 +195,7 @@ async def handle_oauth_callback(
 
     # 5. Issue JWT + refresh token
     access_token, raw_refresh = await _issue_tokens(db, user)
-    return access_token, raw_refresh
+    return access_token, raw_refresh, user
 
 
 async def _issue_tokens(db: AsyncSession, user) -> tuple[str, str]:
@@ -193,7 +204,7 @@ async def _issue_tokens(db: AsyncSession, user) -> tuple[str, str]:
     from datetime import UTC, datetime, timedelta
 
     from app.core.security import create_access_token, create_raw_refresh_token
-    from app.models.token import RefreshToken
+    from app.models.token import LoginAttempt, RefreshToken
 
     def _now() -> datetime:
         return datetime.now(UTC).replace(tzinfo=None)
@@ -210,6 +221,10 @@ async def _issue_tokens(db: AsyncSession, user) -> tuple[str, str]:
         user_agent=None,
     )
     db.add(refresh_token)
+    # Same bookkeeping as a password login.
+    user.last_login_at = _now()
+    user.failed_login_count = 0
+    db.add(LoginAttempt(id=_uuid.uuid4(), email=user.email, ip_address=None, success=True))
     await db.commit()
     return access_token, raw_refresh
 
@@ -227,16 +242,27 @@ async def get_or_create_oauth_user(
     An unknown email gets a new active user only when ``allow_create`` is set
     (ALLOW_REGISTRATION); otherwise SSO would bypass closed self sign-up.
     """
+    from sqlalchemy import func
+
     from app.core.exceptions import AppException
     from app.models.user import User
 
     result = await db.execute(
-        select(User).where(User.email == email, User.deleted_at.is_(None))
+        select(User).where(func.lower(User.email) == email.lower(), User.deleted_at.is_(None))
     )
     user = result.scalar_one_or_none()
 
     if user:
-        # Update oauth fields if not set or changed
+        if user.status not in ("active", "pending"):
+            # Switched off by the club (inactive, suspended): Google is no way round it.
+            raise AppException(
+                "OAUTH_ACCOUNT_INACTIVE", "Akun Anda nonaktif. Hubungi pengurus klub.", 403
+            )
+        if user.status == "pending" or not user.is_verified:
+            # Invited or unverified: signing in with the provider proves the
+            # address, just as the invitation or verification link would.
+            user.status = "active"
+            user.is_verified = True
         user.oauth_provider = provider
         user.oauth_id = oauth_id
         await db.commit()
