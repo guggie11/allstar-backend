@@ -52,9 +52,12 @@ async def register(
             status_code=403,
         )
     user, raw_token = await service.register_user(db, body.name, body.email, body.password)
-    # Send verification email (fire-and-forget — don't fail if SMTP unavailable)
-    with contextlib.suppress(Exception):
+    # The account exists either way; a mail failure is logged, the user can
+    # ask for the link again.
+    try:
         await email_service.send_verification_email(user.email, raw_token)
+    except Exception:  # noqa: BLE001
+        logger.warning("verification email to %s not sent", user.email, exc_info=True)
     return SuccessResponse(
         data={"id": str(user.id), "email": user.email, "name": user.name, "status": user.status},
         message="Registrasi berhasil, cek email untuk verifikasi",
@@ -215,8 +218,11 @@ async def forgot_password(
 ):
     raw_token = await service.forgot_password(db, body.email)
     if raw_token:
-        with contextlib.suppress(Exception):
+        # Same answer either way (no account probing); the failure is logged.
+        try:
             await email_service.send_reset_email(body.email, raw_token)
+        except Exception:  # noqa: BLE001
+            logger.warning("password reset email to %s not sent", body.email, exc_info=True)
     return SuccessResponse(data=None, message="Jika email terdaftar, link reset akan dikirim")
 
 
@@ -245,8 +251,10 @@ async def resend_verification(
 ):
     raw_token = await service.resend_verification(db, body.email)
     if raw_token:
-        with contextlib.suppress(Exception):
+        try:
             await email_service.send_verification_email(body.email, raw_token)
+        except Exception:  # noqa: BLE001
+            logger.warning("verification email to %s not sent", body.email, exc_info=True)
     return SuccessResponse(
         data=None,
         message="Jika email terdaftar dan belum diverifikasi, email akan dikirim",
