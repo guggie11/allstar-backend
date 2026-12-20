@@ -9,6 +9,7 @@ from app.api.v1.menus import router as menus_router
 from app.api.v1.notifications import router as notifications_router
 from app.api.v1.permissions import router as permissions_router
 from app.api.v1.profile import router as profile_router
+from app.api.v1.registration.admin_router import router as admin_registrations_router
 from app.api.v1.registration.router import router as registration_router
 from app.api.v1.roles.router import router as roles_router
 from app.api.v1.settings import router as settings_router
@@ -30,3 +31,4 @@ router.include_router(audit_logs_router)
 router.include_router(settings_router)
 router.include_router(notifications_router)
 router.include_router(registration_router)
+router.include_router(admin_registrations_router)

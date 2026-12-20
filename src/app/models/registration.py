@@ -14,12 +14,17 @@ import uuid
 from datetime import date, datetime
 
 from sqlalchemy import (
+    JSON,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
+    Integer,
+    SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -35,6 +40,41 @@ STATUSES = ("draft", "pending", "trial", "accepted", "active", "declined")
 CONSENTS = ("rules", "risk", "data", "media")
 #: Consents the account must give before anything is sent.
 REQUIRED_CONSENTS = ("rules", "risk", "data")
+#: Keys of Athlete.review_checks (Tahap A, admin registration review).
+REVIEW_CHECK_KEYS = ("data", "setuju", "kontak", "sehat")
+#: Reject reasons admitted by POST /{id}/reject (contract, pendaftaran-a-api.md).
+REJECT_REASONS = (
+    "Usia belum memenuhi",
+    "Perlu surat izin dokter dulu",
+    "Kelas penuh · masuk daftar tunggu",
+    "Tidak hadir sesi coba 2 kali",
+    "Lainnya",
+)
+
+
+class TrialSession(Base, TimestampMixin):
+    """One real occurrence of a trial session: a program slot on one date.
+
+    Several athletes can share a session (up to `capacity`); the booked count
+    is derived from athletes pointing at it, never stored twice.
+    """
+
+    __tablename__ = "trial_sessions"
+    __table_args__ = (
+        UniqueConstraint("program_slot_id", "date", name="uq_trial_sessions_slot_date"),
+        CheckConstraint("capacity >= 1 AND capacity <= 30", name="ck_trial_sessions_capacity_range"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # RESTRICT: a slot a real trial session was booked against cannot vanish underneath it.
+    program_slot_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("training_program_slots.id", ondelete="RESTRICT"),
+        nullable=False, index=True,
+    )
+    date: Mapped[date] = mapped_column(Date, nullable=False)
+    capacity: Mapped[int] = mapped_column(Integer, default=6, server_default="6", nullable=False)
+
+    program_slot = relationship("ProgramSlot", lazy="selectin")
 
 
 class RegistrantProfile(Base, TimestampMixin):
@@ -92,10 +132,37 @@ class Athlete(Base, TimestampMixin):
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
     media_consent: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
 
+    # ── Admin registration review (Tahap A, pendaftaran-a-api.md) ──────────
+    # Keys: data, setuju, kontak, sehat (all bool). {} until an admin opens the file.
+    review_checks: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}", nullable=False)
+    # SET NULL: a trial session can be deleted (it never is here) without losing the athlete.
+    trial_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("trial_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    trial_coach_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("coach_profiles.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    trial_contacted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    #: None = attendance not recorded yet.
+    trial_attended: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    trial_absences: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0", nullable=False)
+    trial_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+
+    decision_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    # SET NULL: removing the admin who decided must not erase the decision itself.
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
     program = relationship("Program", lazy="selectin")
     consents: Mapped[list["RegistrationConsent"]] = relationship(
         back_populates="athlete", cascade="all, delete-orphan", lazy="selectin"
     )
+    trial_session: Mapped["TrialSession | None"] = relationship(lazy="selectin")
+    trial_coach = relationship("CoachProfile", lazy="selectin", foreign_keys=[trial_coach_id])
+    decided_by_user = relationship("User", lazy="selectin", foreign_keys=[decided_by])
 
 
 class RegistrationConsent(Base):

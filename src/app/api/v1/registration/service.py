@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,16 +12,46 @@ from app.core import exceptions as exc
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.security import hash_password, sha256_hex
+from app.models.coach import CoachProfile
 from app.models.rbac import Role, UserRole
 from app.models.registration import (
     REQUIRED_CONSENTS,
+    REVIEW_CHECK_KEYS,
     Athlete,
     RegistrantProfile,
     RegistrationConsent,
+    TrialSession,
 )
-from app.models.training import Program, Venue
+from app.models.training import ClassLevel, Program, ProgramSlot, Venue
 from app.models.user import EmailVerification, User
-from app.schemas.registration import AccountCreate, AccountUpdate, AthleteIn, AthleteOut, SubmitIn
+from app.schemas.registration import (
+    AccountCreate,
+    AccountUpdate,
+    AdminRegistrationDetail,
+    AdminRegistrationItem,
+    AdminRegistrationList,
+    AthleteIn,
+    AthleteOut,
+    AttendanceIn,
+    CapacityIn,
+    ChecksIn,
+    ChecksOut,
+    CoachOut,
+    CoachRef,
+    Counts,
+    DecisionOut,
+    ListTrialOut,
+    ParentDecisionOut,
+    ParentRef,
+    ParentTrialOut,
+    ProgramRef,
+    RejectIn,
+    ScheduleIn,
+    SubmitIn,
+    TrialContactIn,
+    TrialDetailOut,
+    TrialSlotItem,
+)
 
 CLUB_TZ = ZoneInfo("Asia/Jakarta")
 DAYS = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
@@ -183,8 +213,20 @@ async def update_account(db: AsyncSession, user_id: uuid.UUID, body: AccountUpda
 
 # ── Athletes ────────────────────────────────────────────────────────────────
 
-def athlete_out(a: Athlete, today: date | None = None) -> AthleteOut:
+def athlete_out(a: Athlete, today: date | None = None, venues: dict[uuid.UUID, str] | None = None) -> AthleteOut:
     age = age_on(a.birth_date, today or club_today())
+    stage = stage_of(a)
+    trial = None
+    if stage in ("jadwal", "asesmen") and a.trial_session is not None:
+        sess, slot = a.trial_session, a.trial_session.program_slot
+        trial = ParentTrialOut(
+            date=sess.date, start=slot.start_time, end=slot.end_time,
+            venue=(venues or {}).get(slot.venue_id) if slot else None,
+            coach_name=a.trial_coach.user.name if a.trial_coach and a.trial_coach.user else None,
+        )
+    decision = None
+    if a.status == "declined":
+        decision = ParentDecisionOut(reason=a.decision_reason or "", note=a.decision_note)
     return AthleteOut(
         id=a.id, is_self=a.is_self, name=a.name, birth_date=a.birth_date, age=age, age_category=age_category(age),
         sex=a.sex, experience=a.experience, previous_club=a.previous_club, gear=a.gear,
@@ -192,7 +234,7 @@ def athlete_out(a: Athlete, today: date | None = None) -> AthleteOut:
         emergency_same_as_account=a.emergency_same_as_account, emergency_name=a.emergency_name,
         emergency_phone=a.emergency_phone, program_id=a.program_id,
         program_name=a.program.name if a.program else "", status=a.status, reg_no=a.reg_no,
-        submitted_at=a.submitted_at, media_consent=a.media_consent,
+        submitted_at=a.submitted_at, media_consent=a.media_consent, trial=trial, decision=decision,
     )
 
 
@@ -344,3 +386,371 @@ async def submit(db: AsyncSession, user: User, body: SubmitIn) -> list[Athlete]:
             continue
         return [await _reload(db, a.id) for a in drafts]
     raise AssertionError("unreachable")
+
+
+# ── Admin registration review — Tahap A (pendaftaran-a-api.md) ─────────────
+
+#: Order the admin list by stage, "baru" first.
+_STAGE_RANK = {"baru": 0, "jadwal": 1, "asesmen": 2, "selesai": 3}
+
+
+def stage_of(a: Athlete) -> str:
+    """Derived, never stored (contract §Tahap)."""
+    if a.status == "declined":
+        return "selesai"
+    if a.status == "trial":
+        return "asesmen" if a.trial_attended else "jadwal"
+    return "baru"  # pending, including right after a "tidak hadir"
+
+
+def _wib_date(value: datetime) -> date:
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return aware.astimezone(CLUB_TZ).date()
+
+
+def waiting_days(submitted_at: datetime | None, stage: str, today: date) -> int:
+    """Calendar days in WIB since submission; a finished review waits for nothing."""
+    if stage == "selesai" or submitted_at is None:
+        return 0
+    return (today - _wib_date(submitted_at)).days
+
+
+def trial_window(today: date) -> list[date]:
+    """28 days, starting tomorrow (WIB) — the window a trial session can fall in."""
+    start = today + timedelta(days=1)
+    return [start + timedelta(days=i) for i in range(28)]
+
+
+async def venues_map(db: AsyncSession) -> dict[uuid.UUID, str]:
+    return {v.id: v.name for v in (await db.execute(select(Venue))).scalars().all()}
+
+
+async def _levels_map(db: AsyncSession) -> dict[uuid.UUID, str]:
+    return {lv.id: lv.name for lv in (await db.execute(select(ClassLevel))).scalars().all()}
+
+
+async def _admin_athlete(db: AsyncSession, athlete_id: uuid.UUID) -> Athlete:
+    """An athlete as the admin review sees it — a draft was never sent, so it is 'missing' here."""
+    athlete = await db.get(Athlete, athlete_id)
+    if athlete is None or athlete.status == "draft":
+        raise _not_found()
+    return athlete
+
+
+async def _booked_counts(db: AsyncSession, session_ids: list[uuid.UUID], exclude: uuid.UUID | None = None) -> dict:
+    """session_id -> number of children holding that trial, attendance null or true."""
+    if not session_ids:
+        return {}
+    stmt = select(Athlete.trial_session_id, func.count()).where(
+        Athlete.trial_session_id.in_(session_ids),
+        Athlete.status == "trial",
+        or_(Athlete.trial_attended.is_(None), Athlete.trial_attended.is_(True)),
+    )
+    if exclude is not None:
+        stmt = stmt.where(Athlete.id != exclude)
+    rows = (await db.execute(stmt.group_by(Athlete.trial_session_id))).all()
+    return dict(rows)
+
+
+async def list_admin_registrations(
+    db: AsyncSession, stage: str, q: str | None, page: int, per_page: int
+) -> AdminRegistrationList:
+    rows = list((await db.execute(select(Athlete).where(Athlete.status != "draft"))).scalars().all())
+    today = club_today()
+    account_ids = {a.account_id for a in rows}
+    accounts = (
+        {u.id: u for u in (await db.execute(select(User).where(User.id.in_(account_ids)))).scalars().all()}
+        if account_ids else {}
+    )
+    venues = await venues_map(db)
+
+    enriched = [(a, stage_of(a)) for a in rows]
+    enriched = [(a, s, waiting_days(a.submitted_at, s, today)) for a, s in enriched]
+
+    counts = Counts(
+        semua=len(enriched),
+        baru=sum(1 for _, s, _ in enriched if s == "baru"),
+        jadwal=sum(1 for _, s, _ in enriched if s == "jadwal"),
+        asesmen=sum(1 for _, s, _ in enriched if s == "asesmen"),
+        selesai=sum(1 for _, s, _ in enriched if s == "selesai"),
+        baru_menunggu_2_hari=sum(1 for _, s, wd in enriched if s == "baru" and wd >= 2),
+    )
+
+    if stage and stage != "semua":
+        enriched = [e for e in enriched if e[1] == stage]
+    if q:
+        needle = q.strip().lower()
+        enriched = [
+            e for e in enriched
+            if needle in e[0].name.lower() or needle in (e[0].reg_no or "").lower()
+        ]
+
+    enriched.sort(key=lambda e: (_STAGE_RANK[e[1]], e[0].submitted_at or datetime.min))
+    total = len(enriched)
+    start = (page - 1) * per_page
+    page_rows = enriched[start:start + per_page]
+
+    items = []
+    for a, s, wd in page_rows:
+        age = age_on(a.birth_date, today)
+        trial = None
+        if a.trial_session_id and a.trial_session is not None:
+            sess, slot = a.trial_session, a.trial_session.program_slot
+            trial = ListTrialOut(
+                date=sess.date, start=slot.start_time, end=slot.end_time,
+                venue=venues.get(slot.venue_id) if slot else None,
+            )
+        parent = accounts.get(a.account_id)
+        items.append(AdminRegistrationItem(
+            id=a.id, reg_no=a.reg_no or "", name=a.name, age=age, age_category=age_category(age),
+            program=ProgramRef(id=a.program_id, name=a.program.name if a.program else ""),
+            parent_name=parent.name if parent else "",
+            stage=s, status=a.status, submitted_at=a.submitted_at, waiting_days=wd, trial=trial,
+            decision_reason=a.decision_reason if s == "selesai" else None,
+        ))
+    return AdminRegistrationList(items=items, counts=counts, total=total, page=page, per_page=per_page)
+
+
+async def get_admin_detail(db: AsyncSession, athlete_id: uuid.UUID) -> AdminRegistrationDetail:
+    athlete = await _admin_athlete(db, athlete_id)
+    account = await db.get(User, athlete.account_id)
+    profile = await db.get(RegistrantProfile, athlete.account_id)
+    today = club_today()
+    stage = stage_of(athlete)
+    age = age_on(athlete.birth_date, today)
+    checks = {k: bool((athlete.review_checks or {}).get(k, False)) for k in REVIEW_CHECK_KEYS}
+
+    trial = None
+    if athlete.trial_session_id and athlete.trial_session is not None:
+        sess, slot = athlete.trial_session, athlete.trial_session.program_slot
+        venues = await venues_map(db)
+        coach = None
+        if athlete.trial_coach is not None:
+            c = athlete.trial_coach
+            coach = CoachRef(id=c.id, name=c.user.name if c.user else "", specialization=c.specialization)
+        trial = TrialDetailOut(
+            session_id=sess.id, date=sess.date, start=slot.start_time, end=slot.end_time,
+            venue=venues.get(slot.venue_id) if slot else None, coach=coach,
+            contacted=athlete.trial_contacted, attended=athlete.trial_attended,
+            absences=athlete.trial_absences, scheduled_at=athlete.trial_scheduled_at,
+        )
+
+    decision = None
+    if athlete.status == "declined":
+        decision = DecisionOut(
+            reason=athlete.decision_reason or "", note=athlete.decision_note,
+            decided_at=athlete.decided_at,
+            decided_by_name=athlete.decided_by_user.name if athlete.decided_by_user else None,
+        )
+
+    return AdminRegistrationDetail(
+        id=athlete.id, reg_no=athlete.reg_no or "", name=athlete.name, birth_date=athlete.birth_date,
+        age=age, age_category=age_category(age), sex=athlete.sex,
+        program={
+            "id": athlete.program_id,
+            "name": athlete.program.name if athlete.program else "",
+            "kind": athlete.program.kind if athlete.program else "",
+        },
+        experience=athlete.experience, previous_club=athlete.previous_club, gear=athlete.gear,
+        health_condition=athlete.health_condition, allergy=athlete.allergy, injury=athlete.injury,
+        emergency_same_as_account=athlete.emergency_same_as_account, emergency_name=athlete.emergency_name,
+        emergency_phone=athlete.emergency_phone, media_consent=athlete.media_consent,
+        submitted_at=athlete.submitted_at, waiting_days=waiting_days(athlete.submitted_at, stage, today),
+        stage=stage, status=athlete.status,
+        parent=ParentRef(
+            name=account.name if account else "", relation=profile.relation if profile else None,
+            phone=profile.phone if profile else "", email=account.email if account else "",
+            kind=profile.kind if profile else "",
+        ),
+        checks=ChecksOut(**checks), trial=trial, decision=decision,
+    )
+
+
+async def update_checks(db: AsyncSession, athlete_id: uuid.UUID, body: ChecksIn) -> Athlete:
+    athlete = await _admin_athlete(db, athlete_id)
+    if stage_of(athlete) != "baru":
+        raise AppException(
+            "REGISTRATION_REVIEW_WRONG_STAGE", "Cek data hanya bisa diubah pada tahap baru.", 409
+        )
+    athlete.review_checks = {k: getattr(body, k) for k in REVIEW_CHECK_KEYS}
+    await db.commit()
+    return await _reload(db, athlete.id)
+
+
+async def list_coaches(db: AsyncSession) -> list[CoachOut]:
+    rows = (await db.execute(select(CoachProfile).where(CoachProfile.status == "active"))).scalars().all()
+    return [
+        CoachOut(id=c.id, name=c.user.name if c.user else "", specialization=c.specialization, position=c.position)
+        for c in rows
+    ]
+
+
+async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[TrialSlotItem]:
+    athlete = await _admin_athlete(db, athlete_id)
+    program = athlete.program
+    slots = list(program.slots) if program else []
+    today = club_today()
+    window = trial_window(today)
+
+    slot_ids = [s.id for s in slots]
+    sessions = (
+        (await db.execute(
+            select(TrialSession).where(TrialSession.program_slot_id.in_(slot_ids), TrialSession.date.in_(window))
+        )).scalars().all()
+        if slot_ids else []
+    )
+    sess_by_key = {(s.program_slot_id, s.date): s for s in sessions}
+    booked = await _booked_counts(db, [s.id for s in sessions])
+    venues = await venues_map(db)
+    levels = await _levels_map(db)
+
+    items = []
+    for slot in slots:
+        for d in window:
+            if d.weekday() != slot.weekday:
+                continue
+            sess = sess_by_key.get((slot.id, d))
+            capacity = sess.capacity if sess else 6
+            n_booked = booked.get(sess.id, 0) if sess else 0
+            items.append(TrialSlotItem(
+                key=f"{slot.id}:{d.isoformat()}", program_slot_id=slot.id, date=d, weekday=slot.weekday,
+                start=slot.start_time, end=slot.end_time, venue=venues.get(slot.venue_id),
+                level_name=levels.get(slot.class_level_id) if slot.class_level_id else None,
+                capacity=capacity, booked=n_booked, full=n_booked >= capacity,
+            ))
+    items.sort(key=lambda i: (i.date, i.start))
+    return items
+
+
+async def set_trial_capacity(db: AsyncSession, body: CapacityIn) -> TrialSlotItem:
+    slot = await db.get(ProgramSlot, body.program_slot_id)
+    if slot is None:
+        raise AppException("REGISTRATION_SLOT_NOT_FOUND", "Slot jadwal tidak ditemukan.", 422)
+
+    sess = (await db.execute(
+        select(TrialSession).where(TrialSession.program_slot_id == slot.id, TrialSession.date == body.date)
+    )).scalar_one_or_none()
+    n_booked = (await _booked_counts(db, [sess.id] if sess else [])).get(sess.id, 0) if sess else 0
+    if body.capacity < n_booked:
+        raise AppException(
+            "TRIAL_CAPACITY_BELOW_BOOKED",
+            f"Kapasitas tidak boleh kurang dari {n_booked} anak yang sudah terdaftar di sesi ini.",
+            409,
+        )
+    if sess is None:
+        sess = TrialSession(id=uuid.uuid4(), program_slot_id=slot.id, date=body.date, capacity=body.capacity)
+        db.add(sess)
+    else:
+        sess.capacity = body.capacity
+    await db.commit()
+    await db.refresh(sess)
+
+    venues = await venues_map(db)
+    levels = await _levels_map(db)
+    return TrialSlotItem(
+        key=f"{slot.id}:{body.date.isoformat()}", program_slot_id=slot.id, date=body.date, weekday=slot.weekday,
+        start=slot.start_time, end=slot.end_time, venue=venues.get(slot.venue_id),
+        level_name=levels.get(slot.class_level_id) if slot.class_level_id else None,
+        capacity=sess.capacity, booked=n_booked, full=n_booked >= sess.capacity,
+    )
+
+
+async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: ScheduleIn) -> Athlete:
+    athlete = await _admin_athlete(db, athlete_id)
+    stage = stage_of(athlete)
+    if stage not in ("baru", "jadwal"):
+        raise AppException(
+            "REGISTRATION_REVIEW_WRONG_STAGE",
+            "Jadwal sesi coba hanya bisa diatur pada tahap baru atau jadwal.",
+            409,
+        )
+    checks = athlete.review_checks or {}
+    if not all(checks.get(k) for k in REVIEW_CHECK_KEYS):
+        raise AppException("REVIEW_CHECKS_INCOMPLETE", "Lengkapi keempat pemeriksaan data dulu.", 422)
+
+    slot = await db.get(ProgramSlot, body.program_slot_id)
+    if slot is None or slot.program_id != athlete.program_id:
+        raise AppException("REGISTRATION_SLOT_INVALID", "Slot jadwal bukan milik program anak ini.", 422)
+
+    today = club_today()
+    if body.date not in trial_window(today) or body.date.weekday() != slot.weekday:
+        raise AppException(
+            "REGISTRATION_TRIAL_DATE_INVALID",
+            "Tanggal di luar jendela 28 hari ke depan atau tidak cocok hari slot.",
+            422,
+        )
+
+    coach = await db.get(CoachProfile, body.coach_id)
+    if coach is None or coach.status != "active":
+        raise AppException("REGISTRATION_COACH_INACTIVE", "Coach tidak aktif.", 422)
+
+    sess = (await db.execute(
+        select(TrialSession).where(TrialSession.program_slot_id == slot.id, TrialSession.date == body.date)
+    )).scalar_one_or_none()
+    if sess is None:
+        sess = TrialSession(id=uuid.uuid4(), program_slot_id=slot.id, date=body.date, capacity=6)
+        db.add(sess)
+        await db.flush()
+    else:
+        n_booked = (await _booked_counts(db, [sess.id], exclude=athlete.id)).get(sess.id, 0)
+        if n_booked >= sess.capacity:
+            raise AppException("TRIAL_SLOT_FULL", "Sesi coba sudah penuh.", 409)
+
+    athlete.trial_session_id = sess.id
+    athlete.trial_coach_id = coach.id
+    athlete.trial_contacted = body.contacted
+    athlete.status = "trial"
+    athlete.trial_attended = None
+    athlete.trial_scheduled_at = _now()
+    await db.commit()
+    return await _reload(db, athlete.id)
+
+
+async def mark_contacted(db: AsyncSession, athlete_id: uuid.UUID, body: TrialContactIn) -> Athlete:
+    athlete = await _admin_athlete(db, athlete_id)
+    athlete.trial_contacted = body.contacted
+    await db.commit()
+    return await _reload(db, athlete.id)
+
+
+async def record_attendance(db: AsyncSession, athlete_id: uuid.UUID, body: AttendanceIn) -> Athlete:
+    athlete = await _admin_athlete(db, athlete_id)
+    if stage_of(athlete) != "jadwal":
+        raise AppException(
+            "REGISTRATION_REVIEW_WRONG_STAGE", "Kehadiran hanya bisa dicatat pada tahap jadwal.", 409
+        )
+    sess = athlete.trial_session
+    today = club_today()
+    if sess is None or sess.date > today:
+        raise AppException("TRIAL_NOT_YET", "Tanggal sesi coba belum tiba.", 422)
+
+    if body.attended:
+        athlete.trial_attended = True
+    else:
+        athlete.trial_attended = None
+        athlete.trial_absences += 1
+        athlete.trial_session_id = None
+        athlete.trial_coach_id = None
+        athlete.trial_scheduled_at = None
+        athlete.status = "pending"
+    await db.commit()
+    return await _reload(db, athlete.id)
+
+
+async def reject_registration(
+    db: AsyncSession, athlete_id: uuid.UUID, body: RejectIn, decided_by: uuid.UUID | None
+) -> Athlete:
+    athlete = await _admin_athlete(db, athlete_id)
+    if stage_of(athlete) not in ("baru", "jadwal", "asesmen"):
+        raise AppException(
+            "REGISTRATION_REVIEW_WRONG_STAGE", "Penolakan hanya bisa dilakukan sebelum pendaftaran selesai.", 409
+        )
+    athlete.status = "declined"
+    athlete.decision_reason = body.reason
+    athlete.decision_note = body.note
+    athlete.decided_at = _now()
+    athlete.decided_by = decided_by
+    athlete.trial_session_id = None
+    athlete.trial_coach_id = None
+    await db.commit()
+    return await _reload(db, athlete.id)

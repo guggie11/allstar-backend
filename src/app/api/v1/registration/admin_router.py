@@ -1,0 +1,179 @@
+"""/api/v1/admin/registrations — Tahap A of the club's side of registration.
+
+Reviewing, scheduling a trial session, attendance, and rejection. Unlike
+app.api.v1.registration.router (the parent's own view), every endpoint here
+is gated by the `registration.review` permission, not by ownership.
+"""
+import logging
+import uuid
+
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_db, require_permission
+from app.api.v1.auth import email as email_service
+from app.api.v1.registration import service
+from app.core.audit import audit_after_commit
+from app.schemas.common import SuccessResponse
+from app.schemas.registration import (
+    AdminRegistrationDetail,
+    AdminRegistrationList,
+    AttendanceIn,
+    CapacityIn,
+    ChecksIn,
+    CoachOut,
+    RejectIn,
+    ScheduleIn,
+    TrialContactIn,
+    TrialSlotItem,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/admin/registrations", tags=["admin-registrations"])
+
+REVIEW = require_permission("registration.review")
+
+
+def _actor_id(user: dict) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(user["sub"])
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+async def _audit(db, request, user, action, entity_id, **values):
+    await audit_after_commit(
+        db, user_id=user.get("sub"), action=action, module="registration",
+        entity_id=str(entity_id), request=request, **values,
+    )
+
+
+@router.get("", response_model=SuccessResponse[AdminRegistrationList])
+async def list_registrations(
+    stage: str = Query("semua"),
+    q: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(REVIEW),
+):
+    data = await service.list_admin_registrations(db, stage, q, page, per_page)
+    return SuccessResponse(data=data, message="OK")
+
+
+@router.get("/coaches", response_model=SuccessResponse[list[CoachOut]])
+async def coaches(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
+    """Active coaches for the schedule dropdown."""
+    return SuccessResponse(data=await service.list_coaches(db), message="OK")
+
+
+@router.get("/trial-slots", response_model=SuccessResponse[list[TrialSlotItem]])
+async def trial_slots(
+    athlete_id: uuid.UUID = Query(...),
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(REVIEW),
+):
+    return SuccessResponse(data=await service.list_trial_slots(db, athlete_id), message="OK")
+
+
+@router.put("/trial-slots/capacity", response_model=SuccessResponse[TrialSlotItem])
+async def set_capacity(
+    body: CapacityIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    slot = await service.set_trial_capacity(db, body)
+    await _audit(
+        db, request, user, "capacity", f"{body.program_slot_id}:{body.date}",
+        new_value={"capacity": body.capacity, "date": str(body.date)},
+    )
+    return SuccessResponse(data=slot, message="Kapasitas sesi coba disimpan")
+
+
+@router.get("/{athlete_id}", response_model=SuccessResponse[AdminRegistrationDetail])
+async def detail(athlete_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="OK")
+
+
+@router.put("/{athlete_id}/checks", response_model=SuccessResponse[AdminRegistrationDetail])
+async def update_checks(
+    athlete_id: uuid.UUID,
+    body: ChecksIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.update_checks(db, athlete_id, body)
+    await _audit(db, request, user, "check", athlete_id, new_value=body.model_dump())
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Cek data disimpan")
+
+
+@router.post("/{athlete_id}/schedule", response_model=SuccessResponse[AdminRegistrationDetail])
+async def schedule(
+    athlete_id: uuid.UUID,
+    body: ScheduleIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.schedule_trial(db, athlete_id, body)
+    await _audit(
+        db, request, user, "schedule", athlete_id,
+        new_value={"program_slot_id": str(body.program_slot_id), "date": str(body.date),
+                   "coach_id": str(body.coach_id), "contacted": body.contacted},
+    )
+    detail_out = await service.get_admin_detail(db, athlete_id)
+    try:
+        await email_service.send_trial_scheduled_email(detail_out)
+    except Exception:  # noqa: BLE001
+        logger.warning("trial schedule email for athlete %s not sent", athlete_id, exc_info=True)
+    return SuccessResponse(data=detail_out, message="Jadwal sesi coba disimpan")
+
+
+@router.patch("/{athlete_id}/trial", response_model=SuccessResponse[AdminRegistrationDetail])
+async def mark_contacted(
+    athlete_id: uuid.UUID,
+    body: TrialContactIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.mark_contacted(db, athlete_id, body)
+    await _audit(db, request, user, "contact", athlete_id, new_value={"contacted": body.contacted})
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Data disimpan")
+
+
+@router.post("/{athlete_id}/attendance", response_model=SuccessResponse[AdminRegistrationDetail])
+async def attendance(
+    athlete_id: uuid.UUID,
+    body: AttendanceIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.record_attendance(db, athlete_id, body)
+    await _audit(db, request, user, "attendance", athlete_id, new_value={"attended": body.attended})
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Kehadiran dicatat")
+
+
+@router.post("/{athlete_id}/reject", response_model=SuccessResponse[AdminRegistrationDetail])
+async def reject(
+    athlete_id: uuid.UUID,
+    body: RejectIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.reject_registration(db, athlete_id, body, _actor_id(user))
+    await _audit(
+        db, request, user, "reject", athlete_id,
+        new_value={"reason": body.reason, "note": body.note},
+    )
+    detail_out = await service.get_admin_detail(db, athlete_id)
+    try:
+        await email_service.send_registration_declined_email(detail_out)
+    except Exception:  # noqa: BLE001
+        logger.warning("rejection email for athlete %s not sent", athlete_id, exc_info=True)
+    return SuccessResponse(data=detail_out, message="Pendaftaran ditolak")

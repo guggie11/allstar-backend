@@ -138,3 +138,63 @@ async def send_registration_received_email(to_email: str, names_and_numbers: lis
         "Lihat status pendaftaran", f"{settings.FRONTEND_URL}/daftar",
         "Kalau Anda tidak merasa mendaftar, balas email ini supaya kami bisa memeriksanya.",
     ))
+
+
+_HARI = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
+_WHATSAPP = "+62 812-2446-1907"
+_GEAR_WAJIB = "sepatu inline skate, helm, pelindung lutut, siku, dan pergelangan tangan"
+
+
+def _tanggal_indonesia(d) -> str:
+    bulan = (
+        "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+        "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+    )
+    return f"{_HARI[d.weekday()]}, {d.day} {bulan[d.month - 1]} {d.year}"
+
+
+async def send_trial_scheduled_email(detail) -> None:
+    """Jadwal sesi coba dibuat atau diubah (pendaftaran-a-api.md §Email)."""
+    trial = detail.trial
+    if trial is None:
+        return
+    jam = f"{trial.start.strftime('%H.%M')}–{trial.end.strftime('%H.%M')}"
+    lines = [
+        f"Sesi coba untuk {detail.name} (no. REG {detail.reg_no}) sudah dijadwalkan:",
+        f"{_tanggal_indonesia(trial.date)} · {jam} WIB",
+        trial.venue or "Tempat diumumkan menyusul",
+        f"Coach: {trial.coach.name}" if trial.coach else "Coach menyusul",
+        f"Perlengkapan wajib dibawa: {_GEAR_WAJIB}.",
+        f"Ada pertanyaan? WhatsApp {_WHATSAPP}.",
+    ]
+    await deliver(build_message(
+        detail.parent.email,
+        f"Jadwal sesi coba Allstar — {detail.name}",
+        "Jadwal sesi coba sudah ditentukan",
+        lines,
+        "Lihat akun pendaftaran", f"{settings.FRONTEND_URL}/daftar",
+        f"Kalau jadwal tidak sesuai, hubungi kami lewat WhatsApp {_WHATSAPP}.",
+    ))
+
+
+async def send_registration_declined_email(detail) -> None:
+    """Hasil pendaftaran: ditolak (pendaftaran-a-api.md §Email)."""
+    decision = detail.decision
+    if decision is None:
+        return
+    lines = [
+        f"Pendaftaran {detail.name} (no. REG {detail.reg_no}) belum bisa kami lanjutkan kali ini.",
+        f"Alasan: {decision.reason}",
+    ]
+    if decision.note:
+        lines.append(f"Catatan: {decision.note}")
+    lines.append("Pendaftaran bisa diajukan lagi dari akun Anda.")
+    lines.append(f"Ada pertanyaan? WhatsApp {_WHATSAPP}.")
+    await deliver(build_message(
+        detail.parent.email,
+        f"Hasil pendaftaran Allstar — {detail.name}",
+        "Hasil pendaftaran",
+        lines,
+        "Buka akun pendaftaran", f"{settings.FRONTEND_URL}/daftar",
+        f"Kalau ada yang ingin didiskusikan, hubungi kami lewat WhatsApp {_WHATSAPP}.",
+    ))

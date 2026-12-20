@@ -1,11 +1,12 @@
 """Self-service registration schemas (design v4 board 09)."""
 import re
 import uuid
-from datetime import date
+from datetime import date, time
 from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
+from app.models.registration import REJECT_REASONS
 from app.schemas.auth import RegisterRequest
 from app.schemas.common import UTCDateTime
 
@@ -171,6 +172,23 @@ class ProgramOption(BaseModel):
     schedule: str
 
 
+class ParentTrialOut(BaseModel):
+    """Shown on /registration/me only while the athlete is in jadwal/asesmen."""
+
+    date: date
+    start: time
+    end: time
+    venue: str | None
+    coach_name: str | None
+
+
+class ParentDecisionOut(BaseModel):
+    """Shown on /registration/me only once declined."""
+
+    reason: str
+    note: str | None
+
+
 class AthleteOut(BaseModel):
     id: uuid.UUID
     is_self: bool
@@ -194,6 +212,8 @@ class AthleteOut(BaseModel):
     reg_no: str | None
     submitted_at: UTCDateTime | None
     media_consent: bool
+    trial: ParentTrialOut | None = None
+    decision: ParentDecisionOut | None = None
 
 
 class RegistrationOut(BaseModel):
@@ -204,3 +224,194 @@ class RegistrationOut(BaseModel):
     relation: str | None
     email_verified: bool
     athletes: list[AthleteOut]
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Admin registration review — Tahap A (pendaftaran-a-api.md)
+# ─────────────────────────────────────────────────────────────────────────
+
+Stage = Literal["baru", "jadwal", "asesmen", "selesai"]
+
+
+class ProgramRef(BaseModel):
+    id: uuid.UUID
+    name: str
+
+
+class ListTrialOut(BaseModel):
+    date: date
+    start: time
+    end: time
+    venue: str | None
+
+
+class AdminRegistrationItem(BaseModel):
+    id: uuid.UUID
+    reg_no: str
+    name: str
+    age: int
+    age_category: str
+    program: ProgramRef
+    parent_name: str
+    stage: Stage
+    status: str
+    submitted_at: UTCDateTime
+    waiting_days: int
+    trial: ListTrialOut | None
+    decision_reason: str | None
+
+
+class Counts(BaseModel):
+    semua: int
+    baru: int
+    jadwal: int
+    asesmen: int
+    selesai: int
+    baru_menunggu_2_hari: int
+
+
+class AdminRegistrationList(BaseModel):
+    items: list[AdminRegistrationItem]
+    counts: Counts
+    total: int
+    page: int
+    per_page: int
+
+
+class ParentRef(BaseModel):
+    name: str
+    relation: str | None
+    phone: str
+    email: EmailStr
+    kind: str
+
+
+class ChecksOut(BaseModel):
+    data: bool
+    setuju: bool
+    kontak: bool
+    sehat: bool
+
+
+class CoachRef(BaseModel):
+    id: uuid.UUID
+    name: str
+    specialization: str | None
+
+
+class TrialDetailOut(BaseModel):
+    session_id: uuid.UUID
+    date: date
+    start: time
+    end: time
+    venue: str | None
+    coach: CoachRef | None
+    contacted: bool
+    attended: bool | None
+    absences: int
+    scheduled_at: UTCDateTime | None
+
+
+class DecisionOut(BaseModel):
+    reason: str
+    note: str | None
+    decided_at: UTCDateTime | None
+    decided_by_name: str | None
+
+
+class AdminRegistrationDetail(BaseModel):
+    id: uuid.UUID
+    reg_no: str
+    name: str
+    birth_date: date
+    age: int
+    age_category: str
+    sex: str
+    program: dict  # {id, name, kind}
+    experience: str
+    previous_club: str | None
+    gear: str
+    health_condition: str | None
+    allergy: str | None
+    injury: str | None
+    emergency_same_as_account: bool
+    emergency_name: str | None
+    emergency_phone: str | None
+    media_consent: bool
+    submitted_at: UTCDateTime
+    waiting_days: int
+    stage: Stage
+    status: str
+    parent: ParentRef
+    checks: ChecksOut
+    trial: TrialDetailOut | None
+    decision: DecisionOut | None
+
+
+class ChecksIn(BaseModel):
+    data: bool
+    setuju: bool
+    kontak: bool
+    sehat: bool
+
+
+class TrialSlotItem(BaseModel):
+    key: str
+    program_slot_id: uuid.UUID
+    date: date
+    weekday: int
+    start: time
+    end: time
+    venue: str | None
+    level_name: str | None
+    capacity: int
+    booked: int
+    full: bool
+
+
+class CapacityIn(BaseModel):
+    program_slot_id: uuid.UUID
+    date: date
+    capacity: int = Field(ge=1, le=30)
+
+
+class ScheduleIn(BaseModel):
+    program_slot_id: uuid.UUID
+    date: date
+    coach_id: uuid.UUID
+    contacted: bool = False
+
+
+class TrialContactIn(BaseModel):
+    contacted: bool
+
+
+class AttendanceIn(BaseModel):
+    attended: bool
+
+
+class RejectIn(BaseModel):
+    reason: str
+    note: str | None = None
+
+    @field_validator("reason")
+    @classmethod
+    def _reason(cls, v: str) -> str:
+        if v not in REJECT_REASONS:
+            raise ValueError("Pilih alasan penolakan yang tersedia.")
+        return v
+
+    @model_validator(mode="after")
+    def _note_required_for_lainnya(self) -> "RejectIn":
+        note = (self.note or "").strip()
+        if self.reason == "Lainnya" and not note:
+            raise ValueError("Isi catatan untuk alasan \"Lainnya\".")
+        self.note = note or None
+        return self
+
+
+class CoachOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    specialization: str | None
+    position: str
