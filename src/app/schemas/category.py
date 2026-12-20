@@ -4,9 +4,10 @@ Note what Update does not accept: `code`. It is the key other tables
 reference, so allowing an edit would break them silently.
 """
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel, Field
+
+from app.schemas.common import UTCDateTime
 
 
 class CategoryGroupResponse(BaseModel):
@@ -20,8 +21,8 @@ class CategoryGroupResponse(BaseModel):
     is_active: bool
     # How many items it holds; shown on the group card.
     category_count: int = 0
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 
@@ -56,8 +57,8 @@ class CategoryResponse(BaseModel):
     is_system: bool
     status: str
     deprecated_reason: str | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 

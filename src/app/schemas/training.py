@@ -1,9 +1,11 @@
 """Training reference data schemas (F-31)."""
 import uuid
-from datetime import date, datetime, time
+from datetime import date, time
 from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field, model_validator
+
+from app.schemas.common import UTCDateTime
 
 HEX_COLOR = r"^#[0-9a-fA-F]{6}$"
 ProgramKind = Literal["regular", "private", "seasonal", "event"]
@@ -20,8 +22,8 @@ class ReferenceResponse(BaseModel):
     is_active: bool
     #: How many rows point at this one; >0 means it can only be switched off.
     used: int = 0
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 
@@ -301,8 +303,8 @@ class PlanOut(BaseModel):
     month: date
     discipline_id: uuid.UUID | None = None
     status: PlanStatus
-    published_at: datetime | None = None
-    updated_at: datetime
+    published_at: UTCDateTime | None = None
+    updated_at: UTCDateTime
     sessions: list[PlanSessionOut]
 
     model_config = {"from_attributes": True}
@@ -317,7 +319,7 @@ class PlanSummary(BaseModel):
     status: PlanStatus
     sessions_total: int
     sessions_filled: int
-    updated_at: datetime
+    updated_at: UTCDateTime
 
 
 class SlotSession(BaseModel):

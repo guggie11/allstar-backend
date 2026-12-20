@@ -1,9 +1,9 @@
 """User management schemas."""
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel, EmailStr
 
+from app.schemas.common import UTCDateTime
 from app.schemas.role import RoleResponse
 
 
@@ -14,9 +14,9 @@ class UserWithRolesResponse(BaseModel):
     avatar: str | None = None
     status: str
     is_verified: bool
-    last_login_at: datetime | None = None
-    created_at: datetime
-    updated_at: datetime
+    last_login_at: UTCDateTime | None = None
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
     roles: list[RoleResponse] = []
 
     model_config = {"from_attributes": True}

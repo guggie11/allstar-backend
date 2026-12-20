@@ -1,12 +1,13 @@
 """Self-service registration schemas (design v4 board 09)."""
 import re
 import uuid
-from datetime import date, datetime
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.schemas.auth import RegisterRequest
+from app.schemas.common import UTCDateTime
 
 _PHONE = re.compile(r"^08\d{8,11}$")
 
@@ -191,7 +192,7 @@ class AthleteOut(BaseModel):
     program_name: str
     status: str
     reg_no: str | None
-    submitted_at: datetime | None
+    submitted_at: UTCDateTime | None
     media_consent: bool
 
 

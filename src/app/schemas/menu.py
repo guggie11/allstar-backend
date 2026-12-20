@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel
+
+from app.schemas.common import UTCDateTime
 
 
 class RoleInMenu(BaseModel):
@@ -26,8 +27,8 @@ class MenuResponse(BaseModel):
     # Permission slug required to see this item; NULL keeps it public.
     required_permission: str | None = None
     roles: list[RoleInMenu] = []
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 

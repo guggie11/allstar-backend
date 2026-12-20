@@ -1,8 +1,9 @@
 """App settings schemas."""
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel
+
+from app.schemas.common import UTCDateTime
 
 
 class SettingResponse(BaseModel):
@@ -12,8 +13,8 @@ class SettingResponse(BaseModel):
     type: str
     is_public: bool
     is_secret: bool
-    updated_at: datetime
-    created_at: datetime
+    updated_at: UTCDateTime
+    created_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 

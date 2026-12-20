@@ -18,7 +18,7 @@ from app.core.audit import log_action
 from app.core.exceptions import AppException
 from app.models.rbac import UserRole
 from app.models.user import User
-from app.schemas.common import PaginatedResponse, SuccessResponse
+from app.schemas.common import PaginatedResponse, SuccessResponse, utc_iso
 from app.schemas.user import (
     AssignRolesRequest,
     BulkRolesRequest,
@@ -90,7 +90,7 @@ async def export_users(
             user.status,
             roles,
             user.is_verified,
-            user.created_at.isoformat(),
+            utc_iso(user.created_at),
         ])
 
     output.seek(0)
