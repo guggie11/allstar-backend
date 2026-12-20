@@ -13,6 +13,14 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def _as_naive_utc(value: datetime | None) -> datetime | None:
+    """created_at is naive UTC; a filter sent with a zone (e.g. a value copied
+    from a response, which now ends in "Z") is converted to the same form."""
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
 async def list_audit_logs(
     db: AsyncSession,
     user_id: uuid.UUID | None = None,
@@ -24,6 +32,7 @@ async def list_audit_logs(
     per_page: int = 20,
 ) -> tuple[list[dict], int]:
     """Return (list of row dicts with user_name, total)."""
+    date_from, date_to = _as_naive_utc(date_from), _as_naive_utc(date_to)
     base_query = select(
         AuditLog,
         User.name.label("user_name"),

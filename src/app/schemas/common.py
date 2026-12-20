@@ -5,7 +5,7 @@ from typing import Annotated, Generic, TypeVar
 from pydantic import BaseModel, PlainSerializer
 
 
-def _utc_iso(value: datetime) -> str:
+def utc_iso(value: datetime) -> str:
     """The database keeps naive UTC; say so on the wire.
 
     Without a zone, browsers read "2026-12-20T06:42:42" as local time and show
@@ -16,7 +16,7 @@ def _utc_iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-UTCDateTime = Annotated[datetime, PlainSerializer(_utc_iso, return_type=str, when_used="json")]
+UTCDateTime = Annotated[datetime, PlainSerializer(utc_iso, return_type=str, when_used="json")]
 """A point in time in an API response, sent as ISO 8601 UTC ending in "Z"."""
 
 T = TypeVar("T")
