@@ -1,7 +1,7 @@
 """Self-service registration: accounts, athletes, sending (design v4 board 09)."""
 import uuid
 from collections import defaultdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
@@ -585,14 +585,37 @@ async def list_coaches(db: AsyncSession) -> list[CoachOut]:
     ]
 
 
+async def _trial_slot_groups(db: AsyncSession, slots: list[ProgramSlot]) -> list[tuple[ProgramSlot, str | None]]:
+    """One sesi coba per day, time and place, as the design lists them.
+
+    Reguler Weekend meets as one slot per class (Swift 10–12, Canopus 1..3 and
+    Sirius 10–14); a newcomer has no class yet, so those collapse into one
+    choice. The representative is the all-classes slot, else the lowest class
+    (its hours are the sesi coba's, so the list, the parent's account and the
+    email agree). Returns (representative, level name or None when merged).
+    """
+    order = {lv.id: (lv.order_index, lv.name) for lv in (await db.execute(select(ClassLevel))).scalars().all()}
+    groups: dict[tuple[int, time, uuid.UUID | None], list[ProgramSlot]] = {}
+    for s in slots:
+        groups.setdefault((s.weekday, s.start_time, s.venue_id), []).append(s)
+    out = []
+    for members in groups.values():
+        rep = min(members, key=lambda s: (s.class_level_id is not None, order.get(s.class_level_id, (0, ""))[0]))
+        level = order[rep.class_level_id][1] if len(members) == 1 and rep.class_level_id in order else None
+        out.append((rep, level))
+    return out
+
+
 async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[TrialSlotItem]:
     athlete = await _admin_athlete(db, athlete_id)
-    program = athlete.program
-    slots = list(program.slots) if program else []
+    # Queried, not athlete.program.slots: an expired relationship would lazy-load
+    # outside the async context (MissingGreenlet).
+    slots = (await db.execute(select(ProgramSlot).where(ProgramSlot.program_id == athlete.program_id))).scalars().all()
+    groups = await _trial_slot_groups(db, list(slots))
     today = club_today()
     window = trial_window(today)
 
-    slot_ids = [s.id for s in slots]
+    slot_ids = [rep.id for rep, _ in groups]
     sessions = (
         (await db.execute(
             select(TrialSession).where(TrialSession.program_slot_id.in_(slot_ids), TrialSession.date.in_(window))
@@ -602,10 +625,9 @@ async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[Tria
     sess_by_key = {(s.program_slot_id, s.date): s for s in sessions}
     booked = await _booked_counts(db, [s.id for s in sessions])
     venues = await venues_map(db)
-    levels = await _levels_map(db)
 
     items = []
-    for slot in slots:
+    for slot, level_name in groups:
         for d in window:
             if d.weekday() != slot.weekday:
                 continue
@@ -615,7 +637,7 @@ async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[Tria
             items.append(TrialSlotItem(
                 key=f"{slot.id}:{d.isoformat()}", program_slot_id=slot.id, date=d, weekday=slot.weekday,
                 start=slot.start_time, end=slot.end_time, venue=venues.get(slot.venue_id),
-                level_name=levels.get(slot.class_level_id) if slot.class_level_id else None,
+                level_name=level_name,
                 capacity=capacity, booked=n_booked, full=n_booked >= capacity,
             ))
     items.sort(key=lambda i: (i.date, i.start))

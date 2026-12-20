@@ -49,7 +49,7 @@ async def _audit(db, request, user, action, entity_id, **values):
     )
 
 
-@router.get("", response_model=SuccessResponse[AdminRegistrationList])
+@router.get("/", response_model=SuccessResponse[AdminRegistrationList])
 async def list_registrations(
     stage: str = Query("semua"),
     q: str | None = Query(None),

@@ -171,7 +171,7 @@ def test_trial_window_is_28_days_starting_tomorrow_wib():
 @pytest.mark.asyncio
 async def test_without_registration_review_the_list_is_forbidden(async_client, test_db, actor):  # noqa: F811
     headers, _ = await actor(["dashboard.read"])
-    assert (await async_client.get(API, headers=headers)).status_code == 403
+    assert (await async_client.get(f"{API}/", headers=headers)).status_code == 403
 
 
 @pytest.mark.asyncio
@@ -181,7 +181,7 @@ async def test_an_ordinary_coach_is_forbidden(async_client, test_db, actor):  # 
     await seed_role_permissions(test_db)
     coach_role = (await test_db.execute(select(Role).where(Role.slug == "coach"))).scalar_one()
     headers, _ = await actor(role=coach_role)
-    assert (await async_client.get(API, headers=headers)).status_code == 403
+    assert (await async_client.get(f"{API}/", headers=headers)).status_code == 403
 
 
 @pytest.mark.asyncio
@@ -208,7 +208,7 @@ async def test_head_coach_is_seeded_with_review_access(test_db):
 async def test_draft_never_shows_and_list_orders_oldest_baru_first_with_counts(async_client, test_db, actor, reviewer):  # noqa: F811
     headers, _ = await reviewer()
     prog, slot, venue = await _program(test_db)
-    before = (await async_client.get(API, headers=headers)).json()["data"]["counts"]
+    before = (await async_client.get(f"{API}/", headers=headers)).json()["data"]["counts"]
 
     _, draft = await _registrant(test_db, prog.id, status="draft")
     _, baru_old = await _registrant(test_db, prog.id, status="pending", days_ago=3)
@@ -217,7 +217,7 @@ async def test_draft_never_shows_and_list_orders_oldest_baru_first_with_counts(a
         test_db, prog.id, status="declined", decision_reason="Usia belum memenuhi", decided_at=datetime.now(UTC).replace(tzinfo=None)
     )
 
-    res = await async_client.get(API, headers=headers)
+    res = await async_client.get(f"{API}/", headers=headers)
     assert res.status_code == 200, res.text
     data = res.json()["data"]
     ids = [i["id"] for i in data["items"]]
@@ -243,9 +243,9 @@ async def test_q_filters_by_name_or_reg_no_case_insensitively(async_client, test
     prog, slot, venue = await _program(test_db)
     tag = uuid.uuid4().hex[:8]
     _, a = await _registrant(test_db, prog.id, name=f"Zahra Unik {tag}")
-    res = await async_client.get(API, params={"q": f"unik {tag}".upper()}, headers=headers)
+    res = await async_client.get(f"{API}/", params={"q": f"unik {tag}".upper()}, headers=headers)
     assert [i["id"] for i in res.json()["data"]["items"]] == [str(a.id)]
-    res = await async_client.get(API, params={"q": a.reg_no.lower()}, headers=headers)
+    res = await async_client.get(f"{API}/", params={"q": a.reg_no.lower()}, headers=headers)
     assert [i["id"] for i in res.json()["data"]["items"]] == [str(a.id)]
 
 
@@ -599,3 +599,35 @@ async def test_registration_me_shows_trial_while_scheduled_and_decision_once_dec
     athlete_out = next(x for x in res.json()["data"]["athletes"] if x["id"] == str(a.id))
     assert athlete_out["decision"] == {"reason": "Perlu surat izin dokter dulu", "note": None}
     assert athlete_out["trial"] is None
+
+
+@pytest.mark.asyncio
+async def test_one_trial_choice_per_day_time_and_place(async_client, test_db, actor, reviewer):  # noqa: F811
+    """Reguler Weekend meets as one slot per class; a newcomer has no class yet,
+    so the classes that start together collapse into one choice with the
+    lowest class's hours (Swift 10–12), and a different start stays separate."""
+    from tests.test_training import _seeded
+
+    lv = (await _seeded(test_db))["level"]
+    prog, swift, venue = await _program(test_db, weekday=5, start=time(10), end=time(12))
+    swift.class_level_id = lv["Swift"].id
+    for name in ("Sirius", "Canopus 1"):
+        test_db.add(ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(10),
+                                end_time=time(14), venue_id=venue.id, class_level_id=lv[name].id))
+    late = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(15),
+                       end_time=time(17), venue_id=venue.id, class_level_id=lv["Sirius"].id)
+    test_db.add(late)
+    await test_db.commit()
+    _, a = await _registrant(test_db, prog.id)
+    headers, _ = await reviewer()
+
+    res = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a.id)}, headers=headers)
+    assert res.status_code == 200, res.text
+    items = res.json()["data"]
+    saturdays = {i["date"] for i in items}
+    assert len(items) == 2 * len(saturdays), items
+    ten = [i for i in items if i["start"] == "10:00:00"]
+    assert {i["program_slot_id"] for i in ten} == {str(swift.id)}
+    assert {(i["end"], i["level_name"]) for i in ten} == {("12:00:00", None)}
+    three = [i for i in items if i["start"] == "15:00:00"]
+    assert {(i["program_slot_id"], i["level_name"]) for i in three} == {(str(late.id), "Sirius")}
