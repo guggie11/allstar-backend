@@ -20,6 +20,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     SmallInteger,
     String,
@@ -27,6 +28,7 @@ from sqlalchemy import (
     Time,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -71,6 +73,16 @@ class TrialSession(Base, TimestampMixin):
             "(start_time IS NOT NULL AND end_time IS NOT NULL AND venue_id IS NOT NULL "
             "AND end_time > start_time)",
             name="ck_trial_sessions_custom_fields",
+        ),
+        # Two admins racing to create "the same" slot khusus must not both win;
+        # the app-level duplicate check alone has a race window, so the database
+        # itself refuses a second row (program_slot IS NULL scopes this away
+        # from ordinary slot program rows, kept unique by the constraint above).
+        Index(
+            "uq_trial_sessions_custom_slot", "date", "start_time", "end_time", "venue_id",
+            unique=True,
+            postgresql_where=text("program_slot_id IS NULL"),
+            sqlite_where=text("program_slot_id IS NULL"),
         ),
     )
 

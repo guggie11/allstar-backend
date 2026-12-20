@@ -777,6 +777,25 @@ async def _lock_trial_session(
     return sess
 
 
+async def _find_duplicate_custom_slot(
+    db: AsyncSession, d: date, start: time, end: time, venue_id: uuid.UUID
+) -> TrialSession | None:
+    """The pre-check for TRIAL_SESSION_EXISTS — a named step so tests can widen
+    the race window around it, same as `_booked_counts` for the schedule race.
+    """
+    return (
+        await db.execute(
+            select(TrialSession).where(
+                TrialSession.program_slot_id.is_(None),
+                TrialSession.date == d,
+                TrialSession.start_time == start,
+                TrialSession.end_time == end,
+                TrialSession.venue_id == venue_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+
 async def create_trial_session(
     db: AsyncSession, body: TrialSessionCreate, created_by: uuid.UUID | None
 ) -> TrialSlotItem:
@@ -795,17 +814,7 @@ async def create_trial_session(
     if venue is None or not venue.is_active:
         raise AppException("REGISTRATION_VENUE_INVALID", "Tempat tidak ditemukan atau tidak aktif.", 422)
 
-    dup = (
-        await db.execute(
-            select(TrialSession).where(
-                TrialSession.program_slot_id.is_(None),
-                TrialSession.date == body.date,
-                TrialSession.start_time == body.start,
-                TrialSession.end_time == body.end,
-                TrialSession.venue_id == body.venue_id,
-            )
-        )
-    ).scalar_one_or_none()
+    dup = await _find_duplicate_custom_slot(db, body.date, body.start, body.end, body.venue_id)
     if dup is not None:
         raise AppException(
             "TRIAL_SESSION_EXISTS", "Slot khusus dengan tanggal, jam dan tempat yang sama sudah ada.", 409
@@ -815,7 +824,18 @@ async def create_trial_session(
         id=uuid.uuid4(), program_slot_id=None, date=body.date, start_time=body.start, end_time=body.end,
         venue_id=body.venue_id, capacity=body.capacity, created_by=created_by,
     )
-    db.add(sess)
+    try:
+        async with db.begin_nested():
+            db.add(sess)
+            await db.flush()
+    except IntegrityError:
+        # The pre-check above has a race window (two admins creating the same
+        # slot khusus at once); uq_trial_sessions_custom_slot is the real
+        # guarantee. The loser rolls back only its SAVEPOINT, not the whole
+        # transaction, since a caller-held lock (e.g. on an athlete) must survive.
+        raise AppException(
+            "TRIAL_SESSION_EXISTS", "Slot khusus dengan tanggal, jam dan tempat yang sama sudah ada.", 409
+        ) from None
     await db.commit()
     await db.refresh(sess)
     venues = await venues_map(db)
@@ -896,14 +916,20 @@ async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: Schedule
 
     today = club_today()
     rep = None
+    sess: TrialSession | None = None
     if body.trial_session_id is not None:
-        # Slot khusus: any program, any child — only its own date/time rule applies.
-        probe = await db.get(TrialSession, body.trial_session_id)
-        if probe is None or probe.program_slot_id is not None:
+        # Locked read only: an unlocked existence check here, followed later by
+        # a second (locked) fetch, leaves a window where another admin's delete
+        # of this still-empty slot khusus turns into an unhandled NoResultFound
+        # (500) instead of a clean 422. One locked select closes that window.
+        sess = (
+            await db.execute(select(TrialSession).where(TrialSession.id == body.trial_session_id).with_for_update())
+        ).scalar_one_or_none()
+        if sess is None or sess.program_slot_id is not None:
             raise AppException(
                 "REGISTRATION_SLOT_INVALID", "Slot khusus yang dipilih tidak ditemukan.", 422
             )
-        if probe.date < today or (probe.date == today and probe.start_time <= datetime.now(CLUB_TZ).time()):
+        if sess.date < today or (sess.date == today and sess.start_time <= datetime.now(CLUB_TZ).time()):
             raise AppException(
                 "REGISTRATION_TRIAL_DATE_INVALID", "Tanggal atau jam slot khusus ini sudah lewat.", 422
             )
@@ -922,11 +948,7 @@ async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: Schedule
     if coach.status != "active":
         raise AppException("REGISTRATION_COACH_INACTIVE", "Coach tidak aktif.", 422)
 
-    if body.trial_session_id is not None:
-        sess = (
-            await db.execute(select(TrialSession).where(TrialSession.id == body.trial_session_id).with_for_update())
-        ).scalar_one()
-    else:
+    if sess is None:
         sess = await _lock_trial_session(db, rep.id, body.date)
     n_booked = (await _booked_counts(db, [sess.id], exclude=athlete.id)).get(sess.id, 0)
     if n_booked >= sess.capacity:

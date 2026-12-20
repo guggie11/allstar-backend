@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import Select, delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.registration import service
 from app.api.v1.registration.service import CLUB_TZ
@@ -17,6 +18,7 @@ from app.models.rbac import Role
 from app.models.registration import Athlete, RegistrantProfile, TrialSession
 from app.models.training import Program, ProgramSlot, Venue
 from app.models.user import User
+from app.schemas.registration import CapacityIn, ScheduleIn
 from tests.test_training import actor  # noqa: F401  (fixture)
 
 API = "/api/v1/admin/registrations"
@@ -967,3 +969,147 @@ async def test_venues_endpoint_lists_only_active(async_client, test_db, actor, r
     assert res.status_code == 200, res.text
     names = {v["name"] for v in res.json()["data"]}
     assert active.name in names and inactive.name not in names
+
+
+@pytest.mark.asyncio
+async def test_schedule_refuses_a_custom_slot_deleted_just_before_the_lock(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    """A locked select, not an unlocked check then a separate locked fetch:
+    if the (still-empty) slot khusus is gone by the time we look, that must be
+    a clean 422, never an unhandled NoResultFound (500)."""
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    prog, _slot, _ = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    tomorrow = service.club_today() + timedelta(days=1)
+
+    created = await _create_custom(async_client, headers, tomorrow, "10:00:00", "11:00:00", venue.id)
+    sess_id = created.json()["data"]["trial_session_id"]
+    deleted = await async_client.delete(f"{API}/trial-sessions/{sess_id}", headers=headers)
+    assert deleted.status_code == 200, deleted.text
+
+    res = await async_client.post(
+        f"{API}/{a.id}/schedule",
+        json={"trial_session_id": sess_id, "coach_id": str(coach.id), "contacted": False},
+        headers=headers,
+    )
+    assert res.status_code == 422, res.text
+    assert res.json()["error"]["code"] == "REGISTRATION_SLOT_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_schedule_refuses_a_custom_slot_deleted_between_check_and_lock(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    """Same bug as the test above, but the delete lands squarely inside the
+    window a correct implementation must close: after schedule_trial's first
+    look at the slot khusus, before it (re-)locks the row. A single locked
+    select has no such window; two separate reads (one unlocked) do."""
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    prog, _slot, _ = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    tomorrow = service.club_today() + timedelta(days=1)
+
+    created = await _create_custom(async_client, headers, tomorrow, "10:00:00", "11:00:00", venue.id)
+    sess_id = uuid.UUID(created.json()["data"]["trial_session_id"])
+
+    orig_execute = AsyncSession.execute
+
+    async def _racey_execute(self, statement, *args, **kwargs):
+        # The exact moment schedule_trial is about to lock the slot khusus
+        # row: have "another admin" delete it right then, same as a genuine
+        # race would. A correct single locked select just finds nothing; the
+        # old two-step version's separate scalar_one() crashed here instead.
+        is_the_lock_select = (
+            isinstance(statement, Select)
+            and statement._for_update_arg is not None
+            and any(getattr(t, "name", None) == "trial_sessions" for t in statement.get_final_froms())
+        )
+        if is_the_lock_select and not getattr(self, "_raced_once", False):
+            self._raced_once = True
+            await orig_execute(self, delete(TrialSession).where(TrialSession.id == sess_id))
+            await self.commit()
+        return await orig_execute(self, statement, *args, **kwargs)
+
+    with patch.object(AsyncSession, "execute", new=_racey_execute):
+        res = await async_client.post(
+            f"{API}/{a.id}/schedule",
+            json={"trial_session_id": str(sess_id), "coach_id": str(coach.id), "contacted": False},
+            headers=headers,
+        )
+    assert res.status_code == 422, res.text
+    assert res.json()["error"]["code"] == "REGISTRATION_SLOT_INVALID"
+
+
+def test_schedule_in_needs_exactly_one_target():
+    """ScheduleIn's own validator, isolated from any downstream check that
+    might coincidentally also reject a bad combination for other reasons."""
+    coach_id = uuid.uuid4()
+    with pytest.raises(ValueError, match="salah satu saja"):
+        ScheduleIn(coach_id=coach_id)  # neither
+    with pytest.raises(ValueError, match="salah satu saja"):
+        ScheduleIn(
+            coach_id=coach_id, trial_session_id=uuid.uuid4(),
+            program_slot_id=uuid.uuid4(), date=date(2026, 1, 1),
+        )  # both
+    # Exactly one of each shape is fine.
+    ScheduleIn(coach_id=coach_id, trial_session_id=uuid.uuid4())
+    ScheduleIn(coach_id=coach_id, program_slot_id=uuid.uuid4(), date=date(2026, 1, 1))
+
+
+def test_capacity_in_needs_exactly_one_target():
+    with pytest.raises(ValueError, match="salah satu saja"):
+        CapacityIn(capacity=6)  # neither
+    with pytest.raises(ValueError, match="salah satu saja"):
+        CapacityIn(
+            capacity=6, trial_session_id=uuid.uuid4(), program_slot_id=uuid.uuid4(), date=date(2026, 1, 1)
+        )  # both
+    CapacityIn(capacity=6, trial_session_id=uuid.uuid4())
+    CapacityIn(capacity=6, program_slot_id=uuid.uuid4(), date=date(2026, 1, 1))
+
+
+@pytest.mark.asyncio
+async def test_schedule_body_needs_exactly_one_target(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, _ = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    d = _first_matching_date(slot, service.club_today())
+
+    neither = await async_client.post(
+        f"{API}/{a.id}/schedule", json={"coach_id": str(coach.id), "contacted": False}, headers=headers,
+    )
+    assert neither.status_code == 422, neither.text
+
+    both = await async_client.post(
+        f"{API}/{a.id}/schedule",
+        json={"trial_session_id": str(uuid.uuid4()), "program_slot_id": str(slot.id), "date": d.isoformat(),
+              "coach_id": str(coach.id), "contacted": False},
+        headers=headers,
+    )
+    assert both.status_code == 422, both.text
+
+
+@pytest.mark.asyncio
+async def test_capacity_body_needs_exactly_one_target(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    _prog, slot, _ = await _program(test_db)
+    d = _first_matching_date(slot, service.club_today())
+
+    neither = await async_client.put(f"{API}/trial-slots/capacity", json={"capacity": 6}, headers=headers)
+    assert neither.status_code == 422, neither.text
+
+    both = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"trial_session_id": str(uuid.uuid4()), "program_slot_id": str(slot.id), "date": d.isoformat(),
+              "capacity": 6},
+        headers=headers,
+    )
+    assert both.status_code == 422, both.text

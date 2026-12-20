@@ -34,6 +34,19 @@ def upgrade() -> None:
     )
     op.create_index("ix_trial_sessions_venue_id", "trial_sessions", ["venue_id"])
     op.create_check_constraint("ck_trial_sessions_custom_fields", "trial_sessions", _CUSTOM_CHECK)
+    # Two admins racing to create "the same" slot khusus (same date, hours, venue)
+    # must not both win: the app-level duplicate check alone has a race window,
+    # so the database itself refuses a second row. NULL is only equal to itself
+    # under this partial index's own scope (program_slot_id IS NULL), so slot
+    # program rows (program_slot_id set) are untouched by it.
+    op.create_index(
+        "uq_trial_sessions_custom_slot",
+        "trial_sessions",
+        ["date", "start_time", "end_time", "venue_id"],
+        unique=True,
+        postgresql_where=sa.text("program_slot_id IS NULL"),
+        sqlite_where=sa.text("program_slot_id IS NULL"),
+    )
 
 
 def downgrade() -> None:
@@ -54,6 +67,7 @@ def downgrade() -> None:
             "Jadwalkan ulang atau lepas slot mereka dulu sebelum menurunkan migrasi ini."
         )
 
+    op.drop_index("uq_trial_sessions_custom_slot", table_name="trial_sessions")
     op.drop_constraint("ck_trial_sessions_custom_fields", "trial_sessions", type_="check")
     op.execute("DELETE FROM trial_sessions WHERE program_slot_id IS NULL")
     op.drop_index("ix_trial_sessions_venue_id", table_name="trial_sessions")
