@@ -1,8 +1,9 @@
 """Notification schemas."""
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel
+
+from app.schemas.common import UTCDateTime
 
 
 class NotificationResponse(BaseModel):
@@ -13,7 +14,7 @@ class NotificationResponse(BaseModel):
     type: str
     is_read: bool
     link: str | None
-    created_at: datetime
+    created_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 

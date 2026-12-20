@@ -1,8 +1,9 @@
 """Audit log schemas."""
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel
+
+from app.schemas.common import UTCDateTime
 
 
 class AuditLogResponse(BaseModel):
@@ -14,6 +15,6 @@ class AuditLogResponse(BaseModel):
     entity_id: str | None = None
     ip_address: str | None = None
     request_id: str | None = None
-    created_at: datetime
+    created_at: UTCDateTime
 
     model_config = {"from_attributes": True}

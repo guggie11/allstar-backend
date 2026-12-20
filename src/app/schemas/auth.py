@@ -1,8 +1,9 @@
 """Auth request/response schemas."""
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel, EmailStr, field_validator
+
+from app.schemas.common import UTCDateTime
 
 
 class RegisterRequest(BaseModel):
@@ -96,8 +97,8 @@ class UserResponse(BaseModel):
     status: str
     avatar: str | None = None
     is_verified: bool
-    last_login_at: datetime | None = None
-    created_at: datetime
+    last_login_at: UTCDateTime | None = None
+    created_at: UTCDateTime
     roles: list[RoleBrief] = []
     # Flat, de-duplicated slugs ("users.read"). The UI does a plain lookup;
     # without this it cannot evaluate permissions at all.

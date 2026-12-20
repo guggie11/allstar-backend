@@ -4,10 +4,11 @@ Update has no `code`: it is the stable key, and the service refuses a
 change even if one is forced in.
 """
 import uuid
-from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+from app.schemas.common import UTCDateTime
 
 Measurement = Literal["rubric", "rubric_time", "rubric_count", "numeric", "scale", "none"]
 HEX_COLOR = r"^#[0-9a-fA-F]{6}$"
@@ -25,8 +26,8 @@ class CurriculumCategoryResponse(BaseModel):
     default_required: bool
     order_index: int
     is_active: bool
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 
@@ -98,8 +99,8 @@ class MaterialResponse(BaseModel):
     is_active: bool
     discipline_ids: list[uuid.UUID] = []
     prerequisite_ids: list[uuid.UUID] = []
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 

@@ -1,8 +1,9 @@
 """Permission schemas."""
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel
+
+from app.schemas.common import UTCDateTime
 
 
 class PermissionResponse(BaseModel):
@@ -17,6 +18,6 @@ class PermissionResponse(BaseModel):
     description: str | None = None
     group: str | None = None
     is_dangerous: bool = False
-    created_at: datetime
+    created_at: UTCDateTime
 
     model_config = {"from_attributes": True}

@@ -1,8 +1,9 @@
 """Profile-related schemas."""
 import uuid
-from datetime import datetime
 
 from pydantic import BaseModel, Field
+
+from app.schemas.common import UTCDateTime
 
 
 class ProfileResponse(BaseModel):
@@ -12,8 +13,8 @@ class ProfileResponse(BaseModel):
     avatar: str | None = None
     status: str
     is_verified: bool
-    last_login_at: datetime | None = None
-    created_at: datetime
+    last_login_at: UTCDateTime | None = None
+    created_at: UTCDateTime
 
     model_config = {"from_attributes": True}
 
@@ -32,8 +33,8 @@ class SessionResponse(BaseModel):
     id: uuid.UUID
     ip_address: str | None = None
     user_agent: str | None = None
-    created_at: datetime
-    expires_at: datetime
+    created_at: UTCDateTime
+    expires_at: UTCDateTime
     is_current: bool = False
 
     model_config = {"from_attributes": True}
