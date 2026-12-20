@@ -123,6 +123,10 @@ SEED_PERMISSIONS = [
     {"slug": "training.delete", "name": "Delete training data", "module": "training",
      "action": "delete", "group": "Training",
      "description": "Remove training data that nothing uses.", "is_dangerous": True},
+    # ── Admin registration review, Tahap A (pendaftaran-a-api.md) ──
+    {"slug": "registration.review", "name": "Review pendaftaran", "module": "registration",
+     "action": "review", "group": "Registration",
+     "description": "Lihat daftar & detail pendaftar, cek data, jadwalkan sesi coba, kehadiran, tolak, ubah kapasitas."},
 ]
 
 
@@ -141,6 +145,7 @@ MODULE_LABELS = {
     "category": "Reference Data",
     "curriculum": "Curriculum",
     "training": "Training",
+    "registration": "Pendaftaran",
     "audit": "Audit Log",
     "dashboard": "Dashboard",
     "profile": "Profile",
@@ -149,7 +154,7 @@ MODULE_LABELS = {
 # Order the rows so the resources an admin touches most sit at the top.
 MODULE_ORDER = [
     "users", "roles", "permissions", "menu",
-    "settings", "notifications", "category", "curriculum", "training", "audit", "dashboard", "profile",
+    "settings", "notifications", "category", "curriculum", "training", "registration", "audit", "dashboard", "profile",
 ]
 
 
@@ -241,6 +246,7 @@ HEAD_COACH_ROLE_PERMISSIONS = COACH_ROLE_PERMISSIONS + [
     "training.create",
     "training.update",
     "training.delete",
+    "registration.review",
 ]
 
 SEED_SETTINGS = [
@@ -319,6 +325,10 @@ async def seed_role_permissions(db: AsyncSession) -> None:
         "coach": COACH_ROLE_PERMISSIONS,
         "parent": REGISTRANT_ROLE_PERMISSIONS,
         "athlete": REGISTRANT_ROLE_PERMISSIONS,
+        # "admin" bila ada (contract pendaftaran-a-api.md): no such role is
+        # seeded by this app yet, so this is a no-op until one exists —
+        # the loop below skips any role_slug missing from `roles`.
+        "admin": ["registration.review"],
     }
 
     for role_slug, slugs in wanted.items():
@@ -381,6 +391,8 @@ SEED_MENUS = [
      "parent": None, "order_index": 6, "required_permission": "training.read"},
     {"label": "Master data", "path": "/master-data", "icon": "Database",
      "parent": None, "order_index": 7, "required_permission": "training.read"},
+    {"label": "Pendaftaran", "path": "/pendaftaran", "icon": "Inbox",
+     "parent": None, "order_index": 8, "required_permission": "registration.review"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",

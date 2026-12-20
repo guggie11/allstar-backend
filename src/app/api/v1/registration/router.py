@@ -70,9 +70,10 @@ async def _summary(db: AsyncSession, user: User) -> RegistrationOut:
     profile = await service.get_profile(db, user.id)
     athletes = await service.list_athletes(db, user.id)
     today = service.club_today()
+    venues = await service.venues_map(db)
     return RegistrationOut(
         kind=profile.kind, name=user.name, email=user.email, phone=profile.phone, relation=profile.relation,
-        email_verified=user.is_verified, athletes=[service.athlete_out(a, today) for a in athletes],
+        email_verified=user.is_verified, athletes=[service.athlete_out(a, today, venues) for a in athletes],
     )
 
 

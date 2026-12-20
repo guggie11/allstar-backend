@@ -13,7 +13,7 @@ from app.models.menu import Menu, MenuRole
 from app.models.notification import Notification
 from app.models.plan import PlanItem, PlanSession, PlanSessionCoach, TrainingPlan
 from app.models.rbac import Permission, Role, RolePermission, UserRole
-from app.models.registration import Athlete, RegistrantProfile, RegistrationConsent
+from app.models.registration import Athlete, RegistrantProfile, RegistrationConsent, TrialSession
 from app.models.token import LoginAttempt, RefreshToken
 from app.models.training import (
     ClassLevel,
@@ -70,4 +70,5 @@ __all__ = [
     "RegistrantProfile",
     "Athlete",
     "RegistrationConsent",
+    "TrialSession",
 ]

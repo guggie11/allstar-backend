@@ -1,0 +1,709 @@
+"""Admin registration review — Tahap A (pendaftaran-a-api.md)."""
+import uuid
+from datetime import UTC, date, datetime, time, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from sqlalchemy import delete, select
+
+from app.api.v1.registration import service
+from app.api.v1.registration.service import CLUB_TZ
+from app.core.security import hash_password
+from app.core.seed import seed_permissions, seed_role_permissions, seed_roles
+from app.models.audit import AuditLog
+from app.models.coach import CoachProfile
+from app.models.rbac import Role
+from app.models.registration import Athlete, RegistrantProfile, TrialSession
+from app.models.training import Program, ProgramSlot, Venue
+from app.models.user import User
+from tests.test_training import actor  # noqa: F401  (fixture)
+
+API = "/api/v1/admin/registrations"
+ADMIN_MODULE = "app.api.v1.registration.admin_router.email_service"
+#: One reused custom role (not a fresh one per test) — the role list elsewhere
+#: paginates at 50 and is order-sensitive across the whole suite's shared DB.
+_REVIEWER_SLUG = "test-admin-registration-reviewer"
+
+
+@pytest.fixture
+def reviewer(create_role, actor, test_db):  # noqa: F811
+    async def _make():
+        # create_role() does not dedupe RolePermission on a second call with the
+        # same slug, so only grant the permission the first time this role is made.
+        existing = (await test_db.execute(select(Role).where(Role.slug == _REVIEWER_SLUG))).scalar_one_or_none()
+        role = await create_role(_REVIEWER_SLUG, permissions=[] if existing else ["registration.review"])
+        return await actor(role=role)
+    return _make
+
+
+# ── Fixtures / helpers ───────────────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+async def _cleanup(test_db):
+    yield
+    await test_db.rollback()
+    users = [
+        u for u, in (await test_db.execute(
+            select(User.id).where(User.email.like("rev-%@example.com") | User.email.like("coachrev-%@example.com"))
+        ))
+    ]
+    progs = [p for p, in (await test_db.execute(select(Program.id).where(Program.name.like("Rev prog %"))))]
+    slots = [s for s, in (await test_db.execute(select(ProgramSlot.id).where(ProgramSlot.program_id.in_(progs))))]
+    await test_db.execute(delete(Athlete).where(Athlete.account_id.in_(users)))
+    await test_db.execute(delete(TrialSession).where(TrialSession.program_slot_id.in_(slots)))
+    await test_db.execute(delete(CoachProfile).where(CoachProfile.user_id.in_(users)))
+    await test_db.execute(delete(RegistrantProfile).where(RegistrantProfile.user_id.in_(users)))
+    await test_db.execute(delete(AuditLog).where(AuditLog.user_id.in_(users)))
+    await test_db.execute(delete(ProgramSlot).where(ProgramSlot.id.in_(slots)))
+    await test_db.execute(delete(Program).where(Program.id.in_(progs)))
+    await test_db.execute(delete(Venue).where(Venue.name.like("Rev venue %")))
+    await test_db.execute(delete(User).where(User.id.in_(users)))
+    await test_db.commit()
+
+
+async def _program(test_db, weekday: int = 6, start=time(10), end=time(14)):
+    venue = Venue(id=uuid.uuid4(), name=f"Rev venue {uuid.uuid4().hex[:6]}")
+    prog = Program(id=uuid.uuid4(), name=f"Rev prog {uuid.uuid4().hex[:6]}", kind="regular", is_active=True)
+    test_db.add_all([venue, prog])
+    await test_db.flush()
+    slot = ProgramSlot(
+        id=uuid.uuid4(), program_id=prog.id, weekday=weekday, start_time=start, end_time=end, venue_id=venue.id
+    )
+    test_db.add(slot)
+    await test_db.commit()
+    await test_db.refresh(slot)
+    return prog, slot, venue
+
+
+def _submitted_days_ago(n: int) -> datetime:
+    """A submitted_at that is exactly n WIB calendar days in the past, as naive UTC."""
+    wib_date = service.club_today() - timedelta(days=n)
+    wib_dt = datetime.combine(wib_date, time(8, 0), tzinfo=CLUB_TZ)
+    return wib_dt.astimezone(UTC).replace(tzinfo=None)
+
+
+async def _registrant(test_db, program_id, status="pending", days_ago=0, **kw) -> Athlete:
+    user = User(
+        id=uuid.uuid4(), name=kw.pop("parent_name", "Orang Tua Uji"),
+        email=f"rev-{uuid.uuid4().hex[:10]}@example.com",
+        password_hash=hash_password("Rahasia#2026"), status="active", is_verified=True,
+    )
+    test_db.add(user)
+    await test_db.flush()
+    test_db.add(RegistrantProfile(user_id=user.id, kind="parent", phone="081234567890", relation="Ibu"))
+    athlete = Athlete(
+        id=uuid.uuid4(), account_id=user.id, is_self=False, name=kw.pop("name", f"Anak {uuid.uuid4().hex[:6]}"),
+        birth_date=date(2016, 5, 2), sex="L", experience="none", gear="advice",
+        program_id=program_id, status=status, reg_no=kw.pop("reg_no", f"REG-2612-{uuid.uuid4().hex[:4]}"),
+        submitted_at=_submitted_days_ago(days_ago), media_consent=False,
+        **kw,
+    )
+    test_db.add(athlete)
+    await test_db.commit()
+    await test_db.refresh(athlete)
+    return user, athlete
+
+
+async def _coach(test_db, status="active"):
+    user = User(
+        id=uuid.uuid4(), name="Coach Uji", email=f"coachrev-{uuid.uuid4().hex[:10]}@example.com",
+        password_hash=hash_password("Rahasia#2026"), status="active", is_verified=True,
+    )
+    test_db.add(user)
+    await test_db.flush()
+    coach = CoachProfile(id=uuid.uuid4(), user_id=user.id, position="coach", status=status, specialization="Speed")
+    test_db.add(coach)
+    await test_db.commit()
+    await test_db.refresh(coach)
+    return coach
+
+
+ALL_CHECKS = {"data": True, "setuju": True, "kontak": True, "sehat": True}
+
+
+async def _complete_checks(async_client, headers, athlete_id):
+    res = await async_client.put(f"{API}/{athlete_id}/checks", json=ALL_CHECKS, headers=headers)
+    assert res.status_code == 200, res.text
+    return res
+
+
+async def _schedule(async_client, headers, athlete_id, slot, d: date, coach_id, contacted=False):
+    return await async_client.post(
+        f"{API}/{athlete_id}/schedule",
+        json={"program_slot_id": str(slot.id), "date": d.isoformat(), "coach_id": str(coach_id), "contacted": contacted},
+        headers=headers,
+    )
+
+
+def _first_matching_date(slot: ProgramSlot, today: date) -> date:
+    window = service.trial_window(today)
+    return next(d for d in window if d.weekday() == slot.weekday)
+
+
+# ── Pure helpers (unit) ──────────────────────────────────────────────────────
+
+def test_stage_is_derived_never_stored():
+    assert service.stage_of(SimpleNamespace(status="pending", trial_attended=None)) == "baru"
+    assert service.stage_of(SimpleNamespace(status="trial", trial_attended=None)) == "jadwal"
+    assert service.stage_of(SimpleNamespace(status="trial", trial_attended=True)) == "asesmen"
+    assert service.stage_of(SimpleNamespace(status="declined", trial_attended=None)) == "selesai"
+
+
+def test_waiting_days_counts_wib_calendar_days_and_zero_once_selesai():
+    today = service.club_today()
+    submitted = _submitted_days_ago(3)
+    assert service.waiting_days(submitted, "baru", today) == 3
+    assert service.waiting_days(submitted, "selesai", today) == 0
+    assert service.waiting_days(None, "baru", today) == 0
+
+
+def test_trial_window_is_28_days_starting_tomorrow_wib():
+    today = date(2026, 1, 1)
+    window = service.trial_window(today)
+    assert len(window) == 28
+    assert window[0] == date(2026, 1, 2)
+    assert window[-1] == date(2026, 1, 29)
+
+
+# ── Permissions ───────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_without_registration_review_the_list_is_forbidden(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor(["dashboard.read"])
+    assert (await async_client.get(f"{API}/", headers=headers)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_coach_is_forbidden(async_client, test_db, actor):  # noqa: F811
+    await seed_permissions(test_db)
+    await seed_roles(test_db)
+    await seed_role_permissions(test_db)
+    coach_role = (await test_db.execute(select(Role).where(Role.slug == "coach"))).scalar_one()
+    headers, _ = await actor(role=coach_role)
+    assert (await async_client.get(f"{API}/", headers=headers)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_head_coach_is_seeded_with_review_access(test_db):
+    await seed_permissions(test_db)
+    await seed_roles(test_db)
+    await seed_role_permissions(test_db)
+    from app.models.rbac import Permission, RolePermission
+
+    role = (await test_db.execute(select(Role).where(Role.slug == "head-coach"))).scalar_one()
+    slugs = {
+        p for p, in (await test_db.execute(
+            select(Permission.slug)
+            .join(RolePermission, RolePermission.permission_id == Permission.id)
+            .where(RolePermission.role_id == role.id)
+        ))
+    }
+    assert "registration.review" in slugs
+
+
+# ── List, counts, draft, Z-terminated timestamps ────────────────────────────
+
+@pytest.mark.asyncio
+async def test_draft_never_shows_and_list_orders_oldest_baru_first_with_counts(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    before = (await async_client.get(f"{API}/", headers=headers)).json()["data"]["counts"]
+
+    _, draft = await _registrant(test_db, prog.id, status="draft")
+    _, baru_old = await _registrant(test_db, prog.id, status="pending", days_ago=3)
+    _, baru_new = await _registrant(test_db, prog.id, status="pending", days_ago=1)
+    _, declined = await _registrant(
+        test_db, prog.id, status="declined", decision_reason="Usia belum memenuhi", decided_at=datetime.now(UTC).replace(tzinfo=None)
+    )
+
+    res = await async_client.get(f"{API}/", headers=headers)
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    ids = [i["id"] for i in data["items"]]
+    assert str(draft.id) not in ids
+    assert ids.index(str(baru_old.id)) < ids.index(str(baru_new.id))
+    assert data["items"][ids.index(str(baru_old.id))]["waiting_days"] == 3
+    assert data["items"][ids.index(str(baru_new.id))]["waiting_days"] == 1
+    assert data["items"][ids.index(str(baru_old.id))]["submitted_at"].endswith("Z")
+
+    after = data["counts"]
+    assert after["semua"] == before["semua"] + 3  # draft excluded
+    assert after["baru"] == before["baru"] + 2
+    assert after["selesai"] == before["selesai"] + 1
+    assert after["baru_menunggu_2_hari"] == before["baru_menunggu_2_hari"] + 1  # only the 3-day one
+
+    detail404 = await async_client.get(f"{API}/{draft.id}", headers=headers)
+    assert detail404.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_q_filters_by_name_or_reg_no_case_insensitively(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    tag = uuid.uuid4().hex[:8]
+    _, a = await _registrant(test_db, prog.id, name=f"Zahra Unik {tag}")
+    res = await async_client.get(f"{API}/", params={"q": f"unik {tag}".upper()}, headers=headers)
+    assert [i["id"] for i in res.json()["data"]["items"]] == [str(a.id)]
+    res = await async_client.get(f"{API}/", params={"q": a.reg_no.lower()}, headers=headers)
+    assert [i["id"] for i in res.json()["data"]["items"]] == [str(a.id)]
+
+
+# ── Detail, checks ───────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_detail_shape_and_checks_only_editable_in_baru(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    parent, a = await _registrant(test_db, prog.id)
+
+    res = await async_client.get(f"{API}/{a.id}", headers=headers)
+    assert res.status_code == 200, res.text
+    detail = res.json()["data"]
+    assert detail["stage"] == "baru" and detail["trial"] is None and detail["decision"] is None
+    assert detail["parent"]["email"] == parent.email
+    assert detail["checks"] == {"data": False, "setuju": False, "kontak": False, "sehat": False}
+    assert detail["submitted_at"].endswith("Z")
+
+    res = await _complete_checks(async_client, headers, a.id)
+    assert res.json()["data"]["checks"] == ALL_CHECKS
+
+    log = (await test_db.execute(
+        select(AuditLog).where(AuditLog.entity_id == str(a.id), AuditLog.action == "check")
+    )).scalar_one()
+    assert log.module == "registration" and log.new_value == ALL_CHECKS
+
+    coach = await _coach(test_db)
+    d = _first_matching_date(slot, service.club_today())
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        sched = await _schedule(async_client, headers, a.id, slot, d, coach.id)
+    assert sched.status_code == 200, sched.text
+
+    res = await async_client.put(f"{API}/{a.id}/checks", json=ALL_CHECKS, headers=headers)
+    assert res.status_code == 409, res.text
+
+
+# ── Scheduling: checks required, slot ownership, window, weekday, full ──────
+
+@pytest.mark.asyncio
+async def test_schedule_requires_complete_checks(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    coach = await _coach(test_db)
+    d = _first_matching_date(slot, service.club_today())
+    res = await _schedule(async_client, headers, a.id, slot, d, coach.id)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REVIEW_CHECKS_INCOMPLETE"
+
+
+@pytest.mark.asyncio
+async def test_schedule_rejects_a_slot_from_another_program(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    other_prog, other_slot, _ = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    d = _first_matching_date(other_slot, service.club_today())
+    res = await _schedule(async_client, headers, a.id, other_slot, d, coach.id)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_SLOT_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_schedule_rejects_a_date_outside_the_28_day_window(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    too_far = service.club_today() + timedelta(days=40)
+    too_far = next(d for d in (too_far + timedelta(days=i) for i in range(7)) if d.weekday() == slot.weekday)
+    res = await _schedule(async_client, headers, a.id, slot, too_far, coach.id)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_TRIAL_DATE_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_schedule_rejects_a_date_whose_weekday_does_not_match_the_slot(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    window = service.trial_window(service.club_today())
+    wrong_day = next(d for d in window if d.weekday() != slot.weekday)
+    res = await _schedule(async_client, headers, a.id, slot, wrong_day, coach.id)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_TRIAL_DATE_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_schedule_rejects_an_inactive_coach(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db, status="inactive")
+    d = _first_matching_date(slot, service.club_today())
+    res = await _schedule(async_client, headers, a.id, slot, d, coach.id)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_COACH_INACTIVE"
+
+
+@pytest.mark.asyncio
+async def test_schedule_rejects_a_coach_that_does_not_exist(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    d = _first_matching_date(slot, service.club_today())
+    res = await _schedule(async_client, headers, a.id, slot, d, uuid.uuid4())
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_COACH_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_schedule_and_capacity_refuse_a_slot_merged_away_by_a_class(async_client, test_db, actor, reviewer):  # noqa: F811
+    """GET /trial-slots only offers the representative slot of a merged group
+    (test_one_trial_choice_per_day_time_and_place); the non-representative
+    sub-slot it hides must be refused by /schedule and /trial-slots/capacity
+    the same way a slot from another program would be."""
+    from tests.test_training import _seeded
+
+    lv = (await _seeded(test_db))["level"]
+    prog, swift, venue = await _program(test_db, weekday=5, start=time(10), end=time(12))
+    swift.class_level_id = lv["Swift"].id
+    sirius = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(10),
+                          end_time=time(14), venue_id=venue.id, class_level_id=lv["Sirius"].id)
+    test_db.add(sirius)
+    await test_db.commit()
+
+    headers, _ = await reviewer()
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    d = _first_matching_date(swift, service.club_today())
+
+    res = await _schedule(async_client, headers, a.id, sirius, d, coach.id)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_SLOT_INVALID"
+
+    cap = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"program_slot_id": str(sirius.id), "date": d.isoformat(), "capacity": 3},
+        headers=headers,
+    )
+    assert cap.status_code == 422 and cap.json()["error"]["code"] == "REGISTRATION_SLOT_INVALID"
+
+    # The representative (swift) slot works, and the schedule response's trial
+    # matches the capacity endpoint's shape for the same group: level_name
+    # null and the representative's (not sirius's) end time, since a newcomer
+    # is offered the merged choice, not any one class inside it.
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        ok = await _schedule(async_client, headers, a.id, swift, d, coach.id)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["data"]["trial"]["end"] == "12:00:00"
+
+
+@pytest.mark.asyncio
+async def test_capacity_response_matches_the_trial_slots_item_for_the_same_group(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    prog, slot, venue = await _program(test_db)
+    headers, _ = await reviewer()
+    _, a = await _registrant(test_db, prog.id)
+    d = _first_matching_date(slot, service.club_today())
+
+    cap = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"program_slot_id": str(slot.id), "date": d.isoformat(), "capacity": 4},
+        headers=headers,
+    )
+    assert cap.status_code == 200, cap.text
+    cap_item = cap.json()["data"]
+
+    slots_res = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a.id)}, headers=headers)
+    list_item = next(i for i in slots_res.json()["data"] if i["date"] == d.isoformat())
+
+    assert cap_item == list_item
+
+
+@pytest.mark.asyncio
+async def test_a_full_slot_is_refused_and_capacity_cannot_drop_below_booked(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    d = _first_matching_date(slot, service.club_today())
+
+    cap = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"program_slot_id": str(slot.id), "date": d.isoformat(), "capacity": 1},
+        headers=headers,
+    )
+    assert cap.status_code == 200, cap.text
+    assert cap.json()["data"]["capacity"] == 1
+
+    _, a1 = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a1.id)
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        assert (await _schedule(async_client, headers, a1.id, slot, d, coach.id)).status_code == 200
+
+    _, a2 = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a2.id)
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        full = await _schedule(async_client, headers, a2.id, slot, d, coach.id)
+    assert full.status_code == 409 and full.json()["error"]["code"] == "TRIAL_SLOT_FULL"
+
+    # Raise capacity so a second child can book, then it may not drop below 2 booked.
+    raise_cap = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"program_slot_id": str(slot.id), "date": d.isoformat(), "capacity": 2},
+        headers=headers,
+    )
+    assert raise_cap.status_code == 200
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        assert (await _schedule(async_client, headers, a2.id, slot, d, coach.id)).status_code == 200
+
+    below = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"program_slot_id": str(slot.id), "date": d.isoformat(), "capacity": 1},
+        headers=headers,
+    )
+    assert below.status_code == 409 and below.json()["error"]["code"] == "TRIAL_CAPACITY_BELOW_BOOKED"
+
+    slots_res = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a1.id)}, headers=headers)
+    assert slots_res.status_code == 200, slots_res.text
+    item = next(i for i in slots_res.json()["data"] if i["date"] == d.isoformat())
+    assert item["booked"] == 2 and item["capacity"] == 2 and item["full"] is True
+
+
+@pytest.mark.asyncio
+async def test_schedule_sends_email_and_a_mail_failure_does_not_fail_the_request(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    d = _first_matching_date(slot, service.club_today())
+
+    sent = AsyncMock()
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=sent):
+        res = await _schedule(async_client, headers, a.id, slot, d, coach.id, contacted=True)
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["stage"] == "jadwal" and data["trial"]["scheduled_at"].endswith("Z")
+    sent.assert_awaited_once()
+
+    log = (await test_db.execute(
+        select(AuditLog).where(AuditLog.entity_id == str(a.id), AuditLog.action == "schedule")
+    )).scalar_one()
+    assert log.module == "registration"
+
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock(side_effect=OSError("no smtp"))):
+        again = await _schedule(async_client, headers, a.id, slot, d, coach.id)
+    assert again.status_code == 200, again.text
+
+
+# ── Attendance ───────────────────────────────────────────────────────────────
+
+async def _schedule_and_bring_to_today(async_client, test_db, headers, a, slot, coach):
+    """Schedule inside the real window, then move the session's date to today
+    (as if time had passed) so attendance can be recorded."""
+    d = _first_matching_date(slot, service.club_today())
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        res = await _schedule(async_client, headers, a.id, slot, d, coach.id)
+    assert res.status_code == 200, res.text
+    sess_id = uuid.UUID(res.json()["data"]["trial"]["session_id"])
+    sess = await test_db.get(TrialSession, sess_id)
+    sess.date = service.club_today()
+    await test_db.commit()
+    return sess
+
+
+@pytest.mark.asyncio
+async def test_attendance_before_the_session_date_is_refused(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    d = _first_matching_date(slot, service.club_today())
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        await _schedule(async_client, headers, a.id, slot, d, coach.id)
+    res = await async_client.post(f"{API}/{a.id}/attendance", json={"attended": True}, headers=headers)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "TRIAL_NOT_YET"
+
+
+@pytest.mark.asyncio
+async def test_attended_moves_to_asesmen(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    await _schedule_and_bring_to_today(async_client, test_db, headers, a, slot, coach)
+
+    res = await async_client.post(f"{API}/{a.id}/attendance", json={"attended": True}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["stage"] == "asesmen"
+    log = (await test_db.execute(
+        select(AuditLog).where(AuditLog.entity_id == str(a.id), AuditLog.action == "attendance")
+    )).scalar_one()
+    assert log.new_value == {"attended": True}
+
+
+@pytest.mark.asyncio
+async def test_not_attended_goes_back_to_baru_and_counts_an_absence(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    await _schedule_and_bring_to_today(async_client, test_db, headers, a, slot, coach)
+
+    res = await async_client.post(f"{API}/{a.id}/attendance", json={"attended": False}, headers=headers)
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["stage"] == "baru" and data["trial"] is None
+    # checks tetap (not wiped by the attendance change).
+    assert data["checks"] == ALL_CHECKS
+
+    # Rescheduling from baru proves the absence was kept and the slot is free again.
+    d = _first_matching_date(slot, service.club_today())
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        again = await _schedule(async_client, headers, a.id, slot, d, coach.id)
+    assert again.status_code == 200, again.text
+    again_data = again.json()["data"]
+    assert again_data["stage"] == "jadwal" and again_data["trial"]["absences"] == 1
+
+
+@pytest.mark.asyncio
+async def test_attendance_only_applies_in_jadwal_not_after(async_client, test_db, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    await _schedule_and_bring_to_today(async_client, test_db, headers, a, slot, coach)
+
+    first = await async_client.post(f"{API}/{a.id}/attendance", json={"attended": True}, headers=headers)
+    assert first.status_code == 200 and first.json()["data"]["stage"] == "asesmen"
+
+    again = await async_client.post(f"{API}/{a.id}/attendance", json={"attended": True}, headers=headers)
+    assert again.status_code == 409 and again.json()["error"]["code"] == "REGISTRATION_REVIEW_WRONG_STAGE"
+
+
+# ── Reject ────────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_reject_requires_a_note_when_the_reason_is_lainnya(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    res = await async_client.post(f"{API}/{a.id}/reject", json={"reason": "Lainnya"}, headers=headers)
+    assert res.status_code == 422
+
+    res = await async_client.post(
+        f"{API}/{a.id}/reject", json={"reason": "Lainnya", "note": "Catatan wajib"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["decision"]["reason"] == "Lainnya"
+
+
+@pytest.mark.asyncio
+async def test_reject_needs_an_admitted_reason_and_is_audited_and_mail_failure_is_tolerated(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+
+    bad = await async_client.post(f"{API}/{a.id}/reject", json={"reason": "Alasan buatan"}, headers=headers)
+    assert bad.status_code == 422
+
+    with patch(f"{ADMIN_MODULE}.send_registration_declined_email", new=AsyncMock(side_effect=OSError("no smtp"))):
+        res = await async_client.post(
+            f"{API}/{a.id}/reject", json={"reason": "Usia belum memenuhi"}, headers=headers
+        )
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["stage"] == "selesai" and data["decision"]["reason"] == "Usia belum memenuhi"
+    assert data["decision"]["decided_at"].endswith("Z")
+
+    log = (await test_db.execute(
+        select(AuditLog).where(AuditLog.entity_id == str(a.id), AuditLog.action == "reject")
+    )).scalar_one()
+    assert log.new_value == {"reason": "Usia belum memenuhi", "note": None}
+
+
+# ── Coaches dropdown ──────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_coaches_endpoint_lists_only_active(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    active = await _coach(test_db, status="active")
+    inactive = await _coach(test_db, status="inactive")
+    res = await async_client.get(f"{API}/coaches", headers=headers)
+    assert res.status_code == 200, res.text
+    ids = {c["id"] for c in res.json()["data"]}
+    assert str(active.id) in ids and str(inactive.id) not in ids
+
+
+# ── Parent-facing /registration/me ───────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_registration_me_shows_trial_while_scheduled_and_decision_once_declined(
+    async_client, test_db, actor, auth_headers, reviewer  # noqa: F811
+):
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    parent, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    d = _first_matching_date(slot, service.club_today())
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        await _schedule(async_client, headers, a.id, slot, d, coach.id)
+
+    parent_headers = auth_headers(parent)
+    res = await async_client.get("/api/v1/registration/me", headers=parent_headers)
+    assert res.status_code == 200, res.text
+    athlete_out = next(x for x in res.json()["data"]["athletes"] if x["id"] == str(a.id))
+    assert athlete_out["status"] == "trial" and athlete_out["trial"]["venue"] == venue.name
+    assert athlete_out["trial"]["coach_name"] == coach.user.name
+    assert athlete_out["decision"] is None
+
+    with patch(f"{ADMIN_MODULE}.send_registration_declined_email", new=AsyncMock()):
+        await async_client.post(
+            f"{API}/{a.id}/reject", json={"reason": "Perlu surat izin dokter dulu"}, headers=headers
+        )
+    res = await async_client.get("/api/v1/registration/me", headers=parent_headers)
+    athlete_out = next(x for x in res.json()["data"]["athletes"] if x["id"] == str(a.id))
+    assert athlete_out["decision"] == {"reason": "Perlu surat izin dokter dulu", "note": None}
+    assert athlete_out["trial"] is None
+
+
+@pytest.mark.asyncio
+async def test_one_trial_choice_per_day_time_and_place(async_client, test_db, actor, reviewer):  # noqa: F811
+    """Reguler Weekend meets as one slot per class; a newcomer has no class yet,
+    so the classes that start together collapse into one choice with the
+    lowest class's hours (Swift 10–12), and a different start stays separate."""
+    from tests.test_training import _seeded
+
+    lv = (await _seeded(test_db))["level"]
+    prog, swift, venue = await _program(test_db, weekday=5, start=time(10), end=time(12))
+    swift.class_level_id = lv["Swift"].id
+    for name in ("Sirius", "Canopus 1"):
+        test_db.add(ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(10),
+                                end_time=time(14), venue_id=venue.id, class_level_id=lv[name].id))
+    late = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(15),
+                       end_time=time(17), venue_id=venue.id, class_level_id=lv["Sirius"].id)
+    test_db.add(late)
+    await test_db.commit()
+    _, a = await _registrant(test_db, prog.id)
+    headers, _ = await reviewer()
+
+    res = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a.id)}, headers=headers)
+    assert res.status_code == 200, res.text
+    items = res.json()["data"]
+    saturdays = {i["date"] for i in items}
+    assert len(items) == 2 * len(saturdays), items
+    ten = [i for i in items if i["start"] == "10:00:00"]
+    assert {i["program_slot_id"] for i in ten} == {str(swift.id)}
+    assert {(i["end"], i["level_name"]) for i in ten} == {("12:00:00", None)}
+    three = [i for i in items if i["start"] == "15:00:00"]
+    assert {(i["program_slot_id"], i["level_name"]) for i in three} == {(str(late.id), "Sirius")}
