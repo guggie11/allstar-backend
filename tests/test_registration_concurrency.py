@@ -14,7 +14,7 @@ runs against the shared tr-pg, not a disposable test database.
 import asyncio
 import os
 import uuid
-from datetime import time
+from datetime import time, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -28,7 +28,7 @@ from app.models.coach import CoachProfile
 from app.models.registration import Athlete, RegistrantProfile, TrialSession
 from app.models.training import Program, ProgramSlot, Venue
 from app.models.user import User
-from app.schemas.registration import AttendanceIn, CapacityIn, ScheduleIn
+from app.schemas.registration import AttendanceIn, CapacityIn, ScheduleIn, TrialSessionCreate
 
 PG_URL = os.environ.get("PG_CONCURRENCY_URL")
 pytestmark = pytest.mark.skipif(not PG_URL, reason="set PG_CONCURRENCY_URL to run concurrency tests against tr-pg")
@@ -58,11 +58,28 @@ def widen_the_race_window():
 
 
 @pytest.fixture
+def widen_the_duplicate_slot_race_window():
+    """Same idea as widen_the_race_window, for create_trial_session's own
+    read-then-write: both callers must see 'no duplicate yet' before either
+    inserts, or the race never happens and uq_trial_sessions_custom_slot
+    would go untested."""
+    orig = service._find_duplicate_custom_slot
+
+    async def _slow(db, d, start, end, venue_id):
+        out = await orig(db, d, start, end, venue_id)
+        await asyncio.sleep(0.2)
+        return out
+
+    with patch.object(service, "_find_duplicate_custom_slot", new=_slow):
+        yield
+
+
+@pytest.fixture
 async def pg_setup():
     """One engine for the whole test, and teardown that deletes exactly what we made."""
     engine = create_async_engine(PG_URL, pool_size=10, max_overflow=5)
     Session: async_sessionmaker[AsyncSession] = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
-    made = {"user_ids": [], "program_ids": [], "slot_ids": []}
+    made = {"user_ids": [], "program_ids": [], "slot_ids": [], "venue_ids": [], "custom_session_ids": []}
 
     yield Session, made
 
@@ -72,10 +89,12 @@ async def pg_setup():
         ))]
         await s.execute(delete(Athlete).where(Athlete.id.in_(athlete_ids)))
         await s.execute(delete(TrialSession).where(TrialSession.program_slot_id.in_(made["slot_ids"])))
+        await s.execute(delete(TrialSession).where(TrialSession.id.in_(made["custom_session_ids"])))
         await s.execute(delete(CoachProfile).where(CoachProfile.user_id.in_(made["user_ids"])))
         await s.execute(delete(RegistrantProfile).where(RegistrantProfile.user_id.in_(made["user_ids"])))
         await s.execute(delete(ProgramSlot).where(ProgramSlot.id.in_(made["slot_ids"])))
         await s.execute(delete(Program).where(Program.id.in_(made["program_ids"])))
+        await s.execute(delete(Venue).where(Venue.id.in_(made["venue_ids"])))
         await s.execute(delete(User).where(User.id.in_(made["user_ids"])))
         await s.commit()
     await engine.dispose()
@@ -93,6 +112,7 @@ async def _make_program(Session, made, weekday=6, start=time(10), end=time(14)):
         await s.commit()
         made["program_ids"].append(prog.id)
         made["slot_ids"].append(slot.id)
+        made["venue_ids"].append(venue.id)
         return prog, slot, venue
 
 
@@ -130,6 +150,35 @@ async def _make_coach(Session, made):
         made["user_ids"].append(user.id)
         await s.refresh(coach)
         return coach
+
+
+async def _make_custom_session(Session, made, capacity=1, weekday=None):
+    """A slot khusus (pendaftaran-slot-khusus.md), tomorrow at a fixed hour."""
+    async with Session() as s:
+        venue = Venue(id=uuid.uuid4(), name=f"Conc venue custom {uuid.uuid4().hex[:6]}")
+        s.add(venue)
+        await s.flush()
+        d = service.club_today() + timedelta(days=1)
+        sess = TrialSession(
+            id=uuid.uuid4(), program_slot_id=None, date=d, start_time=time(9, 0), end_time=time(10, 0),
+            venue_id=venue.id, capacity=capacity,
+        )
+        s.add(sess)
+        await s.commit()
+        made["venue_ids"].append(venue.id)
+        made["custom_session_ids"].append(sess.id)
+        await s.refresh(sess)
+        return sess, d
+
+
+async def _make_venue(Session, made):
+    async with Session() as s:
+        venue = Venue(id=uuid.uuid4(), name=f"Conc venue custom {uuid.uuid4().hex[:6]}")
+        s.add(venue)
+        await s.commit()
+        made["venue_ids"].append(venue.id)
+        await s.refresh(venue)
+        return venue
 
 
 def _matching_date(slot):
@@ -267,3 +316,71 @@ async def test_two_concurrent_not_attended_calls_count_one_absence_not_two(pg_se
         refreshed = await s.get(Athlete, a.id)
         assert refreshed.trial_absences == 1, "double click counted the absence twice"
         assert refreshed.status == "pending" and refreshed.trial_session_id is None
+
+
+# ── 5. Two schedule calls racing for the last seat of a slot khusus ─────────
+
+@pytest.mark.asyncio
+async def test_two_concurrent_schedules_for_the_last_seat_of_a_custom_slot(pg_setup, widen_the_race_window):
+    """Same race as test 1, but for an admin-made slot khusus, not a program slot
+    (pendaftaran-slot-khusus.md): the lock must hold there too."""
+    Session, made = pg_setup
+    prog, _slot, _venue = await _make_program(Session, made)
+    sess, _d = await _make_custom_session(Session, made, capacity=1)
+    coach = await _make_coach(Session, made)
+    a1 = await _make_registrant(Session, made, prog.id)
+    a2 = await _make_registrant(Session, made, prog.id)  # a different program: slot khusus takes any
+
+    async def _schedule(athlete_id):
+        async with Session() as s:
+            return await service.schedule_trial(
+                s, athlete_id, ScheduleIn(trial_session_id=sess.id, coach_id=coach.id, contacted=False)
+            )
+
+    results = await asyncio.gather(_outcome(_schedule(a1.id)), _outcome(_schedule(a2.id)))
+    statuses = [r[0] for r in results]
+    assert statuses.count("ok") == 1, results
+    assert statuses.count("error") == 1, results
+    failed = next(r for r in results if r[0] == "error")
+    assert failed[1] == "TRIAL_SLOT_FULL"
+
+    async with Session() as s:
+        booked = (await s.execute(
+            select(Athlete).where(Athlete.trial_session_id == sess.id, Athlete.status == "trial")
+        )).scalars().all()
+        assert len(booked) == 1, "overbooked: two athletes hold the single slot khusus seat"
+
+
+# ── 6. Two admins creating the same slot khusus at once ─────────────────────
+
+@pytest.mark.asyncio
+async def test_two_concurrent_creates_of_the_same_custom_slot_exactly_one_wins(
+    pg_setup, widen_the_duplicate_slot_race_window
+):
+    """uq_trial_sessions_custom_slot (migration a3b4c5d6e7f8): the app-level
+    duplicate pre-check alone has a race window, so the database must refuse
+    the second identical slot khusus itself."""
+    Session, made = pg_setup
+    venue = await _make_venue(Session, made)
+    tomorrow = service.club_today() + timedelta(days=1)
+    body = TrialSessionCreate(date=tomorrow, start=time(9, 0), end=time(10, 0), venue_id=venue.id, capacity=6)
+
+    async def _create():
+        async with Session() as s:
+            return await service.create_trial_session(s, body, created_by=None)
+
+    results = await asyncio.gather(_outcome(_create()), _outcome(_create()))
+    statuses = [r[0] for r in results]
+    assert statuses.count("ok") == 1, results
+    assert statuses.count("error") == 1, results
+    failed = next(r for r in results if r[0] == "error")
+    assert failed[1] == "TRIAL_SESSION_EXISTS"
+
+    async with Session() as s:
+        rows = (await s.execute(
+            select(TrialSession).where(
+                TrialSession.program_slot_id.is_(None), TrialSession.date == tomorrow, TrialSession.venue_id == venue.id
+            )
+        )).scalars().all()
+        assert len(rows) == 1, "two identical slot khusus rows were created"
+        made["custom_session_ids"].append(rows[0].id)
