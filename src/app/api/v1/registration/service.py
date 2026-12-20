@@ -50,7 +50,9 @@ from app.schemas.registration import (
     SubmitIn,
     TrialContactIn,
     TrialDetailOut,
+    TrialSessionCreate,
     TrialSlotItem,
+    VenueOut,
 )
 
 CLUB_TZ = ZoneInfo("Asia/Jakarta")
@@ -213,15 +215,29 @@ async def update_account(db: AsyncSession, user_id: uuid.UUID, body: AccountUpda
 
 # ── Athletes ────────────────────────────────────────────────────────────────
 
+def session_schedule(sess: TrialSession, venues: dict[uuid.UUID, str]) -> tuple[time, time, str | None]:
+    """The hours and venue of one trial session, slot program or slot khusus alike.
+
+    (pendaftaran-slot-khusus.md §Model jam/tempat satu sesi) The single place
+    every caller — the admin list, the admin detail, /registration/me and the
+    schedule email — reads a session's time and place, so a slot khusus shows
+    correctly everywhere instead of each call site re-deriving it.
+    """
+    if sess.program_slot_id is not None:
+        slot = sess.program_slot
+        return slot.start_time, slot.end_time, (venues.get(slot.venue_id) if slot.venue_id else None)
+    return sess.start_time, sess.end_time, venues.get(sess.venue_id)
+
+
 def athlete_out(a: Athlete, today: date | None = None, venues: dict[uuid.UUID, str] | None = None) -> AthleteOut:
     age = age_on(a.birth_date, today or club_today())
     stage = stage_of(a)
     trial = None
     if stage in ("jadwal", "asesmen") and a.trial_session is not None:
-        sess, slot = a.trial_session, a.trial_session.program_slot
+        sess = a.trial_session
+        start, end, venue = session_schedule(sess, venues or {})
         trial = ParentTrialOut(
-            date=sess.date, start=slot.start_time, end=slot.end_time,
-            venue=(venues or {}).get(slot.venue_id) if slot else None,
+            date=sess.date, start=start, end=end, venue=venue,
             coach_name=a.trial_coach.user.name if a.trial_coach and a.trial_coach.user else None,
         )
     decision = None
@@ -509,11 +525,9 @@ async def list_admin_registrations(
         age = age_on(a.birth_date, today)
         trial = None
         if a.trial_session_id and a.trial_session is not None:
-            sess, slot = a.trial_session, a.trial_session.program_slot
-            trial = ListTrialOut(
-                date=sess.date, start=slot.start_time, end=slot.end_time,
-                venue=venues.get(slot.venue_id) if slot else None,
-            )
+            sess = a.trial_session
+            start, end, venue = session_schedule(sess, venues)
+            trial = ListTrialOut(date=sess.date, start=start, end=end, venue=venue)
         parent = accounts.get(a.account_id)
         items.append(AdminRegistrationItem(
             id=a.id, reg_no=a.reg_no or "", name=a.name, age=age, age_category=age_category(age),
@@ -536,15 +550,15 @@ async def get_admin_detail(db: AsyncSession, athlete_id: uuid.UUID) -> AdminRegi
 
     trial = None
     if athlete.trial_session_id and athlete.trial_session is not None:
-        sess, slot = athlete.trial_session, athlete.trial_session.program_slot
+        sess = athlete.trial_session
         venues = await venues_map(db)
+        start, end, venue = session_schedule(sess, venues)
         coach = None
         if athlete.trial_coach is not None:
             c = athlete.trial_coach
             coach = CoachRef(id=c.id, name=c.user.name if c.user else "", specialization=c.specialization)
         trial = TrialDetailOut(
-            session_id=sess.id, date=sess.date, start=slot.start_time, end=slot.end_time,
-            venue=venues.get(slot.venue_id) if slot else None, coach=coach,
+            session_id=sess.id, date=sess.date, start=start, end=end, venue=venue, coach=coach,
             contacted=athlete.trial_contacted, attended=athlete.trial_attended,
             absences=athlete.trial_absences, scheduled_at=athlete.trial_scheduled_at,
         )
@@ -643,13 +657,51 @@ async def _representative_slot(
 
 
 def _build_trial_slot_item(
-    slot: ProgramSlot, level_name: str | None, d: date, capacity: int, booked: int, venues: dict[uuid.UUID, str]
+    slot: ProgramSlot, level_name: str | None, d: date, capacity: int, booked: int, venues: dict[uuid.UUID, str],
+    trial_session_id: uuid.UUID | None = None,
 ) -> TrialSlotItem:
     return TrialSlotItem(
         key=f"{slot.id}:{d.isoformat()}", program_slot_id=slot.id, date=d, weekday=slot.weekday,
         start=slot.start_time, end=slot.end_time, venue=venues.get(slot.venue_id), level_name=level_name,
         capacity=capacity, booked=booked, full=booked >= capacity,
+        custom=False, trial_session_id=trial_session_id,
     )
+
+
+def _build_custom_trial_slot_item(sess: TrialSession, venues: dict[uuid.UUID, str], booked: int) -> TrialSlotItem:
+    """A slot khusus as a TrialSlotItem (pendaftaran-slot-khusus.md §API)."""
+    return TrialSlotItem(
+        key=f"custom:{sess.id}", program_slot_id=None, date=sess.date, weekday=sess.date.weekday(),
+        start=sess.start_time, end=sess.end_time, venue=venues.get(sess.venue_id), level_name=None,
+        capacity=sess.capacity, booked=booked, full=booked >= sess.capacity,
+        custom=True, trial_session_id=sess.id,
+    )
+
+
+async def list_venues(db: AsyncSession) -> list[VenueOut]:
+    rows = (
+        await db.execute(select(Venue).where(Venue.is_active.is_(True)).order_by(Venue.name))
+    ).scalars().all()
+    return [VenueOut(id=v.id, name=v.name) for v in rows]
+
+
+async def _custom_trial_slots(db: AsyncSession) -> list[TrialSlotItem]:
+    """Every slot khusus with date >= today (today: start > now), any program.
+
+    (pendaftaran-slot-khusus.md §API GET /trial-slots) Shown to every child's
+    schedule picker regardless of program — a slot khusus is not tied to one.
+    """
+    today = club_today()
+    rows = (
+        await db.execute(
+            select(TrialSession).where(TrialSession.program_slot_id.is_(None), TrialSession.date >= today)
+        )
+    ).scalars().all()
+    now_time = datetime.now(CLUB_TZ).time()
+    rows = [s for s in rows if s.date > today or s.start_time > now_time]
+    booked = await _booked_counts(db, [s.id for s in rows])
+    venues = await venues_map(db)
+    return [_build_custom_trial_slot_item(s, venues, booked.get(s.id, 0)) for s in rows]
 
 
 async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[TrialSlotItem]:
@@ -680,7 +732,8 @@ async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[Tria
             sess = sess_by_key.get((slot.id, d))
             capacity = sess.capacity if sess else 6
             n_booked = booked.get(sess.id, 0) if sess else 0
-            items.append(_build_trial_slot_item(slot, level_name, d, capacity, n_booked, venues))
+            items.append(_build_trial_slot_item(slot, level_name, d, capacity, n_booked, venues, sess.id if sess else None))
+    items.extend(await _custom_trial_slots(db))
     items.sort(key=lambda i: (i.date, i.start))
     return items
 
@@ -724,13 +777,95 @@ async def _lock_trial_session(
     return sess
 
 
-async def set_trial_capacity(db: AsyncSession, body: CapacityIn) -> TrialSlotItem:
-    slot = await db.get(ProgramSlot, body.program_slot_id)
-    if slot is None:
-        raise AppException("REGISTRATION_SLOT_NOT_FOUND", "Slot jadwal tidak ditemukan.", 422)
-    rep, level_name = await _representative_slot(db, slot.program_id, slot.id)
+async def create_trial_session(
+    db: AsyncSession, body: TrialSessionCreate, created_by: uuid.UUID | None
+) -> TrialSlotItem:
+    """POST /trial-sessions — admin-made slot khusus, for every program at once."""
+    today = club_today()
+    if body.date < today or body.date > today + timedelta(days=90):
+        raise AppException(
+            "TRIAL_DATE_OUT_OF_RANGE", "Tanggal sesi coba harus di antara hari ini dan 90 hari ke depan.", 422
+        )
+    if body.end <= body.start:
+        raise AppException("TRIAL_TIME_INVALID", "Jam selesai harus lebih besar dari jam mulai.", 422)
+    if body.date == today and body.start <= datetime.now(CLUB_TZ).time():
+        raise AppException("TRIAL_TIME_PASSED", "Jam mulai sudah lewat untuk hari ini.", 422)
 
-    sess = await _lock_trial_session(db, rep.id, body.date)
+    venue = await db.get(Venue, body.venue_id)
+    if venue is None or not venue.is_active:
+        raise AppException("REGISTRATION_VENUE_INVALID", "Tempat tidak ditemukan atau tidak aktif.", 422)
+
+    dup = (
+        await db.execute(
+            select(TrialSession).where(
+                TrialSession.program_slot_id.is_(None),
+                TrialSession.date == body.date,
+                TrialSession.start_time == body.start,
+                TrialSession.end_time == body.end,
+                TrialSession.venue_id == body.venue_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if dup is not None:
+        raise AppException(
+            "TRIAL_SESSION_EXISTS", "Slot khusus dengan tanggal, jam dan tempat yang sama sudah ada.", 409
+        )
+
+    sess = TrialSession(
+        id=uuid.uuid4(), program_slot_id=None, date=body.date, start_time=body.start, end_time=body.end,
+        venue_id=body.venue_id, capacity=body.capacity, created_by=created_by,
+    )
+    db.add(sess)
+    await db.commit()
+    await db.refresh(sess)
+    venues = await venues_map(db)
+    return _build_custom_trial_slot_item(sess, venues, 0)
+
+
+async def delete_trial_session(db: AsyncSession, session_id: uuid.UUID) -> None:
+    """DELETE /trial-sessions/{id} — slot khusus only, and only while empty."""
+    sess = (
+        await db.execute(select(TrialSession).where(TrialSession.id == session_id).with_for_update())
+    ).scalar_one_or_none()
+    if sess is None:
+        raise _not_found()
+    if sess.program_slot_id is not None:
+        raise AppException("TRIAL_SESSION_NOT_CUSTOM", "Hanya slot khusus yang bisa dihapus di sini.", 422)
+    n_booked = (await _booked_counts(db, [sess.id])).get(sess.id, 0)
+    if n_booked > 0:
+        raise AppException(
+            "TRIAL_SESSION_IN_USE", "Slot khusus ini sudah dipakai atlet dan tidak bisa dihapus.", 409
+        )
+    await db.delete(sess)
+    await db.commit()
+
+
+async def _slot_item_for_session(db: AsyncSession, sess: TrialSession, venues: dict[uuid.UUID, str]) -> TrialSlotItem:
+    """TrialSlotItem for an already-located session, slot program or khusus."""
+    booked = (await _booked_counts(db, [sess.id])).get(sess.id, 0)
+    if sess.program_slot_id is not None:
+        # db.get, not sess.program_slot: an attribute not already eager-loaded
+        # on this object would lazy-load outside the async context.
+        slot = await db.get(ProgramSlot, sess.program_slot_id)
+        rep, level_name = await _representative_slot(db, slot.program_id, slot.id)
+        return _build_trial_slot_item(rep, level_name, sess.date, sess.capacity, booked, venues, sess.id)
+    return _build_custom_trial_slot_item(sess, venues, booked)
+
+
+async def set_trial_capacity(db: AsyncSession, body: CapacityIn) -> TrialSlotItem:
+    if body.trial_session_id is not None:
+        sess = (
+            await db.execute(select(TrialSession).where(TrialSession.id == body.trial_session_id).with_for_update())
+        ).scalar_one_or_none()
+        if sess is None:
+            raise AppException("TRIAL_SESSION_NOT_FOUND", "Sesi coba tidak ditemukan.", 422)
+    else:
+        slot = await db.get(ProgramSlot, body.program_slot_id)
+        if slot is None:
+            raise AppException("REGISTRATION_SLOT_NOT_FOUND", "Slot jadwal tidak ditemukan.", 422)
+        await _representative_slot(db, slot.program_id, slot.id)
+        sess = await _lock_trial_session(db, slot.id, body.date)
+
     n_booked = (await _booked_counts(db, [sess.id])).get(sess.id, 0)
     if body.capacity < n_booked:
         raise AppException(
@@ -743,7 +878,7 @@ async def set_trial_capacity(db: AsyncSession, body: CapacityIn) -> TrialSlotIte
     await db.refresh(sess)
 
     venues = await venues_map(db)
-    return _build_trial_slot_item(rep, level_name, body.date, sess.capacity, n_booked, venues)
+    return await _slot_item_for_session(db, sess, venues)
 
 
 async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: ScheduleIn) -> Athlete:
@@ -759,15 +894,27 @@ async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: Schedule
     if not all(checks.get(k) for k in REVIEW_CHECK_KEYS):
         raise AppException("REVIEW_CHECKS_INCOMPLETE", "Lengkapi keempat pemeriksaan data dulu.", 422)
 
-    rep, _level = await _representative_slot(db, athlete.program_id, body.program_slot_id)
-
     today = club_today()
-    if body.date not in trial_window(today) or body.date.weekday() != rep.weekday:
-        raise AppException(
-            "REGISTRATION_TRIAL_DATE_INVALID",
-            "Tanggal di luar jendela 28 hari ke depan atau tidak cocok hari slot.",
-            422,
-        )
+    rep = None
+    if body.trial_session_id is not None:
+        # Slot khusus: any program, any child — only its own date/time rule applies.
+        probe = await db.get(TrialSession, body.trial_session_id)
+        if probe is None or probe.program_slot_id is not None:
+            raise AppException(
+                "REGISTRATION_SLOT_INVALID", "Slot khusus yang dipilih tidak ditemukan.", 422
+            )
+        if probe.date < today or (probe.date == today and probe.start_time <= datetime.now(CLUB_TZ).time()):
+            raise AppException(
+                "REGISTRATION_TRIAL_DATE_INVALID", "Tanggal atau jam slot khusus ini sudah lewat.", 422
+            )
+    else:
+        rep, _level = await _representative_slot(db, athlete.program_id, body.program_slot_id)
+        if body.date not in trial_window(today) or body.date.weekday() != rep.weekday:
+            raise AppException(
+                "REGISTRATION_TRIAL_DATE_INVALID",
+                "Tanggal di luar jendela 28 hari ke depan atau tidak cocok hari slot.",
+                422,
+            )
 
     coach = await db.get(CoachProfile, body.coach_id)
     if coach is None:
@@ -775,7 +922,12 @@ async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: Schedule
     if coach.status != "active":
         raise AppException("REGISTRATION_COACH_INACTIVE", "Coach tidak aktif.", 422)
 
-    sess = await _lock_trial_session(db, rep.id, body.date)
+    if body.trial_session_id is not None:
+        sess = (
+            await db.execute(select(TrialSession).where(TrialSession.id == body.trial_session_id).with_for_update())
+        ).scalar_one()
+    else:
+        sess = await _lock_trial_session(db, rep.id, body.date)
     n_booked = (await _booked_counts(db, [sess.id], exclude=athlete.id)).get(sess.id, 0)
     if n_booked >= sess.capacity:
         raise AppException("TRIAL_SLOT_FULL", "Sesi coba sudah penuh.", 409)

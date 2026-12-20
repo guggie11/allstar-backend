@@ -11,7 +11,7 @@ and then moves through the club's steps:
 The level is never chosen here: a coach sets it after the trial session.
 """
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 from sqlalchemy import (
     JSON,
@@ -24,6 +24,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    Time,
     UniqueConstraint,
     Uuid,
 )
@@ -53,7 +54,9 @@ REJECT_REASONS = (
 
 
 class TrialSession(Base, TimestampMixin):
-    """One real occurrence of a trial session: a program slot on one date.
+    """One real occurrence of a trial session: a program slot on one date,
+    or (pendaftaran-slot-khusus.md) an admin-made slot khusus with its own
+    date, time and venue, not tied to any program's weekly schedule.
 
     Several athletes can share a session (up to `capacity`); the booked count
     is derived from athletes pointing at it, never stored twice.
@@ -63,16 +66,35 @@ class TrialSession(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("program_slot_id", "date", name="uq_trial_sessions_slot_date"),
         CheckConstraint("capacity >= 1 AND capacity <= 30", name="ck_trial_sessions_capacity_range"),
+        CheckConstraint(
+            "(program_slot_id IS NOT NULL) OR "
+            "(start_time IS NOT NULL AND end_time IS NOT NULL AND venue_id IS NOT NULL "
+            "AND end_time > start_time)",
+            name="ck_trial_sessions_custom_fields",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     # RESTRICT: a slot a real trial session was booked against cannot vanish underneath it.
-    program_slot_id: Mapped[uuid.UUID] = mapped_column(
+    # NULL = slot khusus: the hours and venue below are its own, not a program's.
+    program_slot_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("training_program_slots.id", ondelete="RESTRICT"),
-        nullable=False, index=True,
+        nullable=True, index=True,
     )
     date: Mapped[date] = mapped_column(Date, nullable=False)
     capacity: Mapped[int] = mapped_column(Integer, default=6, server_default="6", nullable=False)
+
+    # Slot khusus only (pendaftaran-slot-khusus.md paragraf Model jam/tempat satu sesi).
+    start_time: Mapped[time | None] = mapped_column(Time, nullable=True)
+    end_time: Mapped[time | None] = mapped_column(Time, nullable=True)
+    # RESTRICT: a venue a slot khusus was booked against cannot vanish underneath it.
+    venue_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("training_venues.id", ondelete="RESTRICT"), nullable=True, index=True,
+    )
+    # SET NULL: removing the admin who made the slot must not erase the slot itself.
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
 
     program_slot = relationship("ProgramSlot", lazy="selectin")
 

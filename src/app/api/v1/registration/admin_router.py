@@ -25,7 +25,9 @@ from app.schemas.registration import (
     RejectIn,
     ScheduleIn,
     TrialContactIn,
+    TrialSessionCreate,
     TrialSlotItem,
+    VenueOut,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,40 @@ async def coaches(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW))
     return SuccessResponse(data=await service.list_coaches(db), message="OK")
 
 
+@router.get("/venues", response_model=SuccessResponse[list[VenueOut]])
+async def venues(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
+    """Active venues for the 'Tambah slot' dropdown (pendaftaran-slot-khusus.md)."""
+    return SuccessResponse(data=await service.list_venues(db), message="OK")
+
+
+@router.post("/trial-sessions", response_model=SuccessResponse[TrialSlotItem], status_code=201)
+async def create_trial_session(
+    body: TrialSessionCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    item = await service.create_trial_session(db, body, _actor_id(user))
+    await _audit(
+        db, request, user, "create_trial_session", item.trial_session_id,
+        new_value={"date": str(body.date), "start": body.start.isoformat(), "end": body.end.isoformat(),
+                   "venue_id": str(body.venue_id), "capacity": body.capacity},
+    )
+    return SuccessResponse(data=item, message="Slot khusus dibuat")
+
+
+@router.delete("/trial-sessions/{session_id}", response_model=SuccessResponse[None])
+async def delete_trial_session(
+    session_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.delete_trial_session(db, session_id)
+    await _audit(db, request, user, "delete_trial_session", session_id)
+    return SuccessResponse(data=None, message="Slot khusus dihapus")
+
+
 @router.get("/trial-slots", response_model=SuccessResponse[list[TrialSlotItem]])
 async def trial_slots(
     athlete_id: uuid.UUID = Query(...),
@@ -85,10 +121,13 @@ async def set_capacity(
     user: dict = Depends(REVIEW),
 ):
     slot = await service.set_trial_capacity(db, body)
-    await _audit(
-        db, request, user, "capacity", f"{body.program_slot_id}:{body.date}",
-        new_value={"capacity": body.capacity, "date": str(body.date)},
-    )
+    entity_id = str(body.trial_session_id) if body.trial_session_id else f"{body.program_slot_id}:{body.date}"
+    new_value = {"capacity": body.capacity}
+    if body.trial_session_id:
+        new_value["trial_session_id"] = str(body.trial_session_id)
+    else:
+        new_value.update({"program_slot_id": str(body.program_slot_id), "date": str(body.date)})
+    await _audit(db, request, user, "capacity", entity_id, new_value=new_value)
     return SuccessResponse(data=slot, message="Kapasitas sesi coba disimpan")
 
 
@@ -119,11 +158,12 @@ async def schedule(
     user: dict = Depends(REVIEW),
 ):
     await service.schedule_trial(db, athlete_id, body)
-    await _audit(
-        db, request, user, "schedule", athlete_id,
-        new_value={"program_slot_id": str(body.program_slot_id), "date": str(body.date),
-                   "coach_id": str(body.coach_id), "contacted": body.contacted},
-    )
+    new_value = {"coach_id": str(body.coach_id), "contacted": body.contacted}
+    if body.trial_session_id:
+        new_value["trial_session_id"] = str(body.trial_session_id)
+    else:
+        new_value.update({"program_slot_id": str(body.program_slot_id), "date": str(body.date)})
+    await _audit(db, request, user, "schedule", athlete_id, new_value=new_value)
     detail_out = await service.get_admin_detail(db, athlete_id)
     try:
         await email_service.send_trial_scheduled_email(detail_out)

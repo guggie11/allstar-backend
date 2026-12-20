@@ -50,8 +50,15 @@ async def _cleanup(test_db):
     ]
     progs = [p for p, in (await test_db.execute(select(Program.id).where(Program.name.like("Rev prog %"))))]
     slots = [s for s, in (await test_db.execute(select(ProgramSlot.id).where(ProgramSlot.program_id.in_(progs))))]
+    rev_venue_ids = [
+        v for v, in (await test_db.execute(select(Venue.id).where(Venue.name.like("Rev venue %"))))
+    ]
     await test_db.execute(delete(Athlete).where(Athlete.account_id.in_(users)))
     await test_db.execute(delete(TrialSession).where(TrialSession.program_slot_id.in_(slots)))
+    # Slot khusus made in these tests: not tied to any program, so scoped by venue instead.
+    await test_db.execute(
+        delete(TrialSession).where(TrialSession.program_slot_id.is_(None), TrialSession.venue_id.in_(rev_venue_ids))
+    )
     await test_db.execute(delete(CoachProfile).where(CoachProfile.user_id.in_(users)))
     await test_db.execute(delete(RegistrantProfile).where(RegistrantProfile.user_id.in_(users)))
     await test_db.execute(delete(AuditLog).where(AuditLog.user_id.in_(users)))
@@ -707,3 +714,256 @@ async def test_one_trial_choice_per_day_time_and_place(async_client, test_db, ac
     assert {(i["end"], i["level_name"]) for i in ten} == {("12:00:00", None)}
     three = [i for i in items if i["start"] == "15:00:00"]
     assert {(i["program_slot_id"], i["level_name"]) for i in three} == {(str(late.id), "Sirius")}
+
+
+# ── Slot khusus ('+ Tambah slot') — pendaftaran-slot-khusus.md ──────────────
+
+async def _venue(test_db) -> Venue:
+    venue = Venue(id=uuid.uuid4(), name=f"Rev venue custom {uuid.uuid4().hex[:6]}")
+    test_db.add(venue)
+    await test_db.commit()
+    await test_db.refresh(venue)
+    return venue
+
+
+async def _create_custom(async_client, headers, d: date, start: str, end: str, venue_id, capacity=6):
+    return await async_client.post(
+        f"{API}/trial-sessions",
+        json={"date": d.isoformat(), "start": start, "end": end, "venue_id": str(venue_id), "capacity": capacity},
+        headers=headers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_custom_slot_validates_date_time_and_venue(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    today = service.club_today()
+    tomorrow = today + timedelta(days=1)
+
+    too_far = await _create_custom(async_client, headers, today + timedelta(days=91), "10:00:00", "12:00:00", venue.id)
+    assert too_far.status_code == 422 and too_far.json()["error"]["code"] == "TRIAL_DATE_OUT_OF_RANGE"
+
+    yesterday = await _create_custom(async_client, headers, today - timedelta(days=1), "10:00:00", "12:00:00", venue.id)
+    assert yesterday.status_code == 422 and yesterday.json()["error"]["code"] == "TRIAL_DATE_OUT_OF_RANGE"
+
+    bad_time = await _create_custom(async_client, headers, tomorrow, "12:00:00", "10:00:00", venue.id)
+    assert bad_time.status_code == 422 and bad_time.json()["error"]["code"] == "TRIAL_TIME_INVALID"
+
+    now_wib = datetime.now(CLUB_TZ)
+    passed = (now_wib - timedelta(minutes=5)).time().replace(microsecond=0)
+    today_passed = await _create_custom(
+        async_client, headers, today, passed.isoformat(), (now_wib + timedelta(hours=1)).time().isoformat(), venue.id
+    )
+    assert today_passed.status_code == 422 and today_passed.json()["error"]["code"] == "TRIAL_TIME_PASSED"
+
+    bad_venue = await _create_custom(async_client, headers, tomorrow, "10:00:00", "12:00:00", uuid.uuid4())
+    assert bad_venue.status_code == 422 and bad_venue.json()["error"]["code"] == "REGISTRATION_VENUE_INVALID"
+
+    ok = await _create_custom(async_client, headers, tomorrow, "10:00:00", "12:00:00", venue.id, capacity=4)
+    assert ok.status_code == 201, ok.text
+    item = ok.json()["data"]
+    assert item["custom"] is True and item["program_slot_id"] is None
+    assert item["key"] == f"custom:{item['trial_session_id']}"
+    assert item["capacity"] == 4 and item["booked"] == 0 and item["full"] is False
+    assert item["venue"] == venue.name
+
+    dup = await _create_custom(async_client, headers, tomorrow, "10:00:00", "12:00:00", venue.id, capacity=4)
+    assert dup.status_code == 409 and dup.json()["error"]["code"] == "TRIAL_SESSION_EXISTS"
+
+    log = (await test_db.execute(
+        select(AuditLog).where(
+            AuditLog.entity_id == item["trial_session_id"], AuditLog.action == "create_trial_session"
+        )
+    )).scalar_one()
+    assert log.module == "registration"
+
+
+@pytest.mark.asyncio
+async def test_custom_slot_appears_for_any_program_and_is_scheduled_and_full(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    prog_a, _slot_a, _ = await _program(test_db)
+    prog_b, _slot_b, _ = await _program(test_db, weekday=5)
+    _, a1 = await _registrant(test_db, prog_a.id)
+    _, a2 = await _registrant(test_db, prog_b.id)  # a different program entirely
+    await _complete_checks(async_client, headers, a1.id)
+    await _complete_checks(async_client, headers, a2.id)
+    coach = await _coach(test_db)
+    tomorrow = service.club_today() + timedelta(days=1)
+
+    created = await _create_custom(async_client, headers, tomorrow, "09:00:00", "10:00:00", venue.id, capacity=1)
+    assert created.status_code == 201, created.text
+    sess_id = created.json()["data"]["trial_session_id"]
+
+    slots_for_a1 = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a1.id)}, headers=headers)
+    slots_for_a2 = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a2.id)}, headers=headers)
+    for res in (slots_for_a1, slots_for_a2):
+        item = next(i for i in res.json()["data"] if i["trial_session_id"] == sess_id)
+        assert item["custom"] is True and item["venue"] == venue.name
+
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()) as sent:
+        sched = await async_client.post(
+            f"{API}/{a1.id}/schedule",
+            json={"trial_session_id": sess_id, "coach_id": str(coach.id), "contacted": False},
+            headers=headers,
+        )
+    assert sched.status_code == 200, sched.text
+    trial = sched.json()["data"]["trial"]
+    assert trial["venue"] == venue.name and trial["start"] == "09:00:00" and trial["end"] == "10:00:00"
+    assert trial["scheduled_at"].endswith("Z")
+    sent.assert_awaited_once()
+
+    full = await async_client.post(
+        f"{API}/{a2.id}/schedule",
+        json={"trial_session_id": sess_id, "coach_id": str(coach.id), "contacted": False},
+        headers=headers,
+    )
+    assert full.status_code == 409 and full.json()["error"]["code"] == "TRIAL_SLOT_FULL"
+
+
+@pytest.mark.asyncio
+async def test_custom_slot_shows_its_own_time_and_venue_on_registration_me(
+    async_client, test_db, actor, auth_headers, reviewer  # noqa: F811
+):
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    prog, _slot, _ = await _program(test_db)
+    parent, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    tomorrow = service.club_today() + timedelta(days=1)
+
+    created = await _create_custom(async_client, headers, tomorrow, "08:00:00", "09:00:00", venue.id)
+    sess_id = created.json()["data"]["trial_session_id"]
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        sched = await async_client.post(
+            f"{API}/{a.id}/schedule",
+            json={"trial_session_id": sess_id, "coach_id": str(coach.id), "contacted": False},
+            headers=headers,
+        )
+    assert sched.status_code == 200, sched.text
+
+    me = await async_client.get("/api/v1/registration/me", headers=auth_headers(parent))
+    assert me.status_code == 200, me.text
+    athlete_out = next(x for x in me.json()["data"]["athletes"] if x["id"] == str(a.id))
+    assert athlete_out["trial"]["venue"] == venue.name
+    assert athlete_out["trial"]["start"] == "08:00:00" and athlete_out["trial"]["end"] == "09:00:00"
+
+
+@pytest.mark.asyncio
+async def test_custom_slot_capacity_via_trial_session_id(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    tomorrow = service.club_today() + timedelta(days=1)
+    created = await _create_custom(async_client, headers, tomorrow, "11:00:00", "12:00:00", venue.id, capacity=2)
+    sess_id = created.json()["data"]["trial_session_id"]
+
+    cap = await async_client.put(
+        f"{API}/trial-slots/capacity", json={"trial_session_id": sess_id, "capacity": 5}, headers=headers
+    )
+    assert cap.status_code == 200, cap.text
+    assert cap.json()["data"]["capacity"] == 5 and cap.json()["data"]["custom"] is True
+
+    both = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"trial_session_id": sess_id, "program_slot_id": str(uuid.uuid4()), "date": tomorrow.isoformat(),
+              "capacity": 5},
+        headers=headers,
+    )
+    assert both.status_code == 422
+
+    neither = await async_client.put(f"{API}/trial-slots/capacity", json={"capacity": 5}, headers=headers)
+    assert neither.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_delete_custom_slot_empty_ok_in_use_409_program_slot_422(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    prog, slot, _ = await _program(test_db)
+    tomorrow = service.club_today() + timedelta(days=1)
+
+    created = await _create_custom(async_client, headers, tomorrow, "13:00:00", "14:00:00", venue.id)
+    sess_id = created.json()["data"]["trial_session_id"]
+
+    # A program slot session is not deletable here.
+    cap = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"program_slot_id": str(slot.id), "date": _first_matching_date(slot, service.club_today()).isoformat(),
+              "capacity": 6},
+        headers=headers,
+    )
+    program_sess_id = cap.json()["data"]["trial_session_id"]
+    not_custom = await async_client.delete(f"{API}/trial-sessions/{program_sess_id}", headers=headers)
+    assert not_custom.status_code == 422 and not_custom.json()["error"]["code"] == "TRIAL_SESSION_NOT_CUSTOM"
+
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        booked = await async_client.post(
+            f"{API}/{a.id}/schedule",
+            json={"trial_session_id": sess_id, "coach_id": str(coach.id), "contacted": False},
+            headers=headers,
+        )
+    assert booked.status_code == 200, booked.text
+
+    in_use = await async_client.delete(f"{API}/trial-sessions/{sess_id}", headers=headers)
+    assert in_use.status_code == 409 and in_use.json()["error"]["code"] == "TRIAL_SESSION_IN_USE"
+
+    with patch(f"{ADMIN_MODULE}.send_registration_declined_email", new=AsyncMock()):
+        await async_client.post(f"{API}/{a.id}/reject", json={"reason": "Usia belum memenuhi"}, headers=headers)
+
+    emptied = await async_client.delete(f"{API}/trial-sessions/{sess_id}", headers=headers)
+    assert emptied.status_code == 200, emptied.text
+
+    log = (await test_db.execute(
+        select(AuditLog).where(AuditLog.entity_id == sess_id, AuditLog.action == "delete_trial_session")
+    )).scalar_one()
+    assert log.module == "registration"
+
+
+@pytest.mark.asyncio
+async def test_schedule_refuses_a_custom_slot_whose_date_or_time_already_passed(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    prog, _slot, _ = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+
+    # Make the custom slot for tomorrow (passes creation's own future-date rule),
+    # then move it into the past directly so schedule's own window check is exercised.
+    tomorrow = service.club_today() + timedelta(days=1)
+    created = await _create_custom(async_client, headers, tomorrow, "10:00:00", "11:00:00", venue.id)
+    sess_id = uuid.UUID(created.json()["data"]["trial_session_id"])
+    sess = await test_db.get(TrialSession, sess_id)
+    sess.date = service.club_today() - timedelta(days=1)
+    await test_db.commit()
+
+    res = await async_client.post(
+        f"{API}/{a.id}/schedule",
+        json={"trial_session_id": str(sess_id), "coach_id": str(coach.id), "contacted": False},
+        headers=headers,
+    )
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_TRIAL_DATE_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_venues_endpoint_lists_only_active(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    active = Venue(id=uuid.uuid4(), name=f"Rev venue active {uuid.uuid4().hex[:6]}", is_active=True)
+    inactive = Venue(id=uuid.uuid4(), name=f"Rev venue inactive {uuid.uuid4().hex[:6]}", is_active=False)
+    test_db.add_all([active, inactive])
+    await test_db.commit()
+    res = await async_client.get(f"{API}/venues", headers=headers)
+    assert res.status_code == 200, res.text
+    names = {v["name"] for v in res.json()["data"]}
+    assert active.name in names and inactive.name not in names

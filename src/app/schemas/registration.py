@@ -11,6 +11,10 @@ from app.schemas.auth import RegisterRequest
 from app.schemas.common import UTCDateTime
 
 _PHONE = re.compile(r"^08\d{8,11}$")
+#: Alias so an Optional field literally named `date` (CapacityIn, ScheduleIn below)
+#: does not shadow the `date` type in its own forward-ref evaluation (its
+#: pydantic-assigned default makes `date` a class attribute of the same name).
+_Date = date
 
 
 def normalize_phone(value: str) -> str:
@@ -357,7 +361,7 @@ class ChecksIn(BaseModel):
 
 class TrialSlotItem(BaseModel):
     key: str
-    program_slot_id: uuid.UUID
+    program_slot_id: uuid.UUID | None
     date: date
     weekday: int
     start: time
@@ -367,19 +371,56 @@ class TrialSlotItem(BaseModel):
     capacity: int
     booked: int
     full: bool
+    custom: bool = False
+    trial_session_id: uuid.UUID | None = None
+
+
+class VenueOut(BaseModel):
+    """Active training_venues for the 'Tambah slot' venue dropdown."""
+
+    id: uuid.UUID
+    name: str
+
+
+class TrialSessionCreate(BaseModel):
+    """POST /trial-sessions — a custom trial slot (pendaftaran-slot-khusus.md)."""
+
+    date: date
+    start: time
+    end: time
+    venue_id: uuid.UUID
+    capacity: int = Field(default=6, ge=1, le=30)
 
 
 class CapacityIn(BaseModel):
-    program_slot_id: uuid.UUID
-    date: date
+    program_slot_id: uuid.UUID | None = None
+    date: _Date | None = None
+    trial_session_id: uuid.UUID | None = None
     capacity: int = Field(ge=1, le=30)
+
+    @model_validator(mode="after")
+    def _one_target(self) -> "CapacityIn":
+        custom = self.trial_session_id is not None
+        program = self.program_slot_id is not None and self.date is not None
+        if custom == program:
+            raise ValueError("Isi trial_session_id, atau program_slot_id dan date — salah satu saja.")
+        return self
 
 
 class ScheduleIn(BaseModel):
-    program_slot_id: uuid.UUID
-    date: date
+    program_slot_id: uuid.UUID | None = None
+    date: _Date | None = None
+    trial_session_id: uuid.UUID | None = None
     coach_id: uuid.UUID
     contacted: bool = False
+
+    @model_validator(mode="after")
+    def _one_target(self) -> "ScheduleIn":
+        custom = self.trial_session_id is not None
+        program = self.program_slot_id is not None and self.date is not None
+        if custom == program:
+            raise ValueError("Isi trial_session_id, atau program_slot_id dan date — salah satu saja.")
+        return self
 
 
 class TrialContactIn(BaseModel):
