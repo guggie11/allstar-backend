@@ -752,12 +752,14 @@ async def test_create_custom_slot_validates_date_time_and_venue(async_client, te
     bad_time = await _create_custom(async_client, headers, tomorrow, "12:00:00", "10:00:00", venue.id)
     assert bad_time.status_code == 422 and bad_time.json()["error"]["code"] == "TRIAL_TIME_INVALID"
 
-    now_wib = datetime.now(CLUB_TZ)
-    passed = (now_wib - timedelta(minutes=5)).time().replace(microsecond=0)
-    today_passed = await _create_custom(
-        async_client, headers, today, passed.isoformat(), (now_wib + timedelta(hours=1)).time().isoformat(), venue.id
-    )
+    # Fix the clock at 12:00 WIB: "an hour ago" and "an hour from now" must not
+    # wrap past midnight when the suite runs late at night (CI ran at 23:28 WIB).
+    noon = datetime.combine(today, time(12, 0), tzinfo=CLUB_TZ)
+    with patch.object(service, "club_now", return_value=noon):
+        today_passed = await _create_custom(async_client, headers, today, "11:55:00", "13:00:00", venue.id)
+        today_later = await _create_custom(async_client, headers, today, "12:30:00", "13:30:00", venue.id)
     assert today_passed.status_code == 422 and today_passed.json()["error"]["code"] == "TRIAL_TIME_PASSED"
+    assert today_later.status_code == 201, today_later.text
 
     bad_venue = await _create_custom(async_client, headers, tomorrow, "10:00:00", "12:00:00", uuid.uuid4())
     assert bad_venue.status_code == 422 and bad_venue.json()["error"]["code"] == "REGISTRATION_VENUE_INVALID"

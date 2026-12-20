@@ -67,9 +67,14 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def club_now() -> datetime:
+    """The time in Bandung (aware). One place to read the clock, so tests can fix it."""
+    return datetime.now(CLUB_TZ)
+
+
 def club_today() -> date:
     """The date in Bandung: an age or a REG month turns over at local midnight."""
-    return datetime.now(CLUB_TZ).date()
+    return club_now().date()
 
 
 def age_on(birth: date, today: date) -> int:
@@ -697,7 +702,7 @@ async def _custom_trial_slots(db: AsyncSession) -> list[TrialSlotItem]:
             select(TrialSession).where(TrialSession.program_slot_id.is_(None), TrialSession.date >= today)
         )
     ).scalars().all()
-    now_time = datetime.now(CLUB_TZ).time()
+    now_time = club_now().time()
     rows = [s for s in rows if s.date > today or s.start_time > now_time]
     booked = await _booked_counts(db, [s.id for s in rows])
     venues = await venues_map(db)
@@ -807,7 +812,7 @@ async def create_trial_session(
         )
     if body.end <= body.start:
         raise AppException("TRIAL_TIME_INVALID", "Jam selesai harus lebih besar dari jam mulai.", 422)
-    if body.date == today and body.start <= datetime.now(CLUB_TZ).time():
+    if body.date == today and body.start <= club_now().time():
         raise AppException("TRIAL_TIME_PASSED", "Jam mulai sudah lewat untuk hari ini.", 422)
 
     venue = await db.get(Venue, body.venue_id)
@@ -929,7 +934,7 @@ async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: Schedule
             raise AppException(
                 "REGISTRATION_SLOT_INVALID", "Slot khusus yang dipilih tidak ditemukan.", 422
             )
-        if sess.date < today or (sess.date == today and sess.start_time <= datetime.now(CLUB_TZ).time()):
+        if sess.date < today or (sess.date == today and sess.start_time <= club_now().time()):
             raise AppException(
                 "REGISTRATION_TRIAL_DATE_INVALID", "Tanggal atau jam slot khusus ini sudah lewat.", 422
             )
