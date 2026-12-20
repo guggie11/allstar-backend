@@ -425,13 +425,27 @@ async def venues_map(db: AsyncSession) -> dict[uuid.UUID, str]:
     return {v.id: v.name for v in (await db.execute(select(Venue))).scalars().all()}
 
 
-async def _levels_map(db: AsyncSession) -> dict[uuid.UUID, str]:
-    return {lv.id: lv.name for lv in (await db.execute(select(ClassLevel))).scalars().all()}
-
-
 async def _admin_athlete(db: AsyncSession, athlete_id: uuid.UUID) -> Athlete:
     """An athlete as the admin review sees it — a draft was never sent, so it is 'missing' here."""
     athlete = await db.get(Athlete, athlete_id)
+    if athlete is None or athlete.status == "draft":
+        raise _not_found()
+    return athlete
+
+
+async def _lock_admin_athlete(db: AsyncSession, athlete_id: uuid.UUID) -> Athlete:
+    """Like _admin_athlete, but holds the row lock until commit.
+
+    Without this, two near-simultaneous requests on the same athlete (a
+    double click on "tidak hadir", two tabs rejecting the same child) both
+    read the same starting stage and both apply their change — an absence
+    counted twice, or a reject racing a schedule. Postgres enforces the
+    serialization; SQLite (tests) silently ignores FOR UPDATE, which is fine
+    there since the suite never relies on it for sqlite.
+    """
+    athlete = (
+        await db.execute(select(Athlete).where(Athlete.id == athlete_id).with_for_update())
+    ).scalar_one_or_none()
     if athlete is None or athlete.status == "draft":
         raise _not_found()
     return athlete
@@ -567,7 +581,7 @@ async def get_admin_detail(db: AsyncSession, athlete_id: uuid.UUID) -> AdminRegi
 
 
 async def update_checks(db: AsyncSession, athlete_id: uuid.UUID, body: ChecksIn) -> Athlete:
-    athlete = await _admin_athlete(db, athlete_id)
+    athlete = await _lock_admin_athlete(db, athlete_id)
     if stage_of(athlete) != "baru":
         raise AppException(
             "REGISTRATION_REVIEW_WRONG_STAGE", "Cek data hanya bisa diubah pada tahap baru.", 409
@@ -606,6 +620,38 @@ async def _trial_slot_groups(db: AsyncSession, slots: list[ProgramSlot]) -> list
     return out
 
 
+async def _representative_slot(
+    db: AsyncSession, program_id: uuid.UUID, program_slot_id: uuid.UUID
+) -> tuple[ProgramSlot, str | None]:
+    """The (representative slot, merged level name) GET /trial-slots offers for this program.
+
+    A slot that belongs to another program, or one a class merged away (e.g.
+    the Canopus-only sub-slot of a day the newcomer choice already covers),
+    is not a real choice — both are refused the same way, by the same code,
+    since from the caller's side both mean "that is not one of the options
+    you were shown".
+    """
+    slots = (await db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program_id))).scalars().all()
+    for rep, level_name in await _trial_slot_groups(db, list(slots)):
+        if rep.id == program_slot_id:
+            return rep, level_name
+    raise AppException(
+        "REGISTRATION_SLOT_INVALID",
+        "Slot jadwal bukan pilihan sesi coba yang tersedia untuk program ini.",
+        422,
+    )
+
+
+def _build_trial_slot_item(
+    slot: ProgramSlot, level_name: str | None, d: date, capacity: int, booked: int, venues: dict[uuid.UUID, str]
+) -> TrialSlotItem:
+    return TrialSlotItem(
+        key=f"{slot.id}:{d.isoformat()}", program_slot_id=slot.id, date=d, weekday=slot.weekday,
+        start=slot.start_time, end=slot.end_time, venue=venues.get(slot.venue_id), level_name=level_name,
+        capacity=capacity, booked=booked, full=booked >= capacity,
+    )
+
+
 async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[TrialSlotItem]:
     athlete = await _admin_athlete(db, athlete_id)
     # Queried, not athlete.program.slots: an expired relationship would lazy-load
@@ -634,51 +680,74 @@ async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[Tria
             sess = sess_by_key.get((slot.id, d))
             capacity = sess.capacity if sess else 6
             n_booked = booked.get(sess.id, 0) if sess else 0
-            items.append(TrialSlotItem(
-                key=f"{slot.id}:{d.isoformat()}", program_slot_id=slot.id, date=d, weekday=slot.weekday,
-                start=slot.start_time, end=slot.end_time, venue=venues.get(slot.venue_id),
-                level_name=level_name,
-                capacity=capacity, booked=n_booked, full=n_booked >= capacity,
-            ))
+            items.append(_build_trial_slot_item(slot, level_name, d, capacity, n_booked, venues))
     items.sort(key=lambda i: (i.date, i.start))
     return items
+
+
+async def _lock_trial_session(
+    db: AsyncSession, program_slot_id: uuid.UUID, d: date, default_capacity: int = 6
+) -> TrialSession:
+    """The trial_sessions row for (slot, date), locked until commit; created if missing.
+
+    Locking happens before anyone counts `booked`, so two concurrent writers
+    (two schedule calls, or a schedule racing a capacity change) for the same
+    day serialize on this row instead of both reading a stale count and both
+    deciding the seat is free. The creation itself can race too: two inserts
+    for the same (program_slot_id, date) hit the unique constraint, so the
+    loser rolls back to a savepoint (not the whole transaction — any lock the
+    caller already took, e.g. on the athlete, must survive) and locks the
+    winner's row instead.
+    """
+    sess = (
+        await db.execute(
+            select(TrialSession)
+            .where(TrialSession.program_slot_id == program_slot_id, TrialSession.date == d)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if sess is not None:
+        return sess
+    try:
+        async with db.begin_nested():
+            sess = TrialSession(id=uuid.uuid4(), program_slot_id=program_slot_id, date=d, capacity=default_capacity)
+            db.add(sess)
+            await db.flush()
+    except IntegrityError:
+        sess = (
+            await db.execute(
+                select(TrialSession)
+                .where(TrialSession.program_slot_id == program_slot_id, TrialSession.date == d)
+                .with_for_update()
+            )
+        ).scalar_one()
+    return sess
 
 
 async def set_trial_capacity(db: AsyncSession, body: CapacityIn) -> TrialSlotItem:
     slot = await db.get(ProgramSlot, body.program_slot_id)
     if slot is None:
         raise AppException("REGISTRATION_SLOT_NOT_FOUND", "Slot jadwal tidak ditemukan.", 422)
+    rep, level_name = await _representative_slot(db, slot.program_id, slot.id)
 
-    sess = (await db.execute(
-        select(TrialSession).where(TrialSession.program_slot_id == slot.id, TrialSession.date == body.date)
-    )).scalar_one_or_none()
-    n_booked = (await _booked_counts(db, [sess.id] if sess else [])).get(sess.id, 0) if sess else 0
+    sess = await _lock_trial_session(db, rep.id, body.date)
+    n_booked = (await _booked_counts(db, [sess.id])).get(sess.id, 0)
     if body.capacity < n_booked:
         raise AppException(
             "TRIAL_CAPACITY_BELOW_BOOKED",
             f"Kapasitas tidak boleh kurang dari {n_booked} anak yang sudah terdaftar di sesi ini.",
             409,
         )
-    if sess is None:
-        sess = TrialSession(id=uuid.uuid4(), program_slot_id=slot.id, date=body.date, capacity=body.capacity)
-        db.add(sess)
-    else:
-        sess.capacity = body.capacity
+    sess.capacity = body.capacity
     await db.commit()
     await db.refresh(sess)
 
     venues = await venues_map(db)
-    levels = await _levels_map(db)
-    return TrialSlotItem(
-        key=f"{slot.id}:{body.date.isoformat()}", program_slot_id=slot.id, date=body.date, weekday=slot.weekday,
-        start=slot.start_time, end=slot.end_time, venue=venues.get(slot.venue_id),
-        level_name=levels.get(slot.class_level_id) if slot.class_level_id else None,
-        capacity=sess.capacity, booked=n_booked, full=n_booked >= sess.capacity,
-    )
+    return _build_trial_slot_item(rep, level_name, body.date, sess.capacity, n_booked, venues)
 
 
 async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: ScheduleIn) -> Athlete:
-    athlete = await _admin_athlete(db, athlete_id)
+    athlete = await _lock_admin_athlete(db, athlete_id)
     stage = stage_of(athlete)
     if stage not in ("baru", "jadwal"):
         raise AppException(
@@ -690,12 +759,10 @@ async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: Schedule
     if not all(checks.get(k) for k in REVIEW_CHECK_KEYS):
         raise AppException("REVIEW_CHECKS_INCOMPLETE", "Lengkapi keempat pemeriksaan data dulu.", 422)
 
-    slot = await db.get(ProgramSlot, body.program_slot_id)
-    if slot is None or slot.program_id != athlete.program_id:
-        raise AppException("REGISTRATION_SLOT_INVALID", "Slot jadwal bukan milik program anak ini.", 422)
+    rep, _level = await _representative_slot(db, athlete.program_id, body.program_slot_id)
 
     today = club_today()
-    if body.date not in trial_window(today) or body.date.weekday() != slot.weekday:
+    if body.date not in trial_window(today) or body.date.weekday() != rep.weekday:
         raise AppException(
             "REGISTRATION_TRIAL_DATE_INVALID",
             "Tanggal di luar jendela 28 hari ke depan atau tidak cocok hari slot.",
@@ -703,20 +770,15 @@ async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: Schedule
         )
 
     coach = await db.get(CoachProfile, body.coach_id)
-    if coach is None or coach.status != "active":
+    if coach is None:
+        raise AppException("REGISTRATION_COACH_NOT_FOUND", "Coach tidak ditemukan.", 422)
+    if coach.status != "active":
         raise AppException("REGISTRATION_COACH_INACTIVE", "Coach tidak aktif.", 422)
 
-    sess = (await db.execute(
-        select(TrialSession).where(TrialSession.program_slot_id == slot.id, TrialSession.date == body.date)
-    )).scalar_one_or_none()
-    if sess is None:
-        sess = TrialSession(id=uuid.uuid4(), program_slot_id=slot.id, date=body.date, capacity=6)
-        db.add(sess)
-        await db.flush()
-    else:
-        n_booked = (await _booked_counts(db, [sess.id], exclude=athlete.id)).get(sess.id, 0)
-        if n_booked >= sess.capacity:
-            raise AppException("TRIAL_SLOT_FULL", "Sesi coba sudah penuh.", 409)
+    sess = await _lock_trial_session(db, rep.id, body.date)
+    n_booked = (await _booked_counts(db, [sess.id], exclude=athlete.id)).get(sess.id, 0)
+    if n_booked >= sess.capacity:
+        raise AppException("TRIAL_SLOT_FULL", "Sesi coba sudah penuh.", 409)
 
     athlete.trial_session_id = sess.id
     athlete.trial_coach_id = coach.id
@@ -736,7 +798,7 @@ async def mark_contacted(db: AsyncSession, athlete_id: uuid.UUID, body: TrialCon
 
 
 async def record_attendance(db: AsyncSession, athlete_id: uuid.UUID, body: AttendanceIn) -> Athlete:
-    athlete = await _admin_athlete(db, athlete_id)
+    athlete = await _lock_admin_athlete(db, athlete_id)
     if stage_of(athlete) != "jadwal":
         raise AppException(
             "REGISTRATION_REVIEW_WRONG_STAGE", "Kehadiran hanya bisa dicatat pada tahap jadwal.", 409
@@ -762,7 +824,7 @@ async def record_attendance(db: AsyncSession, athlete_id: uuid.UUID, body: Atten
 async def reject_registration(
     db: AsyncSession, athlete_id: uuid.UUID, body: RejectIn, decided_by: uuid.UUID | None
 ) -> Athlete:
-    athlete = await _admin_athlete(db, athlete_id)
+    athlete = await _lock_admin_athlete(db, athlete_id)
     if stage_of(athlete) not in ("baru", "jadwal", "asesmen"):
         raise AppException(
             "REGISTRATION_REVIEW_WRONG_STAGE", "Penolakan hanya bisa dilakukan sebelum pendaftaran selesai.", 409

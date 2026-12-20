@@ -348,6 +348,82 @@ async def test_schedule_rejects_an_inactive_coach(async_client, test_db, actor, 
 
 
 @pytest.mark.asyncio
+async def test_schedule_rejects_a_coach_that_does_not_exist(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    d = _first_matching_date(slot, service.club_today())
+    res = await _schedule(async_client, headers, a.id, slot, d, uuid.uuid4())
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_COACH_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_schedule_and_capacity_refuse_a_slot_merged_away_by_a_class(async_client, test_db, actor, reviewer):  # noqa: F811
+    """GET /trial-slots only offers the representative slot of a merged group
+    (test_one_trial_choice_per_day_time_and_place); the non-representative
+    sub-slot it hides must be refused by /schedule and /trial-slots/capacity
+    the same way a slot from another program would be."""
+    from tests.test_training import _seeded
+
+    lv = (await _seeded(test_db))["level"]
+    prog, swift, venue = await _program(test_db, weekday=5, start=time(10), end=time(12))
+    swift.class_level_id = lv["Swift"].id
+    sirius = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(10),
+                          end_time=time(14), venue_id=venue.id, class_level_id=lv["Sirius"].id)
+    test_db.add(sirius)
+    await test_db.commit()
+
+    headers, _ = await reviewer()
+    _, a = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    coach = await _coach(test_db)
+    d = _first_matching_date(swift, service.club_today())
+
+    res = await _schedule(async_client, headers, a.id, sirius, d, coach.id)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "REGISTRATION_SLOT_INVALID"
+
+    cap = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"program_slot_id": str(sirius.id), "date": d.isoformat(), "capacity": 3},
+        headers=headers,
+    )
+    assert cap.status_code == 422 and cap.json()["error"]["code"] == "REGISTRATION_SLOT_INVALID"
+
+    # The representative (swift) slot works, and the schedule response's trial
+    # matches the capacity endpoint's shape for the same group: level_name
+    # null and the representative's (not sirius's) end time, since a newcomer
+    # is offered the merged choice, not any one class inside it.
+    with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+        ok = await _schedule(async_client, headers, a.id, swift, d, coach.id)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["data"]["trial"]["end"] == "12:00:00"
+
+
+@pytest.mark.asyncio
+async def test_capacity_response_matches_the_trial_slots_item_for_the_same_group(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    prog, slot, venue = await _program(test_db)
+    headers, _ = await reviewer()
+    _, a = await _registrant(test_db, prog.id)
+    d = _first_matching_date(slot, service.club_today())
+
+    cap = await async_client.put(
+        f"{API}/trial-slots/capacity",
+        json={"program_slot_id": str(slot.id), "date": d.isoformat(), "capacity": 4},
+        headers=headers,
+    )
+    assert cap.status_code == 200, cap.text
+    cap_item = cap.json()["data"]
+
+    slots_res = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a.id)}, headers=headers)
+    list_item = next(i for i in slots_res.json()["data"] if i["date"] == d.isoformat())
+
+    assert cap_item == list_item
+
+
+@pytest.mark.asyncio
 async def test_a_full_slot_is_refused_and_capacity_cannot_drop_below_booked(async_client, test_db, actor, reviewer):  # noqa: F811
     headers, _ = await reviewer()
     prog, slot, venue = await _program(test_db)
