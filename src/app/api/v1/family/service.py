@@ -4,21 +4,30 @@ Ownership goes through one helper, `_own_athlete`: an account only ever sees
 its own, already-sent athletes. Tahap 2 will swap this single helper for the
 father/mother family check — nothing else here should duplicate the check.
 """
+import secrets
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.registration.service import age_on, club_today
+from app.api.v1.registration.service import (
+    age_on,
+    club_today,
+    family_root_id,
+    get_profile,
+    registrant_role,
+)
 from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
+from app.core.security import hash_password, sha256_hex, verify_password
 from app.models.family import (
     MAX_CONTACTS_PER_ATHLETE,
     AthleteContact,
     AthleteInjury,
     AthleteProfile,
+    FamilyInvitation,
 )
 from app.models.notification import Notification
 from app.models.rbac import Role, UserRole
@@ -35,11 +44,15 @@ from app.schemas.family import (
     ContactIn,
     ContactOut,
     DocumentOut,
+    FamilyInvitationOut,
+    FamilyMembersOut,
     GearOut,
     GeneralOut,
     HealthOut,
     InjuryIn,
     InjuryOut,
+    InvitationChildBrief,
+    InvitationLookupOut,
     ProgramRef,
     SchoolOut,
 )
@@ -57,9 +70,14 @@ def _not_found() -> AppException:
 
 
 async def _own_athlete(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> Athlete:
-    """The single ownership check (contract §Backend): the caller's own, non-draft athlete."""
+    """The single ownership check (contract §Backend): the caller's own, non-draft athlete.
+
+    "Own" goes through `family_root_id`: a second linked parent owns exactly
+    what the family's owner account owns (Keluarga & akses, Tahap 2).
+    """
+    root = await family_root_id(db, user.id)
     athlete = await db.get(Athlete, athlete_id)
-    if athlete is None or athlete.account_id != user.id or athlete.status == "draft":
+    if athlete is None or athlete.account_id != root or athlete.status == "draft":
         raise _not_found()
     return athlete
 
@@ -72,10 +90,11 @@ async def _own_athlete_for_update(db: AsyncSession, user: User, athlete_id: uuid
     count 5 existing contacts, both decide there is room, and both insert a
     7th before either commits.
     """
+    root = await family_root_id(db, user.id)
     athlete = (
         await db.execute(select(Athlete).where(Athlete.id == athlete_id).with_for_update())
     ).scalar_one_or_none()
-    if athlete is None or athlete.account_id != user.id or athlete.status == "draft":
+    if athlete is None or athlete.account_id != root or athlete.status == "draft":
         raise _not_found()
     return athlete
 
@@ -98,10 +117,10 @@ async def _get_or_create_profile(db: AsyncSession, athlete_id: uuid.UUID) -> Ath
     return profile
 
 
-def _updated_by_role(updated_by: uuid.UUID | None, account_id: uuid.UUID) -> str | None:
+def _updated_by_role(updated_by: uuid.UUID | None, family_ids: set[uuid.UUID]) -> str | None:
     if updated_by is None:
         return None
-    return "parent" if updated_by == account_id else "admin"
+    return "parent" if updated_by in family_ids else "admin"
 
 
 def _summary(a: Athlete, today: date) -> AthleteSummaryOut:
@@ -113,9 +132,10 @@ def _summary(a: Athlete, today: date) -> AthleteSummaryOut:
 
 
 async def list_family_athletes(db: AsyncSession, user: User) -> list[AthleteSummaryOut]:
+    root = await family_root_id(db, user.id)
     rows = (
         await db.execute(
-            select(Athlete).where(Athlete.account_id == user.id, Athlete.status != "draft")
+            select(Athlete).where(Athlete.account_id == root, Athlete.status != "draft")
             .order_by(Athlete.created_at, Athlete.name)
         )
     ).scalars().all()
@@ -152,11 +172,20 @@ async def _consents_out(db: AsyncSession, athlete: Athlete) -> ConsentsOut:
     return ConsentsOut(**items)
 
 
+async def _family_member_ids(db: AsyncSession, root: uuid.UUID) -> set[uuid.UUID]:
+    """Every account id belonging to this family (contract: both parents are 'parent')."""
+    linked = (
+        await db.execute(select(RegistrantProfile.user_id).where(RegistrantProfile.family_owner_id == root))
+    ).scalars().all()
+    return {root, *linked}
+
+
 async def get_athlete_detail(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> AthleteDetailOut:
     athlete = await _own_athlete(db, user, athlete_id)
     profile = await _get_or_create_profile(db, athlete_id)
     account_profile = await db.get(RegistrantProfile, athlete.account_id)
     account_user = await db.get(User, athlete.account_id)
+    family_ids = await _family_member_ids(db, athlete.account_id)
 
     contacts = (
         await db.execute(
@@ -176,7 +205,7 @@ async def get_athlete_detail(db: AsyncSession, user: User, athlete_id: uuid.UUID
     general = GeneralOut(
         nickname=profile.nickname, birth_place=profile.birth_place, address=profile.address,
         dominant_hand=profile.dominant_hand, updated_at=profile.general_updated_at,
-        updated_by_role=role(profile.general_updated_by, athlete.account_id),
+        updated_by_role=role(profile.general_updated_by, family_ids),
     )
     school = None
     if not athlete.is_self:
@@ -184,19 +213,19 @@ async def get_athlete_detail(db: AsyncSession, user: User, athlete_id: uuid.UUID
             school_name=profile.school_name, school_grade=profile.school_grade,
             school_pickup=profile.school_pickup, school_note=profile.school_note,
             updated_at=profile.school_updated_at,
-            updated_by_role=role(profile.school_updated_by, athlete.account_id),
+            updated_by_role=role(profile.school_updated_by, family_ids),
         )
     health = HealthOut(
         blood_type=profile.blood_type, medication_carried=profile.medication_carried,
         routine_medication=profile.routine_medication, doctor=profile.doctor, insurance=profile.insurance,
         coach_message=profile.coach_message, allergy=athlete.allergy, health_condition=athlete.health_condition,
         height_cm=None, weight_kg=None, updated_at=profile.health_updated_at,
-        updated_by_role=role(profile.health_updated_by, athlete.account_id),
+        updated_by_role=role(profile.health_updated_by, family_ids),
     )
     gear = GearOut(
         shoe=profile.shoe, helmet=profile.helmet, protector=profile.protector, jersey=profile.jersey,
         registration_gear=athlete.gear, updated_at=profile.gear_updated_at,
-        updated_by_role=role(profile.gear_updated_by, athlete.account_id),
+        updated_by_role=role(profile.gear_updated_by, family_ids),
     )
 
     return AthleteDetailOut(
@@ -444,3 +473,304 @@ async def set_consent(db: AsyncSession, user: User, athlete_id: uuid.UUID, body:
     if body.kind == "media":
         athlete.media_consent = body.granted
     await db.commit()
+
+
+# ── Keluarga & akses, Tahap 2 (desain v6, papan 3.8/3.8b, 2.3) ──────────────
+
+INVITATION_TTL_DAYS = 7
+_OPPOSITE_RELATION = {"Ayah": "Ibu", "Ibu": "Ayah"}
+_GENERIC_EMAIL_CONFLICT = (
+    "Email ini sudah dipakai akun lain. Minta orang tua tersebut mendaftar dengan "
+    "email lain atau hubungi admin."
+)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _invitation_not_found() -> AppException:
+    return AppException("INVITATION_NOT_FOUND", "Undangan tidak ditemukan", 404)
+
+
+async def _linked_profiles(db: AsyncSession, root: uuid.UUID) -> list[RegistrantProfile]:
+    return list(
+        (
+            await db.execute(select(RegistrantProfile).where(RegistrantProfile.family_owner_id == root))
+        ).scalars().all()
+    )
+
+
+async def family_children_first_names(db: AsyncSession, root: uuid.UUID) -> list[str]:
+    """First names of the family's sent athletes, for the invitation email."""
+    rows = (
+        await db.execute(
+            select(Athlete).where(Athlete.account_id == root, Athlete.status != "draft")
+            .order_by(Athlete.created_at, Athlete.name)
+        )
+    ).scalars().all()
+    return [first_name(a.name) for a in rows]
+
+
+async def _active_invitation(db: AsyncSession, root: uuid.UUID) -> FamilyInvitation | None:
+    """The family's current pending invitation, or None once it is expired."""
+    inv = (
+        await db.execute(
+            select(FamilyInvitation).where(FamilyInvitation.owner_id == root, FamilyInvitation.status == "pending")
+        )
+    ).scalar_one_or_none()
+    if inv is not None and inv.expires_at < _now():
+        return None
+    return inv
+
+
+def _invitation_out(inv: FamilyInvitation, inviter_name: str) -> FamilyInvitationOut:
+    return FamilyInvitationOut(
+        id=inv.id, email=inv.email, relation=inv.relation, status="pending",
+        expires_at=inv.expires_at, invited_by_name=inviter_name,
+    )
+
+
+async def get_members(db: AsyncSession, user: User) -> FamilyMembersOut:
+    root = await family_root_id(db, user.id)
+    owner_user = await db.get(User, root)
+    owner_profile = await db.get(RegistrantProfile, root)
+    linked = await _linked_profiles(db, root)
+
+    members = [{
+        "user_id": root, "name": owner_user.name, "relation": owner_profile.relation if owner_profile else None,
+        "email": owner_user.email, "phone": owner_profile.phone if owner_profile else "",
+        "is_owner": True, "is_me": root == user.id,
+    }]
+    for profile in linked:
+        linked_user = await db.get(User, profile.user_id)
+        if linked_user is None:
+            continue
+        members.append({
+            "user_id": profile.user_id, "name": linked_user.name, "relation": profile.relation,
+            "email": linked_user.email, "phone": profile.phone, "is_owner": False,
+            "is_me": profile.user_id == user.id,
+        })
+
+    invitation = await _active_invitation(db, root)
+    invitation_out = None
+    if invitation is not None:
+        inviter = await db.get(User, invitation.invited_by) if invitation.invited_by else None
+        invitation_out = _invitation_out(invitation, inviter.name if inviter else "")
+
+    caller_profile = await db.get(RegistrantProfile, user.id)
+    caller_relation = caller_profile.relation if caller_profile else None
+    needs_relation = caller_relation is None
+    invite_relation = _OPPOSITE_RELATION.get(caller_relation) if caller_relation else None
+    can_invite = len(members) < 2 and invitation_out is None
+
+    return FamilyMembersOut(
+        members=members, invitation=invitation_out, can_invite=can_invite,
+        invite_relation=invite_relation, needs_relation=needs_relation,
+    )
+
+
+async def create_invitation(db: AsyncSession, user: User, email: str) -> tuple[FamilyInvitation, str]:
+    root = await family_root_id(db, user.id)
+    caller_profile = await get_profile(db, user.id)
+    if caller_profile.relation is None:
+        raise AppException("RELATION_REQUIRED", "Pilih hubungan Ayah/Ibu Anda dengan anak dulu.", 422)
+
+    owner_user = await db.get(User, root)
+    linked = await _linked_profiles(db, root)
+    if 1 + len(linked) >= 2:
+        raise AppException("FAMILY_FULL", "Keluarga ini sudah punya dua akun orang tua.", 409)
+    if await _active_invitation(db, root) is not None:
+        raise AppException("INVITATION_EXISTS", "Sudah ada undangan yang sedang menunggu.", 409)
+
+    member_emails = {owner_user.email.lower()}
+    for profile in linked:
+        linked_user = await db.get(User, profile.user_id)
+        if linked_user:
+            member_emails.add(linked_user.email.lower())
+    if email in member_emails:
+        raise AppException("EMAIL_IS_MEMBER", "Email ini sudah menjadi anggota keluarga ini.", 409)
+
+    target = (await db.execute(select(User).where(func.lower(User.email) == email))).scalar_one_or_none()
+    if target is not None:
+        target_profile = await db.get(RegistrantProfile, target.id)
+        if target_profile is None:
+            # No registrant profile at all: a staff/coach/admin account.
+            raise AppException("EMAIL_IS_STAFF", _GENERIC_EMAIL_CONFLICT, 409)
+        has_children = (
+            await db.execute(select(Athlete.id).where(Athlete.account_id == target.id))
+        ).first() is not None
+        if target_profile.family_owner_id is not None or has_children:
+            raise AppException("EMAIL_TAKEN_OTHER_FAMILY", _GENERIC_EMAIL_CONFLICT, 409)
+
+    relation = _OPPOSITE_RELATION[caller_profile.relation]
+    raw_token = secrets.token_urlsafe(32)
+    inv = FamilyInvitation(
+        id=uuid.uuid4(), owner_id=root, invited_by=user.id, email=email, relation=relation,
+        token_hash=sha256_hex(raw_token), status="pending", expires_at=_now() + timedelta(days=INVITATION_TTL_DAYS),
+    )
+    db.add(inv)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if not is_unique_violation(exc):
+            raise
+        raise AppException("INVITATION_EXISTS", "Sudah ada undangan yang sedang menunggu.", 409) from None
+    await db.refresh(inv)
+    return inv, raw_token
+
+
+async def resend_invitation(db: AsyncSession, user: User, invitation_id: uuid.UUID) -> tuple[FamilyInvitation, str]:
+    root = await family_root_id(db, user.id)
+    inv = (
+        await db.execute(select(FamilyInvitation).where(FamilyInvitation.id == invitation_id).with_for_update())
+    ).scalar_one_or_none()
+    if inv is None or inv.owner_id != root or inv.status != "pending":
+        raise _invitation_not_found()
+    raw_token = secrets.token_urlsafe(32)
+    inv.token_hash = sha256_hex(raw_token)
+    inv.expires_at = _now() + timedelta(days=INVITATION_TTL_DAYS)
+    await db.commit()
+    await db.refresh(inv)
+    return inv, raw_token
+
+
+async def cancel_invitation(db: AsyncSession, user: User, invitation_id: uuid.UUID) -> None:
+    root = await family_root_id(db, user.id)
+    inv = await db.get(FamilyInvitation, invitation_id)
+    if inv is None or inv.owner_id != root or inv.status != "pending":
+        raise _invitation_not_found()
+    inv.status = "cancelled"
+    await db.commit()
+
+
+async def lookup_invitation(db: AsyncSession, token: str) -> InvitationLookupOut:
+    """Public, unauthenticated: only what /terima-undangan needs to show (contract §API)."""
+    token_hash = sha256_hex(token)
+    inv = (
+        await db.execute(select(FamilyInvitation).where(FamilyInvitation.token_hash == token_hash))
+    ).scalar_one_or_none()
+    if inv is None:
+        return InvitationLookupOut(status="invalid")
+
+    family_full = 1 + len(await _linked_profiles(db, inv.owner_id)) >= 2
+    if inv.status != "pending" or inv.expires_at < _now() or family_full:
+        return InvitationLookupOut(status="used")
+
+    owner_user = await db.get(User, inv.owner_id)
+    owner_profile = await db.get(RegistrantProfile, inv.owner_id)
+    inviter = await db.get(User, inv.invited_by) if inv.invited_by else None
+    children = (
+        await db.execute(
+            select(Athlete).where(Athlete.account_id == inv.owner_id, Athlete.status != "draft")
+            .order_by(Athlete.created_at, Athlete.name)
+        )
+    ).scalars().all()
+    child_items = [
+        InvitationChildBrief(first_name=first_name(a.name), initials=initials(a.name), meta=a.program.name if a.program else "")
+        for a in children
+    ]
+    return InvitationLookupOut(
+        status="valid", inviter_name=(inviter or owner_user).name if (inviter or owner_user) else "",
+        inviter_relation=owner_profile.relation if owner_profile else None,
+        relation=inv.relation, email=inv.email, children=child_items,
+    )
+
+
+async def _lock_valid_invitation(db: AsyncSession, token: str) -> FamilyInvitation:
+    """The row-level lock the contract's concurrency test exercises: two accepts of the
+
+    same token at once serialize here, so only the first to commit succeeds — the
+    second finds `status` already "accepted" and is refused, never a double link.
+    """
+    token_hash = sha256_hex(token)
+    inv = (
+        await db.execute(select(FamilyInvitation).where(FamilyInvitation.token_hash == token_hash).with_for_update())
+    ).scalar_one_or_none()
+    if inv is None:
+        raise AppException("INVITATION_INVALID", "Undangan tidak berlaku.", 410)
+    family_full = 1 + len(await _linked_profiles(db, inv.owner_id)) >= 2
+    if inv.status != "pending" or inv.expires_at < _now() or family_full:
+        raise AppException("INVITATION_INVALID", "Undangan tidak berlaku.", 410)
+    return inv
+
+
+async def _notify_inviter_accepted(db: AsyncSession, inv: FamilyInvitation, new_user: User) -> None:
+    if inv.invited_by is None:
+        return
+    children = (
+        await db.execute(select(Athlete).where(Athlete.account_id == inv.owner_id, Athlete.status != "draft"))
+    ).scalars().all()
+    names = " & ".join(first_name(a.name) for a in children) if children else "anak Anda"
+    db.add(Notification(
+        id=uuid.uuid4(), user_id=inv.invited_by, title="Undangan diterima",
+        message=f"{new_user.name} menerima undangan dan kini ikut memantau {names}.", type="info", link=None,
+    ))
+
+
+async def accept_new(db: AsyncSession, token: str, name: str, phone: str, password: str) -> User:
+    inv = await _lock_valid_invitation(db, token)
+    email = inv.email
+    if (await db.execute(select(User.id).where(func.lower(User.email) == email))).first() is not None:
+        raise AppException(
+            "AUTH_EMAIL_ALREADY_EXISTS", "Email sudah terdaftar. Gunakan \"Masuk\" untuk menautkan akun ini.", 409
+        )
+
+    role = await registrant_role(db, "parent")
+    user = User(
+        id=uuid.uuid4(), name=name, email=email, password_hash=hash_password(password),
+        status="active", is_verified=True,
+    )
+    db.add(user)
+    await db.flush()
+    db.add(RegistrantProfile(
+        user_id=user.id, kind="parent", phone=phone, relation=inv.relation, family_owner_id=inv.owner_id,
+    ))
+    db.add(UserRole(user_id=user.id, role_id=role.id))
+    inv.status = "accepted"
+    inv.accepted_user_id = user.id
+    await _notify_inviter_accepted(db, inv, user)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise AppException("AUTH_EMAIL_ALREADY_EXISTS", "Email sudah terdaftar.", 409) from None
+    await db.refresh(user)
+    return user
+
+
+async def accept_login(db: AsyncSession, token: str, email: str, password: str) -> User:
+    inv = await _lock_valid_invitation(db, token)
+    email = (email or "").strip().lower()
+    if email != inv.email:
+        raise AppException("EMAIL_MISMATCH", _GENERIC_EMAIL_CONFLICT, 409)
+
+    user = (await db.execute(select(User).where(func.lower(User.email) == email))).scalar_one_or_none()
+    if user is None or user.password_hash is None or not verify_password(password, user.password_hash):
+        raise AppException("AUTH_INVALID_CREDENTIALS", "Email atau password salah", 401)
+
+    profile = await db.get(RegistrantProfile, user.id)
+    if profile is None:
+        db.add(RegistrantProfile(
+            user_id=user.id, kind="parent", phone="", relation=inv.relation, family_owner_id=inv.owner_id,
+        ))
+    else:
+        has_children = (
+            await db.execute(select(Athlete.id).where(Athlete.account_id == user.id))
+        ).first() is not None
+        if has_children or profile.family_owner_id is not None:
+            raise AppException(
+                "FAMILY_LINK_NOT_ALLOWED",
+                "Akun ini sudah mendaftarkan anak sendiri atau tertaut ke keluarga lain. Hubungi admin.",
+                409,
+            )
+        profile.relation = inv.relation
+        profile.family_owner_id = inv.owner_id
+
+    inv.status = "accepted"
+    inv.accepted_user_id = user.id
+    await _notify_inviter_accepted(db, inv, user)
+    await db.commit()
+    await db.refresh(user)
+    return user

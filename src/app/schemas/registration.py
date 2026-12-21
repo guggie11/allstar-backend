@@ -44,7 +44,7 @@ class AccountCreate(RegisterRequest):
 
     kind: Literal["parent", "self"]
     phone: str
-    relation: Literal["Ayah", "Ibu", "Wali"] | None = None
+    relation: Literal["Ayah", "Ibu"] | None = None
 
     @field_validator("name")
     @classmethod
@@ -71,7 +71,7 @@ class GoogleAccountCreate(BaseModel):
     kind: Literal["parent", "self"]
     name: str
     phone: str
-    relation: Literal["Ayah", "Ibu", "Wali"] | None = None
+    relation: Literal["Ayah", "Ibu"] | None = None
 
     @field_validator("name")
     @classmethod
@@ -100,7 +100,7 @@ class GoogleSignupOut(BaseModel):
 class AccountUpdate(BaseModel):
     name: str | None = None
     phone: str | None = None
-    relation: Literal["Ayah", "Ibu", "Wali"] | None = None
+    relation: Literal["Ayah", "Ibu"] | None = None
 
     @field_validator("name")
     @classmethod
@@ -290,6 +290,25 @@ class ParentRef(BaseModel):
     kind: str
 
 
+class FamilyMemberAdminOut(BaseModel):
+    user_id: uuid.UUID
+    name: str
+    relation: str | None
+    email: EmailStr
+    is_owner: bool
+
+
+class FamilyInvitationAdminOut(BaseModel):
+    email: EmailStr
+    relation: str
+    expires_at: UTCDateTime
+
+
+class FamilyAdminOut(BaseModel):
+    members: list[FamilyMemberAdminOut]
+    invitation: FamilyInvitationAdminOut | None
+
+
 class ChecksOut(BaseModel):
     data: bool
     setuju: bool
@@ -350,6 +369,7 @@ class AdminRegistrationDetail(BaseModel):
     checks: ChecksOut
     trial: TrialDetailOut | None
     decision: DecisionOut | None
+    family: FamilyAdminOut
 
 
 class ChecksIn(BaseModel):

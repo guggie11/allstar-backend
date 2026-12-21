@@ -68,7 +68,8 @@ def _set_session(response: Response, raw_refresh: str) -> None:
 
 async def _summary(db: AsyncSession, user: User) -> RegistrationOut:
     profile = await service.get_profile(db, user.id)
-    athletes = await service.list_athletes(db, user.id)
+    root = await service.family_root_id(db, user.id)
+    athletes = await service.list_athletes(db, root)
     today = service.club_today()
     venues = await service.venues_map(db)
     return RegistrationOut(

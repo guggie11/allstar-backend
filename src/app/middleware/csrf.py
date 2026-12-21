@@ -15,6 +15,9 @@ CSRF_EXEMPT_PATHS = {
     "/api/v1/auth/accept-invitation",
     # Like /auth/register: no session (so no CSRF cookie) exists yet.
     "/api/v1/registration/account",
+    # Keluarga & akses: public, unauthenticated — no session exists yet either.
+    "/api/v1/family/invitations/accept/new",
+    "/api/v1/family/invitations/accept/login",
     "/health",
     "/docs",
     "/openapi.json",

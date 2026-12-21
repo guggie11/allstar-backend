@@ -221,10 +221,10 @@ async def test_registrants_do_not_see_club_figures(async_client, test_db):
 async def test_the_account_can_correct_its_details(async_client, test_db):
     res, _, _ = await _account(async_client, test_db)
     up = await async_client.patch(f"{API}/me", headers=_h(res),
-                                  json={"name": "Sari Wulan", "phone": "0811 1111 1111", "relation": "Wali"})
+                                  json={"name": "Sari Wulan", "phone": "0811 1111 1111", "relation": "Ibu"})
     assert up.status_code == 200, up.text
     d = up.json()["data"]
-    assert (d["name"], d["phone"], d["relation"]) == ("Sari Wulan", "081111111111", "Wali")
+    assert (d["name"], d["phone"], d["relation"]) == ("Sari Wulan", "081111111111", "Ibu")
 
 
 # ── Programs ────────────────────────────────────────────────────────────────

@@ -13,7 +13,8 @@ from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.security import hash_password, sha256_hex
 from app.models.coach import CoachProfile
-from app.models.family import AthleteContact
+from app.models.family import AthleteContact, FamilyInvitation
+from app.models.notification import Notification
 from app.models.rbac import Role, UserRole
 from app.models.registration import (
     REQUIRED_CONSENTS,
@@ -41,6 +42,9 @@ from app.schemas.registration import (
     CoachRef,
     Counts,
     DecisionOut,
+    FamilyAdminOut,
+    FamilyInvitationAdminOut,
+    FamilyMemberAdminOut,
     ListTrialOut,
     ParentDecisionOut,
     ParentRef,
@@ -207,6 +211,17 @@ async def get_profile(db: AsyncSession, user_id: uuid.UUID) -> RegistrantProfile
     return profile
 
 
+async def family_root_id(db: AsyncSession, user_id: uuid.UUID) -> uuid.UUID:
+    """The account a family's children belong to (Keluarga & akses §Model data).
+
+    The one helper every `athletes.account_id` comparison in registration and
+    family must go through: the owner account's own id, or — for a second
+    linked parent — the owner it is linked to via `family_owner_id`.
+    """
+    profile = await db.get(RegistrantProfile, user_id)
+    return profile.family_owner_id if profile and profile.family_owner_id else user_id
+
+
 async def update_account(db: AsyncSession, user_id: uuid.UUID, body: AccountUpdate) -> None:
     profile = await get_profile(db, user_id)
     user = await db.get(User, user_id)
@@ -298,25 +313,26 @@ def _apply(a: Athlete, body: AthleteIn) -> None:
 
 async def add_athlete(db: AsyncSession, user_id: uuid.UUID, body: AthleteIn) -> Athlete:
     profile = await get_profile(db, user_id)
+    root = await family_root_id(db, user_id)
     if profile.kind == "self":
-        if (await list_athletes(db, user_id)):
+        if (await list_athletes(db, root)):
             raise AppException("REGISTRATION_SELF_ONLY", "Akun ini mendaftarkan diri sendiri saja.", 409)
         if body.emergency_same_as_account:
             # An adult's emergency contact cannot be the adult themself.
             raise AppException("REGISTRATION_EMERGENCY_REQUIRED", "Isi nama dan nomor kontak darurat.", 422)
     _check_age(body.birth_date, profile.kind)
     await _active_program(db, body.program_id)
-    athlete = Athlete(id=uuid.uuid4(), account_id=user_id, is_self=profile.kind == "self")
+    athlete = Athlete(id=uuid.uuid4(), account_id=root, is_self=profile.kind == "self")
     _apply(athlete, body)
     db.add(athlete)
     await db.commit()
     return await _reload(db, athlete.id)
 
 
-async def _own_draft(db: AsyncSession, user_id: uuid.UUID, athlete_id: uuid.UUID) -> Athlete:
+async def _own_draft(db: AsyncSession, account_id: uuid.UUID, athlete_id: uuid.UUID) -> Athlete:
     athlete = await db.get(Athlete, athlete_id)
     # Someone else's athlete is reported as missing, not as forbidden.
-    if athlete is None or athlete.account_id != user_id:
+    if athlete is None or athlete.account_id != account_id:
         raise _not_found()
     if athlete.status != "draft":
         raise AppException(
@@ -329,7 +345,8 @@ async def _own_draft(db: AsyncSession, user_id: uuid.UUID, athlete_id: uuid.UUID
 
 async def update_athlete(db: AsyncSession, user_id: uuid.UUID, athlete_id: uuid.UUID, body: AthleteIn) -> Athlete:
     profile = await get_profile(db, user_id)
-    athlete = await _own_draft(db, user_id, athlete_id)
+    root = await family_root_id(db, user_id)
+    athlete = await _own_draft(db, root, athlete_id)
     if profile.kind == "self" and body.emergency_same_as_account:
         raise AppException("REGISTRATION_EMERGENCY_REQUIRED", "Isi nama dan nomor kontak darurat.", 422)
     _check_age(body.birth_date, profile.kind)
@@ -340,7 +357,8 @@ async def update_athlete(db: AsyncSession, user_id: uuid.UUID, athlete_id: uuid.
 
 
 async def delete_athlete(db: AsyncSession, user_id: uuid.UUID, athlete_id: uuid.UUID) -> None:
-    athlete = await _own_draft(db, user_id, athlete_id)
+    root = await family_root_id(db, user_id)
+    athlete = await _own_draft(db, root, athlete_id)
     await db.delete(athlete)
     await db.commit()
 
@@ -395,6 +413,7 @@ async def _sync_emergency_contact(db: AsyncSession, athlete: Athlete) -> None:
 async def submit(db: AsyncSession, user: User, body: SubmitIn) -> list[Athlete]:
     """Send every draft of the account: REG numbers, status pending, consents recorded."""
     await get_profile(db, user.id)
+    root = await family_root_id(db, user.id)
     if not user.is_verified:
         raise AppException(
             "REGISTRATION_EMAIL_UNVERIFIED",
@@ -406,7 +425,7 @@ async def submit(db: AsyncSession, user: User, body: SubmitIn) -> list[Athlete]:
         raise AppException("REGISTRATION_CONSENT_REQUIRED", "Centang ketiga persetujuan wajib untuk melanjutkan.", 422)
 
     for attempt in range(3):
-        drafts = [a for a in await list_athletes(db, user.id) if a.status == "draft"]
+        drafts = [a for a in await list_athletes(db, root) if a.status == "draft"]
         if not drafts:
             raise AppException("REGISTRATION_NOTHING_TO_SEND", "Belum ada data untuk dikirim.", 422)
         today = club_today()
@@ -573,6 +592,58 @@ async def list_admin_registrations(
     return AdminRegistrationList(items=items, counts=counts, total=total, page=page, per_page=per_page)
 
 
+async def _family_admin_out(db: AsyncSession, owner_id: uuid.UUID) -> FamilyAdminOut:
+    """Keluarga & akses, Tahap 2: the family block on the admin detail panel."""
+    owner_user = await db.get(User, owner_id)
+    owner_profile = await db.get(RegistrantProfile, owner_id)
+    linked = (
+        await db.execute(select(RegistrantProfile).where(RegistrantProfile.family_owner_id == owner_id))
+    ).scalars().all()
+
+    members = [
+        FamilyMemberAdminOut(
+            user_id=owner_id, name=owner_user.name if owner_user else "",
+            relation=owner_profile.relation if owner_profile else None,
+            email=owner_user.email if owner_user else "", is_owner=True,
+        )
+    ]
+    for profile in linked:
+        linked_user = await db.get(User, profile.user_id)
+        if linked_user is None:
+            continue
+        members.append(FamilyMemberAdminOut(
+            user_id=profile.user_id, name=linked_user.name, relation=profile.relation,
+            email=linked_user.email, is_owner=False,
+        ))
+
+    inv = (
+        await db.execute(
+            select(FamilyInvitation).where(FamilyInvitation.owner_id == owner_id, FamilyInvitation.status == "pending")
+        )
+    ).scalar_one_or_none()
+    invitation = None
+    if inv is not None and inv.expires_at >= _now():
+        invitation = FamilyInvitationAdminOut(email=inv.email, relation=inv.relation, expires_at=inv.expires_at)
+    return FamilyAdminOut(members=members, invitation=invitation)
+
+
+async def revoke_family_member(db: AsyncSession, owner_id: uuid.UUID, user_id: uuid.UUID) -> str | None:
+    """Admin cabut akses akun ayah/ibu kedua (contract §API, admin-only)."""
+    if user_id == owner_id:
+        raise AppException("CANNOT_REVOKE_OWNER", "Akun pemilik tidak bisa dicabut aksesnya.", 409)
+    profile = await db.get(RegistrantProfile, user_id)
+    if profile is None or profile.family_owner_id != owner_id:
+        raise AppException("FAMILY_MEMBER_NOT_FOUND", "Akun keluarga tidak ditemukan.", 404)
+    relation = profile.relation
+    profile.family_owner_id = None
+    db.add(Notification(
+        id=uuid.uuid4(), user_id=user_id, title="Akses keluarga dicabut",
+        message="Akses Anda ke data anak di Allstar dicabut oleh admin.", type="info", link=None,
+    ))
+    await db.commit()
+    return relation
+
+
 async def get_admin_detail(db: AsyncSession, athlete_id: uuid.UUID) -> AdminRegistrationDetail:
     athlete = await _admin_athlete(db, athlete_id)
     account = await db.get(User, athlete.account_id)
@@ -625,6 +696,7 @@ async def get_admin_detail(db: AsyncSession, athlete_id: uuid.UUID) -> AdminRegi
             kind=profile.kind if profile else "",
         ),
         checks=ChecksOut(**checks), trial=trial, decision=decision,
+        family=await _family_admin_out(db, athlete.account_id),
     )
 
 
