@@ -81,6 +81,8 @@ def _response(row: CoachProfile, levels: list[uuid.UUID]) -> dict:
         "program_ids": [p.id for p in row.programs],
         "level_ids": levels,
         "certifications": list(row.certifications),
+        "note": row.note,
+        "assisted_level_ids": [lv.id for lv in row.assisted_levels],
     }
 
 
@@ -221,11 +223,22 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
     if "position" in fields and payload.position and payload.position != row.position:
         if actor_id == row.user_id:
             raise _error("CONFLICT", "Peran sendiri tidak bisa diubah. Minta Head Coach lain atau admin.", 409)
+        if payload.position == "assistant":
+            led = (await _levels_led(db, [row.user_id])).get(row.user_id, [])
+            if led:
+                raise _error(
+                    "ASSISTANT_CANNOT_LEAD",
+                    "Asisten tidak bisa memegang level utama. Pindahkan level ke coach lain dulu.",
+                    409,
+                )
+        old_position = row.position
         row.position = payload.position
         await _set_role(db, row.user_id, payload.position)
+        if old_position == "assistant" and payload.position != "assistant":
+            row.assisted_levels = []
     if "name" in fields and payload.name:
         row.user.name = payload.name.strip()
-    for key in ("status", "specialization", "phone", "experience", "bio", "joined_year", "is_public"):
+    for key in ("status", "specialization", "phone", "experience", "bio", "joined_year", "is_public", "note"):
         if key in fields and not (key in ("status", "is_public") and getattr(payload, key) is None):
             setattr(row, key, getattr(payload, key))
     if "is_public" in fields and payload.is_public is not None:
@@ -253,6 +266,11 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
             await db.execute(
                 update(ClassLevel).where(ClassLevel.id.in_(wanted)).values(head_coach_id=row.user_id)
             )
+    if payload.assisted_level_ids is not None:
+        effective_position = payload.position if ("position" in fields and payload.position) else row.position
+        if effective_position != "assistant":
+            raise _error("ASSIST_ONLY_FOR_ASSISTANT", "Level yang didampingi hanya untuk posisi Asisten", 422)
+        row.assisted_levels = await _refs(db, ClassLevel, payload.assisted_level_ids, "level")
     await db.commit()
     return before
 

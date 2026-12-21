@@ -273,3 +273,85 @@ async def test_linking_an_account_tells_its_owner_and_is_audited(async_client, t
     log = (await test_db.execute(
         select(AuditLog).where(AuditLog.entity_id == coach_id, AuditLog.action == "update"))).scalar_one()
     assert (log.old_value, log.new_value) == ({"position": "coach"}, {"position": "head_coach"})
+
+
+@pytest.mark.asyncio
+async def test_coach_audit_never_carries_phone_or_note_values(async_client, test_db, actor):  # noqa: F811
+    from app.models.audit import AuditLog
+
+    headers, _ = await actor()
+    coach = await _add(async_client, headers)
+    res = await async_client.patch(
+        f"{API}/{coach['id']}", json={"phone": "081199988", "note": "Catatan rahasia"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    log = (await test_db.execute(
+        select(AuditLog).where(AuditLog.entity_id == coach["id"], AuditLog.action == "update"))).scalar_one()
+    flat = str(log.new_value)
+    assert "081199988" not in flat and "Catatan rahasia" not in flat
+    assert log.new_value == {"phone": True, "note": True}
+
+
+# ── Note & asisten (design v6, board 5.4) ───────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_note_field_is_saved_and_length_limited(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    coach = await _add(async_client, headers)
+    res = await async_client.patch(f"{API}/{coach['id']}", json={"note": "Rajin dan disiplin"}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["note"] == "Rajin dan disiplin"
+
+    res = await async_client.patch(f"{API}/{coach['id']}", json={"note": "x" * 501}, headers=headers)
+    assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_assisted_levels_only_for_assistant_position(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    d = await _seeded(test_db)
+    level = d["level"]["Swift"].id
+    coach = await _add(async_client, headers)  # default position: coach
+
+    res = await async_client.patch(
+        f"{API}/{coach['id']}", json={"assisted_level_ids": [str(level)]}, headers=headers
+    )
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "ASSIST_ONLY_FOR_ASSISTANT"
+
+    res = await async_client.patch(
+        f"{API}/{coach['id']}",
+        json={"position": "assistant", "assisted_level_ids": [str(level)]},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["assisted_level_ids"] == [str(level)]
+
+
+@pytest.mark.asyncio
+async def test_assistant_cannot_hold_a_level_and_losing_the_role_clears_it(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    d = await _seeded(test_db)
+    level = d["level"]["Canopus 3"].id
+    coach = await _add(async_client, headers)
+    await async_client.patch(f"{API}/{coach['id']}", json={"level_ids": [str(level)]}, headers=headers)
+
+    res = await async_client.patch(f"{API}/{coach['id']}", json={"position": "assistant"}, headers=headers)
+    assert res.status_code == 409
+    assert res.json()["error"]["code"] == "ASSISTANT_CANNOT_LEAD"
+
+    # Free of a level, becoming an assistant and getting one assisted level works ...
+    await async_client.patch(f"{API}/{coach['id']}", json={"level_ids": []}, headers=headers)
+    res = await async_client.patch(
+        f"{API}/{coach['id']}",
+        json={"position": "assistant", "assisted_level_ids": [str(level)]},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["assisted_level_ids"] == [str(level)]
+
+    # ... and leaving the role empties it again, without being asked to.
+    res = await async_client.patch(f"{API}/{coach['id']}", json={"position": "coach"}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["assisted_level_ids"] == []

@@ -1,7 +1,13 @@
 """Models package — import all models so Alembic can detect them."""
 from app.models.audit import AppSetting, AuditLog
 from app.models.base import Base, TimestampMixin
-from app.models.coach import CoachCertification, CoachDiscipline, CoachProfile, CoachProgram
+from app.models.coach import (
+    CoachAssistedLevel,
+    CoachCertification,
+    CoachDiscipline,
+    CoachProfile,
+    CoachProgram,
+)
 from app.models.curriculum import (
     CurriculumCategory,
     CurriculumMaterial,
@@ -15,6 +21,7 @@ from app.models.notification import Notification
 from app.models.plan import PlanItem, PlanSession, PlanSessionCoach, TrainingPlan
 from app.models.rbac import Permission, Role, RolePermission, UserRole
 from app.models.registration import Athlete, RegistrantProfile, RegistrationConsent, TrialSession
+from app.models.staff import StaffDocument, StaffMember
 from app.models.token import LoginAttempt, RefreshToken
 from app.models.training import (
     ClassLevel,
@@ -39,6 +46,9 @@ __all__ = [
     "CoachDiscipline",
     "CoachProgram",
     "CoachCertification",
+    "CoachAssistedLevel",
+    "StaffMember",
+    "StaffDocument",
     "User",
     "EmailVerification",
     "PasswordReset",

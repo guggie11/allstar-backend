@@ -387,7 +387,7 @@ SEED_MENUS = [
      "parent": None, "order_index": 4, "required_permission": "training.read"},
     {"label": "Pelatihan studio", "path": "/studio", "icon": "ClipboardPen",
      "parent": None, "order_index": 5, "required_permission": "training.read"},
-    {"label": "Manajemen coach", "path": "/coaches", "icon": "UserCog",
+    {"label": "Coach & pegawai", "path": "/coaches", "icon": "UserCog",
      "parent": None, "order_index": 6, "required_permission": "training.read"},
     {"label": "Master data", "path": "/master-data", "icon": "Database",
      "parent": None, "order_index": 7, "required_permission": "training.read"},

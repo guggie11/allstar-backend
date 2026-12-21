@@ -1,0 +1,176 @@
+"""Pegawai (design v6, board 5.4)."""
+import uuid
+
+import pytest
+from sqlalchemy import select
+
+from app.models.audit import AuditLog
+from app.models.coach import CoachProfile
+from app.models.registration import RegistrantProfile
+from app.models.staff import StaffMember
+from tests.test_training import actor  # noqa: F401  (fixture)
+
+API = "/api/v1/training/staff"
+
+
+def _email():
+    return f"staff-{uuid.uuid4().hex[:8]}@example.com"
+
+
+async def _add(async_client, headers, **extra):
+    body = {"name": f"Pegawai {uuid.uuid4().hex[:4]}", "job": "admin_ops", **extra}
+    res = await async_client.post(API, json=body, headers=headers)
+    assert res.status_code == 201, res.text
+    return res.json()["data"]
+
+
+@pytest.mark.asyncio
+async def test_crud_staff(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    created = await _add(
+        async_client, headers,
+        duties="Rekap kehadiran", phone="0812", work_hours="Sen–Sab · 09.00–17.00",
+        joined_year=2024, note="Rajin",
+    )
+    assert (created["job"], created["status"], created["duties"]) == ("admin_ops", "active", "Rekap kehadiran")
+    assert created["account"] is None and created["documents"] == []
+
+    res = await async_client.patch(
+        f"{API}/{created['id']}", json={"status": "leave", "job": "cleaning"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert (res.json()["data"]["status"], res.json()["data"]["job"]) == ("leave", "cleaning")
+
+    res = await async_client.get(API, headers=headers)
+    assert created["id"] in {s["id"] for s in res.json()["data"]}
+
+    res = await async_client.delete(f"{API}/{created['id']}", headers=headers)
+    assert res.status_code == 200, res.text
+    assert await test_db.get(StaffMember, uuid.UUID(created["id"])) is None
+
+
+@pytest.mark.asyncio
+async def test_validation_enum_and_length(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    res = await async_client.post(API, json={"name": "X", "job": "manager"}, headers=headers)
+    assert res.status_code == 422
+
+    res = await async_client.post(API, json={"name": "X", "job": "admin_ops", "status": "fired"}, headers=headers)
+    assert res.status_code == 422
+
+    res = await async_client.post(API, json={"name": "X" * 101, "job": "admin_ops"}, headers=headers)
+    assert res.status_code == 422
+
+    created = await _add(async_client, headers)
+    res = await async_client.patch(f"{API}/{created['id']}", json={"duties": "D" * 201}, headers=headers)
+    assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_account_link_every_error_case_and_unlink(
+    async_client, test_db, actor, create_test_user  # noqa: F811
+):
+    headers, _ = await actor()
+
+    # ACCOUNT_NOT_FOUND
+    res = await async_client.post(
+        API, json={"name": "X", "job": "admin_ops", "account_email": _email()}, headers=headers
+    )
+    assert res.status_code == 422 and res.json()["error"]["code"] == "ACCOUNT_NOT_FOUND"
+
+    # ACCOUNT_IS_REGISTRANT
+    reg_email = _email()
+    reg_user = await create_test_user(email=reg_email, password="***")
+    test_db.add(RegistrantProfile(user_id=reg_user.id, kind="self", phone="0812"))
+    await test_db.commit()
+    res = await async_client.post(
+        API, json={"name": "X", "job": "admin_ops", "account_email": reg_email}, headers=headers
+    )
+    assert res.status_code == 422 and res.json()["error"]["code"] == "ACCOUNT_IS_REGISTRANT"
+
+    # account already a coach -> ACCOUNT_TAKEN (409)
+    coach_email = _email()
+    coach_user = await create_test_user(email=coach_email, password="***")
+    test_db.add(CoachProfile(id=uuid.uuid4(), user_id=coach_user.id, position="coach", status="active"))
+    await test_db.commit()
+    res = await async_client.post(
+        API, json={"name": "X", "job": "admin_ops", "account_email": coach_email}, headers=headers
+    )
+    assert res.status_code == 409 and res.json()["error"]["code"] == "ACCOUNT_TAKEN"
+
+    # Successful link
+    plain_email = _email()
+    plain_user = await create_test_user(email=plain_email, password="***")
+    created = await _add(async_client, headers, account_email=plain_email)
+    assert created["account"]["email"] == plain_email
+    assert created["account"]["user_id"] == str(plain_user.id)
+
+    # account already tied to that other staff -> ACCOUNT_TAKEN
+    res = await async_client.post(
+        API, json={"name": "Y", "job": "admin_ops", "account_email": plain_email}, headers=headers
+    )
+    assert res.status_code == 409 and res.json()["error"]["code"] == "ACCOUNT_TAKEN"
+
+    # Unlink with ""
+    res = await async_client.patch(f"{API}/{created['id']}", json={"account_email": ""}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["account"] is None
+
+
+@pytest.mark.asyncio
+async def test_documents_add_and_delete(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    created = await _add(async_client, headers)
+    res = await async_client.post(
+        f"{API}/{created['id']}/documents", json={"name": "KTP", "valid_until": "2027-01-01"}, headers=headers
+    )
+    assert res.status_code == 201, res.text
+    doc = res.json()["data"]["documents"][0]
+    assert (doc["name"], doc["valid_until"]) == ("KTP", "2027-01-01")
+
+    res = await async_client.delete(f"{API}/{created['id']}/documents/{doc['id']}", headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["documents"] == []
+
+
+@pytest.mark.asyncio
+async def test_reading_needs_training_read_and_writing_needs_more(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor(["dashboard.read"])
+    assert (await async_client.get(API, headers=headers)).status_code == 403
+    headers, _ = await actor(["training.read"])
+    assert (await async_client.get(API, headers=headers)).status_code == 200
+    res = await async_client.post(API, json={"name": "X", "job": "admin_ops"}, headers=headers)
+    assert res.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_audit_never_carries_phone_or_note_values(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    created = await _add(async_client, headers, phone="0812345", note="Rahasia dapur")
+    log = (
+        await test_db.execute(
+            select(AuditLog).where(AuditLog.entity_id == created["id"], AuditLog.action == "create")
+        )
+    ).scalar_one()
+    flat = str(log.new_value)
+    assert "0812345" not in flat and "Rahasia dapur" not in flat
+
+    res = await async_client.patch(
+        f"{API}/{created['id']}", json={"phone": "0899999", "note": "Catatan baru"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    log = (
+        await test_db.execute(
+            select(AuditLog).where(AuditLog.entity_id == created["id"], AuditLog.action == "update")
+        )
+    ).scalar_one()
+    flat = str(log.new_value)
+    assert "0899999" not in flat and "Catatan baru" not in flat
+    assert log.new_value == {"phone": True, "note": True}
+
+
+def test_menu_relabeled_to_coach_and_pegawai():
+    from app.core.seed import SEED_MENUS
+
+    by_path = {m["path"]: m for m in SEED_MENUS}
+    assert by_path["/coaches"]["label"] == "Coach & pegawai"
