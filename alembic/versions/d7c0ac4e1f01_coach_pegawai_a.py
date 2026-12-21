@@ -5,8 +5,8 @@
 - coach_profiles.note: catatan per coach, sama seperti pegawai.
 - Data: label menu '/coaches' dari 'Manajemen coach' menjadi 'Coach & pegawai'.
 
-Revision ID: b4c5d6e7f8a9
-Revises: a3b4c5d6e7f8
+Revision ID: d7c0ac4e1f01
+Revises: c5d6e7f8a9b0
 Create Date: 2026-12-21
 """
 from collections.abc import Sequence
@@ -14,8 +14,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "b4c5d6e7f8a9"
-down_revision: str | None = "a3b4c5d6e7f8"
+revision: str = "d7c0ac4e1f01"
+down_revision: str | None = "c5d6e7f8a9b0"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
