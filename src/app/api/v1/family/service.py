@@ -1,0 +1,358 @@
+"""Profil anak, Tahap 1 (desain v6, papan 3.8 / 3.8b): service layer.
+
+Ownership goes through one helper, `_own_athlete`: an account only ever sees
+its own, already-sent athletes. Tahap 2 will swap this single helper for the
+father/mother family check — nothing else here should duplicate the check.
+"""
+import uuid
+from datetime import UTC, date, datetime
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.v1.registration.service import age_on, club_today
+from app.core.exceptions import AppException
+from app.models.family import (
+    MAX_CONTACTS_PER_ATHLETE,
+    AthleteContact,
+    AthleteInjury,
+    AthleteProfile,
+)
+from app.models.notification import Notification
+from app.models.rbac import Role, UserRole
+from app.models.registration import Athlete, RegistrantProfile, RegistrationConsent
+from app.models.user import User
+from app.schemas.family import (
+    SECTION_SCHEMAS,
+    AccountHolderOut,
+    AthleteDetailOut,
+    AthleteSummaryOut,
+    ConsentIn,
+    ConsentItem,
+    ConsentsOut,
+    ContactIn,
+    ContactOut,
+    DocumentOut,
+    GearOut,
+    GeneralOut,
+    HealthOut,
+    InjuryIn,
+    InjuryOut,
+    ProgramRef,
+    SchoolOut,
+)
+
+#: Tahap 1 static document list (contract §Backend GET /family/athletes/{id}).
+_DOCUMENTS = [
+    {"key": "birth_cert", "label": "Akta kelahiran", "status": "missing", "required": True},
+    {"key": "health_letter", "label": "Surat keterangan sehat", "status": "missing", "required": True},
+    {"key": "photo", "label": "Pas foto", "status": "missing", "required": False},
+]
+
+
+def _not_found() -> AppException:
+    return AppException("ATHLETE_NOT_FOUND", "Data anak tidak ditemukan", 404)
+
+
+async def _own_athlete(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> Athlete:
+    """The single ownership check (contract §Backend): the caller's own, non-draft athlete."""
+    athlete = await db.get(Athlete, athlete_id)
+    if athlete is None or athlete.account_id != user.id or athlete.status == "draft":
+        raise _not_found()
+    return athlete
+
+
+def initials(name: str) -> str:
+    words = name.split()
+    return "".join(w[0] for w in words[:2]).upper() or "?"
+
+
+def first_name(name: str) -> str:
+    return name.split()[0] if name.split() else name
+
+
+async def _get_or_create_profile(db: AsyncSession, athlete_id: uuid.UUID) -> AthleteProfile:
+    profile = await db.get(AthleteProfile, athlete_id)
+    if profile is None:
+        profile = AthleteProfile(athlete_id=athlete_id)
+        db.add(profile)
+        await db.flush()
+    return profile
+
+
+def _updated_by_role(updated_by: uuid.UUID | None, account_id: uuid.UUID) -> str | None:
+    if updated_by is None:
+        return None
+    return "parent" if updated_by == account_id else "admin"
+
+
+def _summary(a: Athlete, today: date) -> AthleteSummaryOut:
+    return AthleteSummaryOut(
+        id=a.id, is_self=a.is_self, name=a.name, first_name=first_name(a.name), initials=initials(a.name),
+        reg_no=a.reg_no, status=a.status, program=ProgramRef(id=a.program_id, name=a.program.name if a.program else ""),
+        submitted_at=a.submitted_at, age=age_on(a.birth_date, today),
+    )
+
+
+async def list_family_athletes(db: AsyncSession, user: User) -> list[AthleteSummaryOut]:
+    rows = (
+        await db.execute(
+            select(Athlete).where(Athlete.account_id == user.id, Athlete.status != "draft")
+            .order_by(Athlete.created_at, Athlete.name)
+        )
+    ).scalars().all()
+    today = club_today()
+    return [_summary(a, today) for a in rows]
+
+
+async def _consents_out(db: AsyncSession, athlete: Athlete) -> ConsentsOut:
+    """Riwayat per kind; nilai terbaru menang (contract §Backend Izin)."""
+    rows = (
+        await db.execute(
+            select(RegistrationConsent).where(RegistrationConsent.athlete_id == athlete.id)
+            .order_by(RegistrationConsent.given_at.desc())
+        )
+    ).scalars().all()
+    latest: dict[str, RegistrationConsent] = {}
+    for row in rows:
+        latest.setdefault(row.kind, row)  # first seen per kind = latest (already ordered desc)
+    items = {}
+    for kind in ("media", "internal", "external_race", "ai"):
+        row = latest.get(kind)
+        if row is not None:
+            items[kind] = ConsentItem(granted=row.granted, updated_at=row.given_at)
+        elif kind == "media":
+            items[kind] = ConsentItem(granted=athlete.media_consent, updated_at=None)
+        else:
+            items[kind] = ConsentItem(granted=False, updated_at=None)
+    return ConsentsOut(**items)
+
+
+async def get_athlete_detail(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> AthleteDetailOut:
+    athlete = await _own_athlete(db, user, athlete_id)
+    profile = await _get_or_create_profile(db, athlete_id)
+    account_profile = await db.get(RegistrantProfile, athlete.account_id)
+    account_user = await db.get(User, athlete.account_id)
+
+    contacts = (
+        await db.execute(
+            select(AthleteContact).where(AthleteContact.athlete_id == athlete_id)
+            .order_by(AthleteContact.emergency_order.is_(None), AthleteContact.created_at)
+        )
+    ).scalars().all()
+    injuries = (
+        await db.execute(
+            select(AthleteInjury).where(AthleteInjury.athlete_id == athlete_id)
+            .order_by(AthleteInjury.created_at.desc())
+        )
+    ).scalars().all()
+
+    today = club_today()
+    role = _updated_by_role
+    general = GeneralOut(
+        nickname=profile.nickname, birth_place=profile.birth_place, address=profile.address,
+        dominant_hand=profile.dominant_hand, updated_at=profile.general_updated_at,
+        updated_by_role=role(profile.general_updated_by, athlete.account_id),
+    )
+    school = None
+    if not athlete.is_self:
+        school = SchoolOut(
+            school_name=profile.school_name, school_grade=profile.school_grade,
+            school_pickup=profile.school_pickup, school_note=profile.school_note,
+            updated_at=profile.school_updated_at,
+            updated_by_role=role(profile.school_updated_by, athlete.account_id),
+        )
+    health = HealthOut(
+        blood_type=profile.blood_type, medication_carried=profile.medication_carried,
+        routine_medication=profile.routine_medication, doctor=profile.doctor, insurance=profile.insurance,
+        coach_message=profile.coach_message, allergy=athlete.allergy, health_condition=athlete.health_condition,
+        height_cm=None, weight_kg=None, updated_at=profile.health_updated_at,
+        updated_by_role=role(profile.health_updated_by, athlete.account_id),
+    )
+    gear = GearOut(
+        shoe=profile.shoe, helmet=profile.helmet, protector=profile.protector, jersey=profile.jersey,
+        registration_gear=athlete.gear, updated_at=profile.gear_updated_at,
+        updated_by_role=role(profile.gear_updated_by, athlete.account_id),
+    )
+
+    return AthleteDetailOut(
+        **_summary(athlete, today).model_dump(),
+        sex=athlete.sex, birth_date=athlete.birth_date,
+        general=general, school=school, health=health, gear=gear,
+        account_holder=AccountHolderOut(
+            name=account_user.name if account_user else "",
+            relation=account_profile.relation if account_profile else None,
+            phone=account_profile.phone if account_profile else "",
+            email=account_user.email if account_user else "",
+        ),
+        contacts=[
+            ContactOut(
+                id=c.id, name=c.name, relation=c.relation, phone=c.phone, can_pickup=c.can_pickup,
+                emergency_order=c.emergency_order, note=c.note, created_at=c.created_at, updated_at=c.updated_at,
+            )
+            for c in contacts
+        ],
+        injuries=[
+            InjuryOut(
+                id=i.id, occurred_on=i.occurred_on, what=i.what, care=i.care, source=i.source, status=i.status,
+                created_at=i.created_at,
+            )
+            for i in injuries
+        ],
+        consents=await _consents_out(db, athlete),
+        documents=[DocumentOut(**d) for d in _DOCUMENTS],
+    )
+
+
+# ── Sections ─────────────────────────────────────────────────────────────────
+
+_SECTION_FIELDS = {
+    "general": ("nickname", "birth_place", "address", "dominant_hand"),
+    "school": ("school_name", "school_grade", "school_pickup", "school_note"),
+    "health": ("blood_type", "medication_carried", "routine_medication", "doctor", "insurance", "coach_message"),
+    "gear": ("shoe", "helmet", "protector", "jersey"),
+}
+
+
+async def update_section(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, section: str, raw_body: dict,
+) -> tuple[AthleteDetailOut, list[str]]:
+    if section not in SECTION_SCHEMAS:
+        raise AppException("SECTION_INVALID", "Bagian tidak dikenali.", 404)
+    athlete = await _own_athlete(db, user, athlete_id)
+    if section == "school" and athlete.is_self:
+        raise _not_found()
+
+    try:
+        body = SECTION_SCHEMAS[section](**raw_body)
+    except Exception as err:  # pydantic.ValidationError
+        raise AppException("VALIDATION_ERROR", "Periksa kembali data yang diisi.", 422) from err
+
+    profile = await _get_or_create_profile(db, athlete_id)
+    now = datetime.now(UTC).replace(tzinfo=None)
+    changed: list[str] = []
+    for field in _SECTION_FIELDS[section]:
+        setattr(profile, field, getattr(body, field))
+        changed.append(field)
+    setattr(profile, f"{section}_updated_at", now)
+    setattr(profile, f"{section}_updated_by", user.id)
+    if section == "health":
+        athlete.allergy = body.allergy
+        athlete.health_condition = body.health_condition
+        changed += ["allergy", "health_condition"]
+
+    await db.commit()
+    return await get_athlete_detail(db, user, athlete_id), changed
+
+
+# ── Contacts ─────────────────────────────────────────────────────────────────
+
+async def _check_order_conflict(
+    db: AsyncSession, athlete_id: uuid.UUID, order: int | None, exclude_id: uuid.UUID | None = None,
+) -> None:
+    if order is None:
+        return
+    stmt = select(AthleteContact.id).where(
+        AthleteContact.athlete_id == athlete_id, AthleteContact.emergency_order == order,
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(AthleteContact.id != exclude_id)
+    if (await db.execute(stmt)).first() is not None:
+        raise AppException("CONTACT_ORDER_TAKEN", "Urutan kontak darurat ini sudah dipakai.", 409)
+
+
+async def add_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, body: ContactIn) -> AthleteContact:
+    athlete = await _own_athlete(db, user, athlete_id)
+    count = (
+        await db.execute(select(AthleteContact.id).where(AthleteContact.athlete_id == athlete.id))
+    ).all()
+    if len(count) >= MAX_CONTACTS_PER_ATHLETE:
+        raise AppException("CONTACT_LIMIT", f"Maksimal {MAX_CONTACTS_PER_ATHLETE} kontak per anak.", 422)
+    await _check_order_conflict(db, athlete.id, body.emergency_order)
+    contact = AthleteContact(
+        id=uuid.uuid4(), athlete_id=athlete.id, name=body.name, relation=body.relation, phone=body.phone,
+        can_pickup=body.can_pickup, emergency_order=body.emergency_order, note=body.note,
+    )
+    db.add(contact)
+    await db.commit()
+    await db.refresh(contact)
+    return contact
+
+
+async def _own_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID) -> AthleteContact:
+    await _own_athlete(db, user, athlete_id)
+    contact = await db.get(AthleteContact, contact_id)
+    if contact is None or contact.athlete_id != athlete_id:
+        raise AppException("CONTACT_NOT_FOUND", "Kontak tidak ditemukan.", 404)
+    return contact
+
+
+async def update_contact(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID, body: ContactIn,
+) -> AthleteContact:
+    contact = await _own_contact(db, user, athlete_id, contact_id)
+    await _check_order_conflict(db, athlete_id, body.emergency_order, exclude_id=contact.id)
+    contact.name, contact.relation, contact.phone = body.name, body.relation, body.phone
+    contact.can_pickup, contact.emergency_order, contact.note = body.can_pickup, body.emergency_order, body.note
+    await db.commit()
+    await db.refresh(contact)
+    return contact
+
+
+async def delete_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID) -> None:
+    contact = await _own_contact(db, user, athlete_id, contact_id)
+    await db.delete(contact)
+    await db.commit()
+
+
+# ── Injuries ─────────────────────────────────────────────────────────────────
+
+async def _notify_head_coaches(db: AsyncSession, athlete_name: str) -> None:
+    rows = (
+        await db.execute(
+            select(User)
+            .join(UserRole, UserRole.user_id == User.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(Role.name == "Head Coach", User.status == "active", User.deleted_at.is_(None))
+        )
+    ).scalars().all()
+    for hc in rows:
+        db.add(Notification(
+            id=uuid.uuid4(), user_id=hc.id, title=f"Laporan cedera: {athlete_name}",
+            message="Ada laporan cedera baru dari orang tua. Buka Profil anak untuk detail.",
+            type="info", link=None,
+        ))
+
+
+async def add_injury(db: AsyncSession, user: User, athlete_id: uuid.UUID, body: InjuryIn) -> AthleteInjury:
+    athlete = await _own_athlete(db, user, athlete_id)
+    today = club_today()
+    if body.occurred_on > today:
+        raise AppException("INJURY_DATE_FUTURE", "Tanggal cedera tidak boleh di masa depan.", 422)
+    if body.occurred_on < athlete.birth_date:
+        raise AppException("INJURY_DATE_BEFORE_BIRTH", "Tanggal cedera sebelum tanggal lahir.", 422)
+    injury = AthleteInjury(
+        id=uuid.uuid4(), athlete_id=athlete.id, occurred_on=body.occurred_on, what=body.what, care=body.care,
+        source="parent", status="waiting", reported_by=user.id,
+    )
+    db.add(injury)
+    await _notify_head_coaches(db, athlete.name)
+    await db.commit()
+    await db.refresh(injury)
+    return injury
+
+
+# ── Consents ─────────────────────────────────────────────────────────────────
+
+async def set_consent(db: AsyncSession, user: User, athlete_id: uuid.UUID, body: ConsentIn) -> None:
+    from app.core.config import settings
+
+    athlete = await _own_athlete(db, user, athlete_id)
+    now = datetime.now(UTC).replace(tzinfo=None)
+    db.add(RegistrationConsent(
+        id=uuid.uuid4(), athlete_id=athlete.id, kind=body.kind, granted=body.granted,
+        terms_version=settings.REGISTRATION_TERMS_VERSION, given_by=user.id, given_at=now,
+    ))
+    if body.kind == "media":
+        athlete.media_consent = body.granted
+    await db.commit()

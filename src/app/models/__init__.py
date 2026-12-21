@@ -9,6 +9,7 @@ from app.models.curriculum import (
     MaterialDiscipline,
     MaterialPrerequisite,
 )
+from app.models.family import AthleteContact, AthleteInjury, AthleteProfile
 from app.models.menu import Menu, MenuRole
 from app.models.notification import Notification
 from app.models.plan import PlanItem, PlanSession, PlanSessionCoach, TrainingPlan
@@ -71,4 +72,7 @@ __all__ = [
     "Athlete",
     "RegistrationConsent",
     "TrialSession",
+    "AthleteProfile",
+    "AthleteContact",
+    "AthleteInjury",
 ]
