@@ -131,14 +131,27 @@ def _summary(a: Athlete, today: date) -> AthleteSummaryOut:
     )
 
 
+async def _family_athletes_ordered(db: AsyncSession, root: uuid.UUID) -> list[Athlete]:
+    """The family's sent athletes, in the one order every child-name listing uses.
+
+    GET /family/athletes (`list_family_athletes`) orders by `created_at,
+    name` — this is that same query, factored out so the invitation email,
+    the public lookup, and the "undangan diterima" notification can never
+    drift into their own order again (they each used to run their own copy).
+    """
+    return list(
+        (
+            await db.execute(
+                select(Athlete).where(Athlete.account_id == root, Athlete.status != "draft")
+                .order_by(Athlete.created_at, Athlete.name)
+            )
+        ).scalars().all()
+    )
+
+
 async def list_family_athletes(db: AsyncSession, user: User) -> list[AthleteSummaryOut]:
     root = await family_root_id(db, user.id)
-    rows = (
-        await db.execute(
-            select(Athlete).where(Athlete.account_id == root, Athlete.status != "draft")
-            .order_by(Athlete.created_at, Athlete.name)
-        )
-    ).scalars().all()
+    rows = await _family_athletes_ordered(db, root)
     today = club_today()
     return [_summary(a, today) for a in rows]
 
@@ -503,12 +516,7 @@ async def _linked_profiles(db: AsyncSession, root: uuid.UUID) -> list[Registrant
 
 async def family_children_first_names(db: AsyncSession, root: uuid.UUID) -> list[str]:
     """First names of the family's sent athletes, for the invitation email."""
-    rows = (
-        await db.execute(
-            select(Athlete).where(Athlete.account_id == root, Athlete.status != "draft")
-            .order_by(Athlete.created_at, Athlete.name)
-        )
-    ).scalars().all()
+    rows = await _family_athletes_ordered(db, root)
     return [first_name(a.name) for a in rows]
 
 
@@ -661,12 +669,7 @@ async def lookup_invitation(db: AsyncSession, token: str) -> InvitationLookupOut
     owner_user = await db.get(User, inv.owner_id)
     owner_profile = await db.get(RegistrantProfile, inv.owner_id)
     inviter = await db.get(User, inv.invited_by) if inv.invited_by else None
-    children = (
-        await db.execute(
-            select(Athlete).where(Athlete.account_id == inv.owner_id, Athlete.status != "draft")
-            .order_by(Athlete.created_at, Athlete.name)
-        )
-    ).scalars().all()
+    children = await _family_athletes_ordered(db, inv.owner_id)
     child_items = [
         InvitationChildBrief(first_name=first_name(a.name), initials=initials(a.name), meta=a.program.name if a.program else "")
         for a in children
@@ -699,9 +702,7 @@ async def _lock_valid_invitation(db: AsyncSession, token: str) -> FamilyInvitati
 async def _notify_inviter_accepted(db: AsyncSession, inv: FamilyInvitation, new_user: User) -> None:
     if inv.invited_by is None:
         return
-    children = (
-        await db.execute(select(Athlete).where(Athlete.account_id == inv.owner_id, Athlete.status != "draft"))
-    ).scalars().all()
+    children = await _family_athletes_ordered(db, inv.owner_id)
     names = " & ".join(first_name(a.name) for a in children) if children else "anak Anda"
     db.add(Notification(
         id=uuid.uuid4(), user_id=inv.invited_by, title="Undangan diterima",

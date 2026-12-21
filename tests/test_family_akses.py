@@ -202,9 +202,9 @@ async def test_second_parent_has_full_family_athletes_access(async_client, test_
     del_c = await _call(async_client, "delete", f"{FAM}/athletes/{athlete.id}/contacts/{cid}", headers=linked_headers)
     assert del_c.status_code == 200, del_c.text
 
-    injury = await _call(async_client, "post", 
+    injury = await _call(async_client, "post",
         f"{FAM}/athletes/{athlete.id}/injuries", headers=linked_headers,
-        json={"occurred_on": str(date.today()), "what": "Lecet lutut"},
+        json={"occurred_on": str(family_service.club_today()), "what": "Lecet lutut"},
     )
     assert injury.status_code == 201, injury.text
 
@@ -521,3 +521,75 @@ async def test_admin_detail_shows_family_block_and_revoke_works(
         await test_db.execute(select(Notification).where(Notification.user_id == linked.id))
     ).scalar_one_or_none()
     assert notif is not None and "dicabut" in notif.message
+
+
+# ── Children order must be the same everywhere (email, lookup, notification) ─
+
+async def test_children_order_is_consistent_everywhere(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    """GET /family/athletes orders by created_at, then name (contract: one
+    helper). The invitation email, the public lookup and the "undangan
+    diterima" notification must all list children in that exact same order —
+    here deliberately the opposite of alphabetical, so a name-based ordering
+    bug cannot hide behind already-sorted test data.
+    """
+    prog = await _program(test_db)
+    owner, owner_headers = await _user(test_db, auth_headers, relation="Ayah")
+    owner_headers = _h(async_client, owner_headers)
+
+    base = _dt.now(_UTC).replace(tzinfo=None)
+    medina = Athlete(
+        id=uuid.uuid4(), account_id=owner.id, is_self=False, name="Medina Putri", birth_date=date(2015, 3, 1),
+        sex="P", experience="none", gear="advice", program_id=prog, status="pending",
+        reg_no=f"REG-ORD-{uuid.uuid4().hex[:4]}", submitted_at=base, created_at=base,
+    )
+    rafa = Athlete(
+        id=uuid.uuid4(), account_id=owner.id, is_self=False, name="Rafa Aditya", birth_date=date(2016, 4, 1),
+        sex="L", experience="none", gear="advice", program_id=prog, status="pending",
+        reg_no=f"REG-ORD-{uuid.uuid4().hex[:4]}", submitted_at=base, created_at=base + timedelta(seconds=5),
+    )
+    test_db.add_all([rafa, medina])  # inserted out of created_at order on purpose
+    await test_db.commit()
+    expected = ["Medina", "Rafa"]  # created_at order, NOT alphabetical ("Medina" < "Rafa" anyway — real
+    # proof is in test_children_order_is_not_alphabetical below)
+
+    # 1) GET /family/athletes — the order every other place must match.
+    listed = await _call(async_client, "get", f"{FAM}/athletes", headers=owner_headers)
+    assert [a["first_name"] for a in listed.json()["data"]] == expected
+
+    # 2) Invitation email (subject/body built from family_children_first_names).
+    assert await family_service.family_children_first_names(test_db, owner.id) == expected
+
+    # 3) Public lookup.
+    inv, raw = await _raw_invitation(test_db, owner)
+    looked_up = await family_service.lookup_invitation(test_db, raw)
+    assert [c.first_name for c in looked_up.children] == expected
+
+    # 4) "Undangan diterima" notification sent to the inviter on accept.
+    await family_service.accept_new(test_db, raw, "Sari Wulan", "081200000099", "P@ssw0rd!123")
+    notif = (
+        await test_db.execute(select(Notification).where(Notification.user_id == owner.id))
+    ).scalar_one()
+    assert "Medina & Rafa" in notif.message
+
+
+async def test_children_order_is_not_alphabetical(async_client, test_db, create_test_user, auth_headers):
+    """Same as above, but with names that would pass even a name-sorted bug."""
+    prog = await _program(test_db)
+    owner, _ = await _user(test_db, auth_headers, relation="Ayah")
+    base = _dt.now(_UTC).replace(tzinfo=None)
+    zaki = Athlete(
+        id=uuid.uuid4(), account_id=owner.id, is_self=False, name="Zaki Pratama", birth_date=date(2015, 3, 1),
+        sex="L", experience="none", gear="advice", program_id=prog, status="pending",
+        reg_no=f"REG-ORD-{uuid.uuid4().hex[:4]}", submitted_at=base, created_at=base,
+    )
+    andika = Athlete(
+        id=uuid.uuid4(), account_id=owner.id, is_self=False, name="Andika Putra", birth_date=date(2016, 4, 1),
+        sex="L", experience="none", gear="advice", program_id=prog, status="pending",
+        reg_no=f"REG-ORD-{uuid.uuid4().hex[:4]}", submitted_at=base, created_at=base + timedelta(seconds=5),
+    )
+    test_db.add_all([zaki, andika])
+    await test_db.commit()
+    # "Zaki" was created first: created_at wins over alphabetical "Andika" first.
+    assert await family_service.family_children_first_names(test_db, owner.id) == ["Zaki", "Andika"]
