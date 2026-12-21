@@ -5,7 +5,7 @@ family_invitations table. No data migration: there is no "Wali" data in dev
 (contract §Aturan) — only the schema/validation change needs to ship.
 
 Revision ID: d1e2f3a4b5c6
-Revises: c5d6e7f8a9b0
+Revises: d7c0ac4e1f01
 Create Date: 2026-12-21
 """
 from collections.abc import Sequence
@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "d1e2f3a4b5c6"
-down_revision: str | None = "c5d6e7f8a9b0"
+down_revision: str | None = "d7c0ac4e1f01"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
