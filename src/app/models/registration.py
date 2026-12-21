@@ -37,7 +37,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base, TimestampMixin
 
 ACCOUNT_KINDS = ("parent", "self")
-RELATIONS = ("Ayah", "Ibu", "Wali")
+#: Keluarga & akses (Tahap 2, desain v6): "Wali" dihapus — hanya Ayah/Ibu.
+RELATIONS = ("Ayah", "Ibu")
 SEXES = ("L", "P")
 EXPERIENCE = ("none", "self_taught", "club")
 GEAR = ("complete", "skates_only", "advice")
@@ -117,14 +118,31 @@ class RegistrantProfile(Base, TimestampMixin):
     """What a self-registered account adds to a user: who they are to the club."""
 
     __tablename__ = "registrant_profiles"
+    __table_args__ = (
+        # A family's second linked parent points here at most once (Keluarga &
+        # akses, Tahap 2 §Model data): the owner account's own row is NULL.
+        Index(
+            "uq_registrant_profiles_family_owner", "family_owner_id",
+            unique=True,
+            postgresql_where=text("family_owner_id IS NOT NULL"),
+            sqlite_where=text("family_owner_id IS NOT NULL"),
+        ),
+    )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
     kind: Mapped[str] = mapped_column(String(10), nullable=False)
     phone: Mapped[str] = mapped_column(String(20), nullable=False)
-    # Ayah / Ibu / Wali for a parent account; empty for an adult athlete.
+    # Ayah / Ibu for a parent account; empty for an adult athlete.
     relation: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    # NULL for the family's owner account; the second linked parent points at
+    # the owner (Keluarga & akses, Tahap 2 §Model data). SET NULL: an admin
+    # revoking access, or the owner account being removed, must not delete
+    # the linked account itself.
+    family_owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
 
 
 class Athlete(Base, TimestampMixin):

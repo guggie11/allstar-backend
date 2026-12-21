@@ -11,11 +11,13 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     SmallInteger,
     String,
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -29,6 +31,9 @@ INJURY_SOURCES = ("parent", "coach")
 INJURY_STATUSES = ("waiting", "recovering", "recovered")
 #: Contacts a parent can hold per athlete (contract §Backend).
 MAX_CONTACTS_PER_ATHLETE = 6
+#: Keluarga & akses, Tahap 2 (desain v6): the only two relations an invitation can carry.
+INVITATION_RELATIONS = ("Ayah", "Ibu")
+INVITATION_STATUSES = ("pending", "accepted", "cancelled")
 
 
 class AthleteProfile(Base):
@@ -131,4 +136,41 @@ class AthleteInjury(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), default=lambda: datetime.now(UTC).replace(tzinfo=None), server_default="now()",
         nullable=False,
+    )
+
+
+class FamilyInvitation(Base, TimestampMixin):
+    """Undangan ayah/ibu kedua untuk ikut memantau anak (Keluarga & akses, Tahap 2).
+
+    `owner_id` is always the family root (contract §Model data) — the account
+    an invitation belongs to never changes once sent, even though both the
+    owner and an already-linked parent may manage it.
+    """
+
+    __tablename__ = "family_invitations"
+    __table_args__ = (
+        # Only one invitation may be in flight per family at a time.
+        Index(
+            "uq_family_invitations_pending_owner", "owner_id",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # SET NULL: the admin/parent who sent it may later be removed without erasing the invitation.
+    invited_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    email: Mapped[str] = mapped_column(String(150), nullable=False)
+    relation: Mapped[str] = mapped_column(String(10), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(10), default="pending", server_default="pending", nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)
+    accepted_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

@@ -6,23 +6,34 @@ permission — ownership is decided by `service._own_athlete`.
 """
 import uuid
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db
+from app.api.v1.auth import email as email_service
+from app.api.v1.auth.oauth import _issue_tokens
+from app.api.v1.auth.router import limiter  # one limiter: tests switch it off in one place
 from app.api.v1.family import service
-from app.api.v1.registration.router import _me
+from app.api.v1.registration.router import _me, _set_session
+from app.api.v1.registration.service import family_root_id
 from app.core.audit import audit_after_commit
 from app.models.user import User
+from app.schemas.auth import TokenResponse, UserBriefResponse
 from app.schemas.common import SuccessResponse
 from app.schemas.family import (
+    AcceptLoginIn,
+    AcceptNewIn,
     AthleteDetailOut,
     AthleteSummaryOut,
     ConsentIn,
     ContactIn,
     ContactOut,
+    FamilyMembersOut,
     InjuryIn,
     InjuryOut,
+    InvitationCreateIn,
+    InvitationCreateOut,
+    InvitationLookupOut,
 )
 
 router = APIRouter(prefix="/family", tags=["family"])
@@ -124,3 +135,107 @@ async def set_consent(
     await service.set_consent(db, user, athlete_id, body)
     await _audit(db, request, user, "set_consent", athlete_id, {"kind": body.kind, "granted": body.granted})
     return SuccessResponse(data=None, message="Izin disimpan")
+
+
+# ── Keluarga & akses, Tahap 2: anggota & undangan (papan 3.8/3.8b) ──────────
+
+@router.get("/members", response_model=SuccessResponse[FamilyMembersOut])
+async def members(user: User = Depends(_me), db: AsyncSession = Depends(get_db)):
+    return SuccessResponse(data=await service.get_members(db, user), message="OK")
+
+
+@router.post("/invitations", response_model=SuccessResponse[InvitationCreateOut], status_code=201)
+async def create_invitation(
+    body: InvitationCreateIn, request: Request, user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    inv, raw_token = await service.create_invitation(db, user, body.email)
+    await _audit(db, request, user, "invite", inv.id, {"relation": inv.relation})
+    root = await family_root_id(db, user.id)
+    email_sent = True
+    try:
+        names = await service.family_children_first_names(db, root)
+        await email_service.send_family_invitation_email(inv.email, raw_token, user.name, names)
+    except Exception:  # noqa: BLE001
+        email_sent = False
+    return SuccessResponse(
+        data=InvitationCreateOut(
+            id=inv.id, email=inv.email, relation=inv.relation, status="pending",
+            expires_at=inv.expires_at, invited_by_name=user.name, email_sent=email_sent,
+        ),
+        message="Undangan dikirim" if email_sent else "Undangan dibuat, tapi email belum terkirim",
+    )
+
+
+@router.post("/invitations/{invitation_id}/resend", response_model=SuccessResponse[InvitationCreateOut])
+async def resend_invitation(
+    invitation_id: uuid.UUID, request: Request, user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    inv, raw_token = await service.resend_invitation(db, user, invitation_id)
+    await _audit(db, request, user, "resend_invite", inv.id, {"relation": inv.relation})
+    root = await family_root_id(db, user.id)
+    email_sent = True
+    try:
+        names = await service.family_children_first_names(db, root)
+        await email_service.send_family_invitation_email(inv.email, raw_token, user.name, names)
+    except Exception:  # noqa: BLE001
+        email_sent = False
+    return SuccessResponse(
+        data=InvitationCreateOut(
+            id=inv.id, email=inv.email, relation=inv.relation, status="pending",
+            expires_at=inv.expires_at, invited_by_name=user.name, email_sent=email_sent,
+        ),
+        message="Undangan dikirim ulang" if email_sent else "Undangan diperbarui, tapi email belum terkirim",
+    )
+
+
+@router.delete("/invitations/{invitation_id}", response_model=SuccessResponse[None])
+async def cancel_invitation(
+    invitation_id: uuid.UUID, request: Request, user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    await service.cancel_invitation(db, user, invitation_id)
+    await _audit(db, request, user, "cancel_invite", invitation_id, {})
+    return SuccessResponse(data=None, message="Undangan dibatalkan")
+
+
+# ── Publik: terima undangan (desain v6, papan 2.3) ──────────────────────────
+
+@router.get("/invitations/lookup", response_model=SuccessResponse[InvitationLookupOut])
+@limiter.limit("30/minute")
+async def lookup_invitation(request: Request, token: str, db: AsyncSession = Depends(get_db)):
+    return SuccessResponse(data=await service.lookup_invitation(db, token), message="OK")
+
+
+def _accept_response(user: User, access_token: str, raw_refresh: str, response: Response) -> SuccessResponse:
+    _set_session(response, raw_refresh)
+    return SuccessResponse(
+        data=TokenResponse(access_token=access_token, user=UserBriefResponse.model_validate(user)),
+        message="Undangan diterima",
+    )
+
+
+@router.post("/invitations/accept/new", response_model=SuccessResponse[TokenResponse], status_code=201)
+@limiter.limit("5/hour")
+async def accept_new(
+    request: Request, response: Response, body: AcceptNewIn, db: AsyncSession = Depends(get_db),
+):
+    user = await service.accept_new(db, body.token, body.name, body.phone, body.password)
+    access_token, raw_refresh = await _issue_tokens(db, user)
+    await audit_after_commit(
+        db, action="accept_invite", module="family", user_id=user.id, entity_id=str(user.id),
+        new_value={}, request=request, refresh=(user,),
+    )
+    return _accept_response(user, access_token, raw_refresh, response)
+
+
+@router.post("/invitations/accept/login", response_model=SuccessResponse[TokenResponse])
+@limiter.limit("10/minute")
+async def accept_login(
+    request: Request, response: Response, body: AcceptLoginIn, db: AsyncSession = Depends(get_db),
+):
+    user = await service.accept_login(db, body.token, body.email, body.password)
+    access_token, raw_refresh = await _issue_tokens(db, user)
+    await audit_after_commit(
+        db, action="accept_invite", module="family", user_id=user.id, entity_id=str(user.id),
+        new_value={}, request=request, refresh=(user,),
+    )
+    return _accept_response(user, access_token, raw_refresh, response)

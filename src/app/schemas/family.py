@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.common import UTCDateTime
-from app.schemas.registration import normalize_phone
+from app.schemas.registration import full_name, normalize_phone
 
 ConsentKind = Literal["media", "internal", "external_race", "ai"]
 UpdatedByRole = Literal["parent", "admin"] | None
@@ -247,3 +247,106 @@ class AthleteDetailOut(AthleteSummaryOut):
     injuries: list[InjuryOut]
     consents: ConsentsOut
     documents: list[DocumentOut]
+
+
+# ── Keluarga & akses, Tahap 2 (desain v6, papan 3.8/3.8b, 2.3) ──────────────
+
+RelationLit = Literal["Ayah", "Ibu"]
+
+
+class FamilyMemberOut(BaseModel):
+    user_id: uuid.UUID
+    name: str
+    relation: RelationLit | None
+    email: str
+    phone: str
+    is_owner: bool
+    is_me: bool
+
+
+class FamilyInvitationOut(BaseModel):
+    id: uuid.UUID
+    email: str
+    relation: RelationLit
+    status: Literal["pending"]
+    expires_at: UTCDateTime
+    invited_by_name: str
+
+
+class FamilyMembersOut(BaseModel):
+    members: list[FamilyMemberOut]
+    invitation: FamilyInvitationOut | None
+    can_invite: bool
+    invite_relation: RelationLit | None
+    needs_relation: bool
+
+
+class InvitationCreateIn(BaseModel):
+    email: str
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _email(cls, v: str) -> str:
+        return (v or "").strip().lower()
+
+
+class InvitationCreateOut(FamilyInvitationOut):
+    email_sent: bool
+
+
+class InvitationChildBrief(BaseModel):
+    first_name: str
+    initials: str
+    meta: str
+
+
+class InvitationLookupOut(BaseModel):
+    status: Literal["valid", "used", "invalid"]
+    inviter_name: str | None = None
+    inviter_relation: RelationLit | None = None
+    relation: RelationLit | None = None
+    email: str | None = None
+    children: list[InvitationChildBrief] = []
+
+
+class AcceptNewIn(BaseModel):
+    """Buat akun lewat undangan (contract §API accept/new)."""
+
+    token: str
+    name: str
+    phone: str
+    password: str
+    terms: Literal[True]
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        return full_name(v)
+
+    @field_validator("phone")
+    @classmethod
+    def _phone(cls, v: str) -> str:
+        return normalize_phone(v)
+
+    @field_validator("password")
+    @classmethod
+    def _password(cls, v: str) -> str:
+        if len(v) < 8:
+            raise ValueError("Password minimal 8 karakter")
+        if not any(c.isupper() for c in v):
+            raise ValueError("Password harus mengandung huruf besar")
+        if not any(c.islower() for c in v):
+            raise ValueError("Password harus mengandung huruf kecil")
+        if not any(c.isdigit() for c in v):
+            raise ValueError("Password harus mengandung angka")
+        if not any(c in "!@#$%^&*()_+-=[]{}|;':\",./<>?" for c in v):
+            raise ValueError("Password harus mengandung simbol")
+        return v
+
+
+class AcceptLoginIn(BaseModel):
+    """Masuk dengan akun yang sudah ada lalu tertaut (contract §API accept/login)."""
+
+    token: str
+    email: str
+    password: str

@@ -198,3 +198,24 @@ async def send_registration_declined_email(detail) -> None:
         "Buka akun pendaftaran", f"{settings.FRONTEND_URL}/daftar",
         f"Kalau ada yang ingin didiskusikan, hubungi kami lewat WhatsApp {_WHATSAPP}.",
     ))
+
+
+async def send_family_invitation_email(
+    to_email: str, token: str, inviter_name: str, children_names: list[str]
+) -> None:
+    """Undangan ayah/ibu kedua (Keluarga & akses, Tahap 2, papan 2.3)."""
+    link = f"{settings.FRONTEND_URL}/terima-undangan?token={token}"
+    if len(children_names) <= 1:
+        who = children_names[0] if children_names else "anak Anda"
+    else:
+        who = ", ".join(children_names[:-1]) + " & " + children_names[-1]
+    await deliver(build_message(
+        to_email,
+        f"{inviter_name} mengundang Anda memantau {who}",
+        "Anda diundang bergabung",
+        [f"{inviter_name} mengundang Anda ikut memantau {who} di aplikasi Klub ALLSTAR Inline Skate.",
+         "Klik tombol di bawah untuk membuat akun atau masuk dengan akun yang sudah ada.",
+         f"Tidak mengenal {inviter_name}? Abaikan email ini."],
+        "Terima undangan", link,
+        "Tautan berlaku 7 hari.",
+    ))

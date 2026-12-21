@@ -136,6 +136,19 @@ async def detail(athlete_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: d
     return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="OK")
 
 
+@router.delete("/families/{owner_id}/members/{user_id}", response_model=SuccessResponse[None])
+async def revoke_family_member(
+    owner_id: uuid.UUID, user_id: uuid.UUID, request: Request,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(REVIEW),
+):
+    relation = await service.revoke_family_member(db, owner_id, user_id)
+    await _audit(
+        db, request, user, "revoke_family_member", user_id,
+        new_value={"relation": relation, "owner_id": str(owner_id)},
+    )
+    return SuccessResponse(data=None, message="Akses dicabut")
+
+
 @router.put("/{athlete_id}/checks", response_model=SuccessResponse[AdminRegistrationDetail])
 async def update_checks(
     athlete_id: uuid.UUID,
