@@ -28,11 +28,11 @@ from app.schemas.family import (
 router = APIRouter(prefix="/family", tags=["family"])
 
 
-async def _audit(db, request, user, action, entity_id, fields):
+async def _audit(db, request, user, action, entity_id, new_value):
     """Audit a family write: field names only — never health/address/phone values."""
     await audit_after_commit(
         db, action=action, module="family", user_id=user.id, entity_id=str(entity_id),
-        new_value={"fields": fields}, request=request,
+        new_value=new_value, request=request,
     )
 
 
@@ -52,7 +52,7 @@ async def update_section(
     user: User = Depends(_me), db: AsyncSession = Depends(get_db),
 ):
     data, changed = await service.update_section(db, user, athlete_id, section, body)
-    await _audit(db, request, user, "update_section", athlete_id, [section] + changed)
+    await _audit(db, request, user, "update_section", athlete_id, {"section": section, "fields": changed})
     return SuccessResponse(data=data, message="Data disimpan")
 
 
@@ -62,7 +62,7 @@ async def add_contact(
     user: User = Depends(_me), db: AsyncSession = Depends(get_db),
 ):
     contact = await service.add_contact(db, user, athlete_id, body)
-    await _audit(db, request, user, "create_contact", contact.id, list(ContactIn.model_fields.keys()))
+    await _audit(db, request, user, "create_contact", contact.id, {"fields": list(ContactIn.model_fields.keys())})
     return SuccessResponse(
         data=ContactOut(
             id=contact.id, name=contact.name, relation=contact.relation, phone=contact.phone,
@@ -79,7 +79,7 @@ async def update_contact(
     user: User = Depends(_me), db: AsyncSession = Depends(get_db),
 ):
     contact = await service.update_contact(db, user, athlete_id, contact_id, body)
-    await _audit(db, request, user, "update_contact", contact.id, list(ContactIn.model_fields.keys()))
+    await _audit(db, request, user, "update_contact", contact.id, {"fields": list(ContactIn.model_fields.keys())})
     return SuccessResponse(
         data=ContactOut(
             id=contact.id, name=contact.name, relation=contact.relation, phone=contact.phone,
@@ -96,7 +96,7 @@ async def delete_contact(
     user: User = Depends(_me), db: AsyncSession = Depends(get_db),
 ):
     await service.delete_contact(db, user, athlete_id, contact_id)
-    await _audit(db, request, user, "delete_contact", contact_id, [])
+    await _audit(db, request, user, "delete_contact", contact_id, {"fields": []})
     return SuccessResponse(data=None, message="Kontak dihapus")
 
 
@@ -106,7 +106,7 @@ async def report_injury(
     user: User = Depends(_me), db: AsyncSession = Depends(get_db),
 ):
     injury = await service.add_injury(db, user, athlete_id, body)
-    await _audit(db, request, user, "report_injury", injury.id, list(InjuryIn.model_fields.keys()))
+    await _audit(db, request, user, "report_injury", injury.id, {"fields": list(InjuryIn.model_fields.keys())})
     return SuccessResponse(
         data=InjuryOut(
             id=injury.id, occurred_on=injury.occurred_on, what=injury.what, care=injury.care,
@@ -122,5 +122,5 @@ async def set_consent(
     user: User = Depends(_me), db: AsyncSession = Depends(get_db),
 ):
     await service.set_consent(db, user, athlete_id, body)
-    await _audit(db, request, user, "set_consent", athlete_id, ["kind"])
+    await _audit(db, request, user, "set_consent", athlete_id, {"kind": body.kind, "granted": body.granted})
     return SuccessResponse(data=None, message="Izin disimpan")

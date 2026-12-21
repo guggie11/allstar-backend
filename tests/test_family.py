@@ -5,6 +5,7 @@ from datetime import date, timedelta
 import pytest
 from sqlalchemy import delete, select
 
+from app.api.v1.family import service as family_service
 from app.api.v1.registration.service import club_today
 from app.core.seed import seed_roles
 from app.models.audit import AuditLog
@@ -216,11 +217,96 @@ async def test_audit_for_a_section_write_names_fields_not_values(
         )
     ).scalars().first()
     assert entry is not None
-    assert "address" in entry.new_value["fields"]
+    # Only the field that actually changed, no section name among them.
+    assert entry.new_value == {"section": "general", "fields": ["address"]}
     assert "Jl. Rahasia No. 7" not in str(entry.new_value)
 
 
+async def test_audit_only_lists_fields_whose_value_actually_changed(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    prog = await _program(test_db)
+    user, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    first = await async_client.put(
+        f"{API}/athletes/{athlete.id}/sections/general", headers=headers, json={"address": "Jl. Mawar 1"},
+    )
+    assert first.status_code == 200, first.text
+    # Re-sending the same address, plus a blank nickname (already NULL — no
+    # real change either: blank still trims to None).
+    second = await async_client.put(
+        f"{API}/athletes/{athlete.id}/sections/general", headers=headers,
+        json={"address": "Jl. Mawar 1", "nickname": "  "},
+    )
+    assert second.status_code == 200, second.text
+    entries = (
+        await test_db.execute(
+            select(AuditLog).where(AuditLog.user_id == user.id, AuditLog.module == "family",
+                                    AuditLog.action == "update_section")
+            .order_by(AuditLog.created_at)
+        )
+    ).scalars().all()
+    assert entries[0].new_value == {"section": "general", "fields": ["address"]}
+    assert entries[1].new_value == {"section": "general", "fields": []}
+
+
+async def test_consent_audit_stores_kind_and_granted_not_wrapped_in_fields(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    prog = await _program(test_db)
+    user, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    res = await async_client.put(
+        f"{API}/athletes/{athlete.id}/consents", headers=headers, json={"kind": "ai", "granted": True},
+    )
+    assert res.status_code == 200, res.text
+    entry = (
+        await test_db.execute(
+            select(AuditLog).where(AuditLog.user_id == user.id, AuditLog.module == "family",
+                                    AuditLog.action == "set_consent")
+        )
+    ).scalars().first()
+    assert entry is not None
+    assert entry.new_value == {"kind": "ai", "granted": True}
+
+
+# ── Account-holder as emergency contact 1 ───────────────────────────────────
+
+async def test_account_holder_is_emergency_contact_when_flagged(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, prog, emergency_same_as_account=True,
+    )
+    res = await async_client.get(f"{API}/athletes/{athlete.id}", headers=headers)
+    assert res.json()["data"]["account_holder"]["is_emergency_contact"] is True
+
+    conflict = await async_client.post(
+        f"{API}/athletes/{athlete.id}/contacts", headers=headers,
+        json={"name": "Pak Budi", "relation": "Paman", "phone": "081200000002", "emergency_order": 1},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "CONTACT_ORDER_TAKEN"
+
+
+async def test_order_one_is_free_when_account_holder_is_not_the_emergency_contact(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, prog, emergency_same_as_account=False,
+    )
+    res = await async_client.get(f"{API}/athletes/{athlete.id}", headers=headers)
+    assert res.json()["data"]["account_holder"]["is_emergency_contact"] is False
+
+    ok = await async_client.post(
+        f"{API}/athletes/{athlete.id}/contacts", headers=headers,
+        json={"name": "Nenek Ani", "relation": "Nenek", "phone": "081200000003", "emergency_order": 1},
+    )
+    assert ok.status_code == 201, ok.text
+
+
 # ── Contacts ─────────────────────────────────────────────────────────────────
+
 
 async def test_contacts_are_capped_at_six(async_client, test_db, create_test_user, auth_headers):
     prog = await _program(test_db)
@@ -241,7 +327,9 @@ async def test_contacts_are_capped_at_six(async_client, test_db, create_test_use
 
 async def test_two_contacts_cannot_share_an_emergency_order(async_client, test_db, create_test_user, auth_headers):
     prog = await _program(test_db)
-    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, prog, emergency_same_as_account=False,
+    )
     first = await async_client.post(
         f"{API}/athletes/{athlete.id}/contacts", headers=headers,
         json={"name": "Ibu Sari", "relation": "Ibu", "phone": "081200000001", "emergency_order": 1},
@@ -322,6 +410,15 @@ async def test_reporting_an_injury_notifies_only_head_coaches(
     assert res.status_code == 201, res.text
     assert res.json()["data"]["status"] == "waiting"
     assert res.json()["data"]["source"] == "parent"
+
+    notification = (
+        await test_db.execute(select(Notification).where(Notification.user_id == hc_user.id))
+    ).scalar_one()
+    assert notification.title == "Laporan cedera: Raka Pratama"
+    assert notification.link is None
+    assert "Kompres es" not in notification.message  # care is not in the notification
+    date_id = family_service._id_date(club_today())
+    assert notification.message == f"{date_id} · Keseleo di pergelangan kaki. Dilaporkan Test User (Ibu)."
 
     notified = {
         n.user_id for n in (await test_db.execute(select(Notification))).scalars().all()

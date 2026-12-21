@@ -184,6 +184,7 @@ async def get_athlete_detail(db: AsyncSession, user: User, athlete_id: uuid.UUID
             relation=account_profile.relation if account_profile else None,
             phone=account_profile.phone if account_profile else "",
             email=account_user.email if account_user else "",
+            is_emergency_contact=athlete.emergency_same_as_account,
         ),
         contacts=[
             ContactOut(
@@ -229,17 +230,25 @@ async def update_section(
         raise AppException("VALIDATION_ERROR", "Periksa kembali data yang diisi.", 422) from err
 
     profile = await _get_or_create_profile(db, athlete_id)
+    fields = list(_SECTION_FIELDS[section]) + (["allergy", "health_condition"] if section == "health" else [])
+
+    def _snapshot() -> dict:
+        snap = {f: getattr(profile, f) for f in _SECTION_FIELDS[section]}
+        if section == "health":
+            snap["allergy"], snap["health_condition"] = athlete.allergy, athlete.health_condition
+        return snap
+
+    before = _snapshot()
     now = datetime.now(UTC).replace(tzinfo=None)
-    changed: list[str] = []
     for field in _SECTION_FIELDS[section]:
         setattr(profile, field, getattr(body, field))
-        changed.append(field)
-    setattr(profile, f"{section}_updated_at", now)
-    setattr(profile, f"{section}_updated_by", user.id)
     if section == "health":
         athlete.allergy = body.allergy
         athlete.health_condition = body.health_condition
-        changed += ["allergy", "health_condition"]
+    setattr(profile, f"{section}_updated_at", now)
+    setattr(profile, f"{section}_updated_by", user.id)
+    after = _snapshot()
+    changed = [f for f in fields if before[f] != after[f]]
 
     await db.commit()
     return await get_athlete_detail(db, user, athlete_id), changed
@@ -248,12 +257,17 @@ async def update_section(
 # ── Contacts ─────────────────────────────────────────────────────────────────
 
 async def _check_order_conflict(
-    db: AsyncSession, athlete_id: uuid.UUID, order: int | None, exclude_id: uuid.UUID | None = None,
+    db: AsyncSession, athlete: Athlete, order: int | None, exclude_id: uuid.UUID | None = None,
 ) -> None:
     if order is None:
         return
+    # Contact 1 is the account holder whenever emergency_same_as_account is
+    # true (account_holder.is_emergency_contact) — no athlete_contacts row
+    # backs that slot, so the usual "already taken" select would miss it.
+    if order == 1 and athlete.emergency_same_as_account:
+        raise AppException("CONTACT_ORDER_TAKEN", "Urutan kontak darurat ini sudah dipakai.", 409)
     stmt = select(AthleteContact.id).where(
-        AthleteContact.athlete_id == athlete_id, AthleteContact.emergency_order == order,
+        AthleteContact.athlete_id == athlete.id, AthleteContact.emergency_order == order,
     )
     if exclude_id is not None:
         stmt = stmt.where(AthleteContact.id != exclude_id)
@@ -268,7 +282,7 @@ async def add_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, body:
     ).all()
     if len(count) >= MAX_CONTACTS_PER_ATHLETE:
         raise AppException("CONTACT_LIMIT", f"Maksimal {MAX_CONTACTS_PER_ATHLETE} kontak per anak.", 422)
-    await _check_order_conflict(db, athlete.id, body.emergency_order)
+    await _check_order_conflict(db, athlete, body.emergency_order)
     contact = AthleteContact(
         id=uuid.uuid4(), athlete_id=athlete.id, name=body.name, relation=body.relation, phone=body.phone,
         can_pickup=body.can_pickup, emergency_order=body.emergency_order, note=body.note,
@@ -279,19 +293,21 @@ async def add_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, body:
     return contact
 
 
-async def _own_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID) -> AthleteContact:
-    await _own_athlete(db, user, athlete_id)
+async def _own_contact(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID,
+) -> tuple[Athlete, AthleteContact]:
+    athlete = await _own_athlete(db, user, athlete_id)
     contact = await db.get(AthleteContact, contact_id)
     if contact is None or contact.athlete_id != athlete_id:
         raise AppException("CONTACT_NOT_FOUND", "Kontak tidak ditemukan.", 404)
-    return contact
+    return athlete, contact
 
 
 async def update_contact(
     db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID, body: ContactIn,
 ) -> AthleteContact:
-    contact = await _own_contact(db, user, athlete_id, contact_id)
-    await _check_order_conflict(db, athlete_id, body.emergency_order, exclude_id=contact.id)
+    athlete, contact = await _own_contact(db, user, athlete_id, contact_id)
+    await _check_order_conflict(db, athlete, body.emergency_order, exclude_id=contact.id)
     contact.name, contact.relation, contact.phone = body.name, body.relation, body.phone
     contact.can_pickup, contact.emergency_order, contact.note = body.can_pickup, body.emergency_order, body.note
     await db.commit()
@@ -300,14 +316,26 @@ async def update_contact(
 
 
 async def delete_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID) -> None:
-    contact = await _own_contact(db, user, athlete_id, contact_id)
+    _, contact = await _own_contact(db, user, athlete_id, contact_id)
     await db.delete(contact)
     await db.commit()
 
 
 # ── Injuries ─────────────────────────────────────────────────────────────────
 
-async def _notify_head_coaches(db: AsyncSession, athlete_name: str) -> None:
+#: Indonesian month abbreviations for the Head Coach notification (contract).
+_MONTHS_ID = (
+    "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
+)
+
+
+def _id_date(d: date) -> str:
+    return f"{d.day} {_MONTHS_ID[d.month - 1]} {d.year}"
+
+
+async def _notify_head_coaches(
+    db: AsyncSession, athlete_name: str, occurred_on: date, what: str, reporter_name: str, reporter_relation: str | None,
+) -> None:
     rows = (
         await db.execute(
             select(User)
@@ -316,11 +344,12 @@ async def _notify_head_coaches(db: AsyncSession, athlete_name: str) -> None:
             .where(Role.name == "Head Coach", User.status == "active", User.deleted_at.is_(None))
         )
     ).scalars().all()
+    reporter = f"{reporter_name} ({reporter_relation})" if reporter_relation else reporter_name
+    message = f"{_id_date(occurred_on)} · {what}. Dilaporkan {reporter}."
     for hc in rows:
         db.add(Notification(
             id=uuid.uuid4(), user_id=hc.id, title=f"Laporan cedera: {athlete_name}",
-            message="Ada laporan cedera baru dari orang tua. Buka Profil anak untuk detail.",
-            type="info", link=None,
+            message=message, type="info", link=None,
         ))
 
 
@@ -336,7 +365,11 @@ async def add_injury(db: AsyncSession, user: User, athlete_id: uuid.UUID, body: 
         source="parent", status="waiting", reported_by=user.id,
     )
     db.add(injury)
-    await _notify_head_coaches(db, athlete.name)
+    account_profile = await db.get(RegistrantProfile, user.id)
+    await _notify_head_coaches(
+        db, athlete.name, body.occurred_on, body.what, user.name,
+        account_profile.relation if account_profile else None,
+    )
     await db.commit()
     await db.refresh(injury)
     return injury

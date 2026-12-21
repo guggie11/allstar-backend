@@ -232,6 +232,7 @@ class AccountHolderOut(BaseModel):
     relation: str | None
     phone: str
     email: str
+    is_emergency_contact: bool
 
 
 class AthleteDetailOut(AthleteSummaryOut):
