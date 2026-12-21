@@ -6,17 +6,22 @@ Linking only accepts an account that is active (not deleted), not a
 self-registered parent/athlete, and not already tied to another staff
 member or to a coach profile.
 """
+import re
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.models.coach import CoachProfile
 from app.models.rbac import Role, UserRole
 from app.models.registration import RegistrantProfile
 from app.models.staff import StaffDocument, StaffMember
 from app.models.user import User
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def _error(code: str, message: str, status: int) -> AppException:
@@ -52,6 +57,7 @@ def _response(row: StaffMember, role_names: list[str] | None = None) -> dict:
             "email": row.user.email,
             "account_status": row.user.status,
             "role_names": role_names or [],
+            "deleted": row.user.deleted_at is not None,
         }
     return {
         "id": row.id,
@@ -85,12 +91,21 @@ async def _link_account(
     db: AsyncSession, email: str, exclude_staff_id: uuid.UUID | None
 ) -> User | None:
     """None input means "leave unset"; "" means "unlink". Anything else must
-    match an existing, non-deleted, non-registrant account free of other ties."""
+    match an existing, non-deleted, non-registrant account free of other ties.
+
+    The final uniqueness guarantee is the database constraint on
+    staff_members.user_id (see create()/update_staff()); this pre-check only
+    turns the common case into a clean error instead of a 500.
+    """
     email = email.strip()
     if email == "":
         return None
+    if not _EMAIL_RE.fullmatch(email):
+        raise _error("VALIDATION_ERROR", "Format email tidak valid", 422)
     user = (
-        await db.execute(select(User).where(User.email == email.lower(), User.deleted_at.is_(None)))
+        await db.execute(
+            select(User).where(func.lower(User.email) == email.lower(), User.deleted_at.is_(None))
+        )
     ).scalar_one_or_none()
     if user is None:
         raise _error("ACCOUNT_NOT_FOUND", "Akun dengan email ini tidak ditemukan", 422)
@@ -123,7 +138,18 @@ async def create(db: AsyncSession, payload) -> uuid.UUID:
         phone=payload.phone, work_hours=payload.work_hours, status=payload.status,
         joined_year=payload.joined_year, note=payload.note, user_id=user.id if user else None,
     )
-    db.add(row)
+    try:
+        # The pre-check in _link_account has a race window (two requests both
+        # pass it before either inserts); staff_members.user_id's unique
+        # index is the real guarantee. The loser rolls back only its
+        # SAVEPOINT, not the whole transaction, and gets the same 409.
+        async with db.begin_nested():
+            db.add(row)
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        raise _error("ACCOUNT_TAKEN", "Akun ini sudah tertaut ke pegawai lain", 409) from None
     await db.commit()
     return row.id
 
@@ -146,7 +172,14 @@ async def update_staff(db: AsyncSession, staff_id: uuid.UUID, payload) -> dict:
             row.user_id = None
         else:
             user = await _link_account(db, payload.account_email, staff_id)
-            row.user_id = user.id if user else None
+            try:
+                async with db.begin_nested():
+                    row.user_id = user.id if user else None
+                    await db.flush()
+            except IntegrityError as exc:
+                if not is_unique_violation(exc):
+                    raise
+                raise _error("ACCOUNT_TAKEN", "Akun ini sudah tertaut ke pegawai lain", 409) from None
         changed["account_email"] = True
 
     await db.commit()

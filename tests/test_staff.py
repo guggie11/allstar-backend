@@ -174,3 +174,72 @@ def test_menu_relabeled_to_coach_and_pegawai():
 
     by_path = {m["path"]: m for m in SEED_MENUS}
     assert by_path["/coaches"]["label"] == "Coach & pegawai"
+
+
+@pytest.mark.asyncio
+async def test_account_lookup_is_case_insensitive(async_client, test_db, actor, create_test_user):  # noqa: F811
+    headers, _ = await actor()
+    stored = f"MixedCase-{uuid.uuid4().hex[:6]}@Example.com"
+    existing = await create_test_user(email=stored, password="***")  # stored exactly as given, mixed case
+    created = await _add(async_client, headers, account_email=stored.lower())
+    assert created["account"]["user_id"] == str(existing.id)
+
+
+@pytest.mark.asyncio
+async def test_account_email_format_is_validated(async_client, test_db, actor):  # noqa: F811
+    headers, _ = await actor()
+    res = await async_client.post(
+        API, json={"name": "X", "job": "admin_ops", "account_email": "not-an-email"}, headers=headers
+    )
+    assert res.status_code == 422, res.text
+    assert res.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert res.json()["error"]["message"] == "Format email tidak valid"
+
+    # "" still means unlink, never a format error.
+    created = await _add(async_client, headers)
+    res = await async_client.patch(f"{API}/{created['id']}", json={"account_email": ""}, headers=headers)
+    assert res.status_code == 200, res.text
+
+
+@pytest.mark.asyncio
+async def test_relinking_the_staffs_own_current_account_is_a_no_op(
+    async_client, test_db, actor, create_test_user  # noqa: F811
+):
+    headers, _ = await actor()
+    email = _email()
+    user = await create_test_user(email=email, password="***")
+    created = await _add(async_client, headers, account_email=email)
+    assert created["account"]["user_id"] == str(user.id)
+
+    res = await async_client.patch(f"{API}/{created['id']}", json={"account_email": email}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["account"]["user_id"] == str(user.id)
+
+
+@pytest.mark.asyncio
+async def test_a_soft_deleted_account_cannot_be_linked_and_flags_existing_links(
+    async_client, test_db, actor, create_test_user  # noqa: F811
+):
+    from datetime import UTC, datetime
+
+    headers, _ = await actor()
+    email = _email()
+    user = await create_test_user(email=email, password="***")
+    created = await _add(async_client, headers, account_email=email)
+    assert created["account"]["deleted"] is False
+
+    user.deleted_at = datetime.now(UTC).replace(tzinfo=None)
+    await test_db.commit()
+
+    # The card for a link made before the deletion must say so.
+    res = await async_client.get(API, headers=headers)
+    got = next(s for s in res.json()["data"] if s["id"] == created["id"])
+    assert got["account"]["deleted"] is True
+
+    # And a soft-deleted account cannot be (re)linked to anyone.
+    other = await _add(async_client, headers)
+    res = await async_client.patch(
+        f"{API}/{other['id']}", json={"account_email": email}, headers=headers
+    )
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "ACCOUNT_NOT_FOUND"

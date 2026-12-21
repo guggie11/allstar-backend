@@ -355,3 +355,70 @@ async def test_assistant_cannot_hold_a_level_and_losing_the_role_clears_it(async
     res = await async_client.patch(f"{API}/{coach['id']}", json={"position": "coach"}, headers=headers)
     assert res.status_code == 200, res.text
     assert res.json()["data"]["assisted_level_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_position_and_level_ids_combined_in_one_patch(async_client, test_db, actor):  # noqa: F811
+    """Reviewer BLOCKING: the 409 check must see the FINAL level set (from
+    this same body's level_ids), not the one held before it is applied."""
+    headers, _ = await actor()
+    d = await _seeded(test_db)
+    level = d["level"]["Sirius"].id
+    coach = await _add(async_client, headers)
+    await async_client.patch(f"{API}/{coach['id']}", json={"level_ids": [str(level)]}, headers=headers)
+
+    # Releasing the level in the SAME body as becoming an assistant: allowed.
+    res = await async_client.patch(
+        f"{API}/{coach['id']}", json={"position": "assistant", "level_ids": []}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["level_ids"] == []
+    assert res.json()["data"]["position"] == "assistant"
+
+    # Demote back to coach and give it the level again, to retest the inverse.
+    await async_client.patch(f"{API}/{coach['id']}", json={"position": "coach"}, headers=headers)
+    await async_client.patch(f"{API}/{coach['id']}", json={"level_ids": [str(level)]}, headers=headers)
+
+    # Trying to become an assistant while keeping the level in the SAME body: rejected.
+    res = await async_client.patch(
+        f"{API}/{coach['id']}", json={"position": "assistant", "level_ids": [str(level)]}, headers=headers
+    )
+    assert res.status_code == 409
+    assert res.json()["error"]["code"] == "ASSISTANT_CANNOT_LEAD"
+    # And the level was not released by the rejected attempt.
+    res = await async_client.get(API, headers=headers)
+    got = next(c for c in res.json()["data"] if c["id"] == coach["id"])
+    assert got["level_ids"] == [str(level)]
+    assert got["position"] == "coach"
+
+
+@pytest.mark.asyncio
+async def test_account_lookup_is_case_insensitive(async_client, test_db, actor, create_test_user):  # noqa: F811
+    headers, _ = await actor()
+    stored = f"MixedCase-{uuid.uuid4().hex[:6]}@Example.com"
+    existing = await create_test_user(email=stored, password="***")  # stored exactly as given, mixed case
+    with patch(SEND, new=AsyncMock()):
+        res = await async_client.post(API, json={"name": "X", "email": stored.lower()}, headers=headers)
+    assert res.status_code == 201, res.text
+    coach = res.json()["data"]["coach"]
+    assert coach["user_id"] == str(existing.id)
+
+
+@pytest.mark.asyncio
+async def test_a_soft_deleted_account_flags_the_coach_card(
+    async_client, test_db, actor  # noqa: F811
+):
+    from datetime import UTC, datetime
+
+    headers, _ = await actor()
+    coach = await _add(async_client, headers)
+    user = await test_db.get(User, uuid.UUID(coach["user_id"]))
+    assert coach["account_deleted"] is False
+
+    # Soft-delete the account after linking: the coach card must say so.
+    user.deleted_at = datetime.now(UTC).replace(tzinfo=None)
+    await test_db.commit()
+    res = await async_client.get(API, headers=headers)
+    got = next(c for c in res.json()["data"] if c["id"] == coach["id"])
+    assert got["account_deleted"] is True
+

@@ -19,7 +19,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException
@@ -68,6 +68,7 @@ def _response(row: CoachProfile, levels: list[uuid.UUID]) -> dict:
         "email": user.email,
         "avatar": user.avatar,
         "account_status": user.status,
+        "account_deleted": user.deleted_at is not None,
         "position": row.position,
         "status": row.status,
         "specialization": row.specialization,
@@ -106,7 +107,6 @@ async def list_coaches(db: AsyncSession) -> list[dict]:
         (
             await db.execute(
                 select(CoachProfile).join(User, User.id == CoachProfile.user_id)
-                .where(User.deleted_at.is_(None))
                 .order_by(User.name)
             )
         ).scalars()
@@ -161,7 +161,9 @@ async def create(db: AsyncSession, payload, actor_name: str | None = None) -> tu
     whether an existing account was linked."""
     email = payload.email.strip().lower()
     user = (
-        await db.execute(select(User).where(User.email == email, User.deleted_at.is_(None)))
+        await db.execute(
+            select(User).where(func.lower(User.email) == email, User.deleted_at.is_(None))
+        )
     ).scalar_one_or_none()
     token = None
     if user is None:
@@ -224,8 +226,15 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
         if actor_id == row.user_id:
             raise _error("CONFLICT", "Peran sendiri tidak bisa diubah. Minta Head Coach lain atau admin.", 409)
         if payload.position == "assistant":
-            led = (await _levels_led(db, [row.user_id])).get(row.user_id, [])
-            if led:
+            # Evaluate the FINAL set of levels this coach will hold, not the
+            # one before this same request's level_ids is applied below —
+            # {position: assistant, level_ids: []} in one body must pass.
+            final_led = (
+                payload.level_ids
+                if payload.level_ids is not None
+                else (await _levels_led(db, [row.user_id])).get(row.user_id, [])
+            )
+            if final_led:
                 raise _error(
                     "ASSISTANT_CANNOT_LEAD",
                     "Asisten tidak bisa memegang level utama. Pindahkan level ke coach lain dulu.",

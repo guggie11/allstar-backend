@@ -184,6 +184,8 @@ class CoachProfileResponse(BaseModel):
     avatar: str | None = None
     #: Account state: "pending" until the invitation is accepted.
     account_status: str
+    #: True once the underlying account has been soft-deleted (Users & akses).
+    account_deleted: bool = False
     position: CoachPosition
     status: CoachStatus
     specialization: str | None = None
@@ -361,6 +363,8 @@ class StaffAccount(BaseModel):
     email: str
     account_status: str
     role_names: list[str]
+    #: True once the underlying account has been soft-deleted (Users & akses).
+    deleted: bool = False
 
 
 class StaffResponse(BaseModel):
