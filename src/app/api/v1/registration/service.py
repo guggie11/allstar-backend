@@ -13,6 +13,7 @@ from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.security import hash_password, sha256_hex
 from app.models.coach import CoachProfile
+from app.models.family import AthleteContact
 from app.models.rbac import Role, UserRole
 from app.models.registration import (
     REQUIRED_CONSENTS,
@@ -364,6 +365,33 @@ async def _next_numbers(db: AsyncSession, count: int, today: date) -> list[str]:
     return [f"{prefix}{n:04d}" for n in range(start, start + count)]
 
 
+async def _sync_emergency_contact(db: AsyncSession, athlete: Athlete) -> None:
+    """Carry the registration's own emergency contact into athlete_contacts.
+
+    Only for an athlete whose emergency contact is someone other than the
+    account holder (contract Profil anak T1): the account holder is implied
+    contact 1 via `account_holder.is_emergency_contact`, so nothing is
+    created when `emergency_same_as_account` is true. Idempotent — skipped
+    if an order-1 contact already exists (a resubmission, or one the parent
+    already edited under Profil anak since).
+    """
+    if athlete.emergency_same_as_account or not athlete.emergency_name or not athlete.emergency_phone:
+        return
+    existing = (
+        await db.execute(
+            select(AthleteContact.id).where(
+                AthleteContact.athlete_id == athlete.id, AthleteContact.emergency_order == 1,
+            )
+        )
+    ).first()
+    if existing is not None:
+        return
+    db.add(AthleteContact(
+        id=uuid.uuid4(), athlete_id=athlete.id, name=athlete.emergency_name, relation="Kontak darurat",
+        phone=athlete.emergency_phone, can_pickup=False, emergency_order=1,
+    ))
+
+
 async def submit(db: AsyncSession, user: User, body: SubmitIn) -> list[Athlete]:
     """Send every draft of the account: REG numbers, status pending, consents recorded."""
     await get_profile(db, user.id)
@@ -397,6 +425,7 @@ async def submit(db: AsyncSession, user: User, body: SubmitIn) -> list[Athlete]:
                     id=uuid.uuid4(), athlete_id=a.id, kind=kind, granted=getattr(body, kind),
                     terms_version=settings.REGISTRATION_TERMS_VERSION, given_by=user.id, given_at=now,
                 ))
+            await _sync_emergency_contact(db, a)
         try:
             await db.commit()
         except IntegrityError:

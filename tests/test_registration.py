@@ -10,6 +10,7 @@ from app.api.v1.registration.service import age_category, age_on, club_today
 from app.core.config import settings
 from app.core.seed import seed_permissions, seed_role_permissions, seed_roles
 from app.models.audit import AuditLog
+from app.models.family import AthleteContact
 from app.models.rbac import Role, UserRole
 from app.models.registration import Athlete, RegistrantProfile, RegistrationConsent
 from app.models.training import Program, ProgramSlot, Venue
@@ -30,6 +31,8 @@ async def _cleanup(test_db):
     yield
     await test_db.rollback()
     users = [u for u, in (await test_db.execute(select(User.id).where(User.email.like("reg-%@example.com"))))]
+    athletes = [a for a, in (await test_db.execute(select(Athlete.id).where(Athlete.account_id.in_(users))))]
+    await test_db.execute(delete(AthleteContact).where(AthleteContact.athlete_id.in_(athletes)))
     await test_db.execute(delete(Athlete).where(Athlete.account_id.in_(users)))
     await test_db.execute(delete(RegistrantProfile).where(RegistrantProfile.user_id.in_(users)))
     await test_db.execute(delete(UserRole).where(UserRole.user_id.in_(users)))
@@ -392,6 +395,56 @@ async def test_sending_numbers_every_child_records_consents_and_mails_a_confirma
     assert (await async_client.delete(f"{API}/athletes/{kid}", headers=h)).status_code == 409
     again = await async_client.post(f"{API}/submit", headers=h, json=CONSENT)
     assert again.json()["error"]["code"] == "REGISTRATION_NOTHING_TO_SEND"
+
+
+async def test_submitting_creates_an_emergency_contact_when_not_the_account_holder(async_client, test_db):
+    prog = await _program(test_db)
+    res, body, _ = await _account(async_client, test_db)
+    h = _h(res)
+    await async_client.post(f"{API}/athletes", headers=h, json=_kid(
+        prog, emergency_same_as_account=False, emergency_name="Nenek Ani", emergency_phone="081200000099",
+    ))
+    await _verify(test_db, body["email"])
+    with patch(f"{MAIL}.send_registration_received_email", new=AsyncMock()):
+        sent = await async_client.post(f"{API}/submit", headers=h, json=CONSENT)
+    assert sent.status_code == 200, sent.text
+    kid_id = uuid.UUID(sent.json()["data"]["athletes"][0]["id"])
+
+    test_db.expire_all()
+    contact = (
+        await test_db.execute(select(AthleteContact).where(AthleteContact.athlete_id == kid_id))
+    ).scalar_one()
+    assert (contact.name, contact.phone, contact.relation, contact.emergency_order, contact.can_pickup) == (
+        "Nenek Ani", "081200000099", "Kontak darurat", 1, False,
+    )
+
+    # Idempotent: a second submit attempt (nothing left to send) does not duplicate it.
+    again = await async_client.post(f"{API}/submit", headers=h, json=CONSENT)
+    assert again.json()["error"]["code"] == "REGISTRATION_NOTHING_TO_SEND"
+    count = (
+        await test_db.execute(select(AthleteContact.id).where(AthleteContact.athlete_id == kid_id))
+    ).all()
+    assert len(count) == 1
+
+
+async def test_submitting_creates_no_contact_when_the_account_holder_is_the_emergency_contact(
+    async_client, test_db,
+):
+    prog = await _program(test_db)
+    res, body, _ = await _account(async_client, test_db)
+    h = _h(res)
+    await async_client.post(f"{API}/athletes", headers=h, json=_kid(prog, emergency_same_as_account=True))
+    await _verify(test_db, body["email"])
+    with patch(f"{MAIL}.send_registration_received_email", new=AsyncMock()):
+        sent = await async_client.post(f"{API}/submit", headers=h, json=CONSENT)
+    assert sent.status_code == 200, sent.text
+    kid_id = uuid.UUID(sent.json()["data"]["athletes"][0]["id"])
+
+    test_db.expire_all()
+    count = (
+        await test_db.execute(select(AthleteContact.id).where(AthleteContact.athlete_id == kid_id))
+    ).all()
+    assert count == []
 
 
 async def test_numbers_keep_counting_across_accounts(async_client, test_db):
