@@ -1,6 +1,7 @@
 """Profil anak, Tahap 1 (desain v6, papan 3.8 / 3.8b) — /api/v1/family."""
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import delete, select
@@ -363,6 +364,62 @@ async def test_a_contact_can_be_updated_and_deleted(async_client, test_db, creat
     assert gone is None
 
 
+async def test_update_contact_audit_lists_only_fields_that_changed(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    prog = await _program(test_db)
+    user, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    created = await async_client.post(
+        f"{API}/athletes/{athlete.id}/contacts", headers=headers,
+        json={"name": "Ibu Sari", "relation": "Ibu", "phone": "081200000001", "can_pickup": False},
+    )
+    cid = created.json()["data"]["id"]
+    # Only can_pickup actually changes; the rest is resent unchanged.
+    up = await async_client.put(
+        f"{API}/athletes/{athlete.id}/contacts/{cid}", headers=headers,
+        json={"name": "Ibu Sari", "relation": "Ibu", "phone": "081200000001", "can_pickup": True},
+    )
+    assert up.status_code == 200, up.text
+    entry = (
+        await test_db.execute(
+            select(AuditLog).where(AuditLog.user_id == user.id, AuditLog.module == "family",
+                                    AuditLog.action == "update_contact")
+        )
+    ).scalars().first()
+    assert entry is not None
+    assert entry.new_value == {"fields": ["can_pickup"]}
+
+
+# ── Contacts: deferred-constraint race (same session, exercises the catch) ──
+
+async def test_the_savepoint_catch_turns_a_unique_violation_into_409(
+    async_client, test_db, create_test_user, auth_headers, monkeypatch,
+):
+    """SQLite has no real second connection for a true race (see the Postgres
+    concurrency test), but the SAVEPOINT + IntegrityError catch itself can
+    still be proven here: force `_check_order_conflict`'s pre-check to miss
+    (as if another request had just taken the slot) and confirm the DB's own
+    unique constraint is still caught as 409, not a bare 500.
+    """
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, prog, emergency_same_as_account=False,
+    )
+    first = await async_client.post(
+        f"{API}/athletes/{athlete.id}/contacts", headers=headers,
+        json={"name": "Ibu Sari", "relation": "Ibu", "phone": "081200000001", "emergency_order": 1},
+    )
+    assert first.status_code == 201, first.text
+
+    monkeypatch.setattr(family_service, "_check_order_conflict", AsyncMock(return_value=None))
+    second = await async_client.post(
+        f"{API}/athletes/{athlete.id}/contacts", headers=headers,
+        json={"name": "Pak Budi", "relation": "Paman", "phone": "081200000002", "emergency_order": 1},
+    )
+    assert second.status_code == 409, second.text
+    assert second.json()["error"]["code"] == "CONTACT_ORDER_TAKEN"
+
+
 # ── Injuries ─────────────────────────────────────────────────────────────────
 
 async def test_an_injury_date_cannot_be_in_the_future(async_client, test_db, create_test_user, auth_headers):
@@ -463,3 +520,35 @@ async def test_a_never_set_consent_defaults_false_except_media(
     consents = res.json()["data"]["consents"]
     assert consents["media"] == {"granted": True, "updated_at": None}
     assert consents["ai"] == {"granted": False, "updated_at": None}
+
+
+async def test_consent_tie_break_on_identical_given_at_favors_the_one_inserted_last(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    """Two rows for the same (athlete, kind) with the exact same `given_at`
+    (e.g. two requests landing in the same tick) must still resolve to one
+    deterministic winner: the one actually written last, via `seq` — not
+    whichever the database happens to return first for a tied ORDER BY.
+    """
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    same_instant = datetime(2026, 12, 21, 10, 0, 0)
+
+    older = RegistrationConsent(
+        id=uuid.uuid4(), athlete_id=athlete.id, kind="ai", granted=False,
+        terms_version="v1", given_by=None, given_at=same_instant,
+    )
+    test_db.add(older)
+    await test_db.commit()
+    newer = RegistrationConsent(
+        id=uuid.uuid4(), athlete_id=athlete.id, kind="ai", granted=True,
+        terms_version="v1", given_by=None, given_at=same_instant,
+    )
+    test_db.add(newer)
+    await test_db.commit()
+    # Written later in real time (second db.add + commit above), even though
+    # given_at ties exactly — seq (time_ns at insert) must differ and decide it.
+    assert newer.seq > older.seq
+
+    res = await async_client.get(f"{API}/athletes/{athlete.id}", headers=headers)
+    assert res.json()["data"]["consents"]["ai"]["granted"] is True

@@ -78,8 +78,8 @@ async def update_contact(
     athlete_id: uuid.UUID, contact_id: uuid.UUID, body: ContactIn, request: Request,
     user: User = Depends(_me), db: AsyncSession = Depends(get_db),
 ):
-    contact = await service.update_contact(db, user, athlete_id, contact_id, body)
-    await _audit(db, request, user, "update_contact", contact.id, {"fields": list(ContactIn.model_fields.keys())})
+    contact, changed = await service.update_contact(db, user, athlete_id, contact_id, body)
+    await _audit(db, request, user, "update_contact", contact.id, {"fields": changed})
     return SuccessResponse(
         data=ContactOut(
             id=contact.id, name=contact.name, relation=contact.relation, phone=contact.phone,

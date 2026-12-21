@@ -8,9 +8,11 @@ import uuid
 from datetime import UTC, date, datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.registration.service import age_on, club_today
+from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.models.family import (
     MAX_CONTACTS_PER_ATHLETE,
@@ -62,6 +64,22 @@ async def _own_athlete(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> A
     return athlete
 
 
+async def _own_athlete_for_update(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> Athlete:
+    """Same check as `_own_athlete`, but with the row locked until commit.
+
+    Used where a concurrent write on the SAME athlete must serialize (the
+    6-contact cap in `add_contact`): without the lock, two requests can both
+    count 5 existing contacts, both decide there is room, and both insert a
+    7th before either commits.
+    """
+    athlete = (
+        await db.execute(select(Athlete).where(Athlete.id == athlete_id).with_for_update())
+    ).scalar_one_or_none()
+    if athlete is None or athlete.account_id != user.id or athlete.status == "draft":
+        raise _not_found()
+    return athlete
+
+
 def initials(name: str) -> str:
     words = name.split()
     return "".join(w[0] for w in words[:2]).upper() or "?"
@@ -106,11 +124,17 @@ async def list_family_athletes(db: AsyncSession, user: User) -> list[AthleteSumm
 
 
 async def _consents_out(db: AsyncSession, athlete: Athlete) -> ConsentsOut:
-    """Riwayat per kind; nilai terbaru menang (contract §Backend Izin)."""
+    """Riwayat per kind; nilai terbaru menang (contract §Backend Izin).
+
+    Ordered by `given_at` desc, then `seq` desc (both model.py:RegistrationConsent
+    docstring) — two rows written in the very same request (submit()'s four
+    consents) or by two requests landing in the same tick still have a real,
+    stable order instead of whichever the database happens to return first.
+    """
     rows = (
         await db.execute(
             select(RegistrationConsent).where(RegistrationConsent.athlete_id == athlete.id)
-            .order_by(RegistrationConsent.given_at.desc())
+            .order_by(RegistrationConsent.given_at.desc(), RegistrationConsent.seq.desc())
         )
     ).scalars().all()
     latest: dict[str, RegistrationConsent] = {}
@@ -275,19 +299,35 @@ async def _check_order_conflict(
         raise AppException("CONTACT_ORDER_TAKEN", "Urutan kontak darurat ini sudah dipakai.", 409)
 
 
+async def _contact_count(db: AsyncSession, athlete_id: uuid.UUID) -> int:
+    """A named step (like registration/service.py's `_booked_counts`) so a
+    concurrency test can widen the race window around it specifically.
+    """
+    rows = await db.execute(select(AthleteContact.id).where(AthleteContact.athlete_id == athlete_id))
+    return len(rows.all())
+
+
 async def add_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, body: ContactIn) -> AthleteContact:
-    athlete = await _own_athlete(db, user, athlete_id)
-    count = (
-        await db.execute(select(AthleteContact.id).where(AthleteContact.athlete_id == athlete.id))
-    ).all()
-    if len(count) >= MAX_CONTACTS_PER_ATHLETE:
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    if await _contact_count(db, athlete.id) >= MAX_CONTACTS_PER_ATHLETE:
         raise AppException("CONTACT_LIMIT", f"Maksimal {MAX_CONTACTS_PER_ATHLETE} kontak per anak.", 422)
     await _check_order_conflict(db, athlete, body.emergency_order)
     contact = AthleteContact(
         id=uuid.uuid4(), athlete_id=athlete.id, name=body.name, relation=body.relation, phone=body.phone,
         can_pickup=body.can_pickup, emergency_order=body.emergency_order, note=body.note,
     )
-    db.add(contact)
+    try:
+        # The pre-check above has a race window (two requests both pass it
+        # before either inserts); uq_athlete_contacts_emergency_order is the
+        # real guarantee. The loser rolls back only its SAVEPOINT, not the
+        # whole transaction, and gets the same 409 as the pre-check would.
+        async with db.begin_nested():
+            db.add(contact)
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        raise AppException("CONTACT_ORDER_TAKEN", "Urutan kontak darurat ini sudah dipakai.", 409) from None
     await db.commit()
     await db.refresh(contact)
     return contact
@@ -303,16 +343,31 @@ async def _own_contact(
     return athlete, contact
 
 
+#: Fields update_contact may change — also what its audit diffs (point 2, review).
+_CONTACT_FIELDS = ("name", "relation", "phone", "can_pickup", "emergency_order", "note")
+
+
 async def update_contact(
     db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID, body: ContactIn,
-) -> AthleteContact:
+) -> tuple[AthleteContact, list[str]]:
     athlete, contact = await _own_contact(db, user, athlete_id, contact_id)
     await _check_order_conflict(db, athlete, body.emergency_order, exclude_id=contact.id)
-    contact.name, contact.relation, contact.phone = body.name, body.relation, body.phone
-    contact.can_pickup, contact.emergency_order, contact.note = body.can_pickup, body.emergency_order, body.note
+    before = {f: getattr(contact, f) for f in _CONTACT_FIELDS}
+    try:
+        async with db.begin_nested():
+            contact.name, contact.relation, contact.phone = body.name, body.relation, body.phone
+            contact.can_pickup = body.can_pickup
+            contact.emergency_order, contact.note = body.emergency_order, body.note
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        raise AppException("CONTACT_ORDER_TAKEN", "Urutan kontak darurat ini sudah dipakai.", 409) from None
+    after = {f: getattr(contact, f) for f in _CONTACT_FIELDS}
+    changed = [f for f in _CONTACT_FIELDS if before[f] != after[f]]
     await db.commit()
     await db.refresh(contact)
-    return contact
+    return contact, changed
 
 
 async def delete_contact(db: AsyncSession, user: User, athlete_id: uuid.UUID, contact_id: uuid.UUID) -> None:

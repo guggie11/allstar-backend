@@ -12,9 +12,11 @@ The level is never chosen here: a coach sets it after the trial session.
 """
 import uuid
 from datetime import date, datetime, time
+from time import time_ns
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -219,5 +221,14 @@ class RegistrationConsent(Base):
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     given_at: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)
+    #: Tie-break for "latest wins" (Profil anak T1 §Izin) when two rows share
+    #: a `given_at` (same microsecond, e.g. the four consents one `submit()`
+    #: writes together, or two requests landing in the same tick). `id` is a
+    #: random UUID and carries no order; `given_at` alone is not guaranteed
+    #: unique. Wall-clock nanoseconds are ~1000x finer than `given_at` and are
+    #: assigned by Python per row at insert time (not batched), so two rows
+    #: from the same call still get strictly increasing values reflecting the
+    #: order they were actually created in.
+    seq: Mapped[int] = mapped_column(BigInteger, default=time_ns, nullable=False)
 
     athlete: Mapped[Athlete] = relationship(back_populates="consents")
