@@ -61,6 +61,7 @@ class CoachProfile(Base, TimestampMixin):
     )
     #: Position among the public coaches on the landing page.
     public_order: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     user = relationship("User", lazy="selectin")
     disciplines = relationship(
@@ -80,6 +81,12 @@ class CoachProfile(Base, TimestampMixin):
         cascade="all, delete-orphan",
         lazy="selectin",
         order_by="CoachCertification.valid_until",
+    )
+    #: Levels an assistant stands in on, without taking the lead (class_levels.head_coach_id).
+    assisted_levels = relationship(
+        "ClassLevel",
+        secondary="coach_assisted_levels",
+        lazy="selectin",
     )
 
 
@@ -126,3 +133,23 @@ class CoachCertification(Base, TimestampMixin):
     valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     coach: Mapped["CoachProfile"] = relationship(back_populates="certifications")
+
+
+class CoachAssistedLevel(Base):
+    """Levels an assistant coach is noted as helping with (design v6).
+
+    Does not take the level's lead: that stays class_levels.head_coach_id,
+    one lead coach per level.
+    """
+
+    __tablename__ = "coach_assisted_levels"
+
+    coach_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("coach_profiles.id", ondelete="CASCADE"), primary_key=True
+    )
+    class_level_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("class_levels.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )

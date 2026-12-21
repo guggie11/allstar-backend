@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_permission
 from app.api.v1.auth.email import send_invitation_email
-from app.api.v1.training import coaches, plans, service
+from app.api.v1.training import coaches, plans, service, staff
 from app.core.audit import audit_after_commit
 from app.core.config import settings
 from app.core.exceptions import AppException
@@ -37,6 +37,10 @@ from app.schemas.training import (
     ProgramUpdate,
     PublicOrder,
     SlotSession,
+    StaffCreate,
+    StaffDocumentCreate,
+    StaffResponse,
+    StaffUpdate,
     VenueCreate,
     VenueResponse,
     VenueUpdate,
@@ -62,6 +66,14 @@ async def _audit(db, request, user, action, module, entity_id, refresh=(), **val
         refresh=refresh,
         **values,
     )
+
+
+#: Fields whose content never belongs in the audit trail — only that they changed.
+_REDACTED_AUDIT_FIELDS = ("phone", "note")
+
+
+def _redact(values: dict) -> dict:
+    return {k: (True if k in _REDACTED_AUDIT_FIELDS else v) for k, v in values.items()}
 
 
 def _simple(path: str, model, response, create_schema, update_schema) -> None:
@@ -268,7 +280,7 @@ async def update_coach_profile(
     sent = payload.model_dump(exclude_unset=True, mode="json")
     await _audit(
         db, request, user, "update", "coaches", coach_id,
-        old_value={k: v for k, v in before.items() if k in sent}, new_value=sent,
+        old_value=_redact({k: v for k, v in before.items() if k in sent}), new_value=_redact(sent),
     )
     return SuccessResponse(data=await coaches.read(db, coach_id))
 
@@ -337,6 +349,81 @@ def _actor(user: dict) -> uuid.UUID:
         return uuid.UUID(str(user.get("sub")))
     except ValueError:
         raise AppException(code="UNAUTHORIZED", message="Sesi tidak valid", status_code=401) from None
+
+
+# ── Pegawai (design v6, board 5.4) ──────────────────────────────────────────
+
+
+@router.get("/staff", response_model=SuccessResponse[list[StaffResponse]])
+async def list_staff_members(db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
+    return SuccessResponse(data=await staff.list_staff(db))
+
+
+@router.post("/staff", response_model=SuccessResponse[StaffResponse], status_code=201)
+async def create_staff_member(
+    payload: StaffCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(CREATE),
+):
+    staff_id = await staff.create(db, payload)
+    await _audit(db, request, user, "create", "staff", staff_id, new_value=_redact({"name": payload.name}))
+    return SuccessResponse(data=await staff.read(db, staff_id))
+
+
+@router.patch("/staff/{staff_id}", response_model=SuccessResponse[StaffResponse])
+async def update_staff_member(
+    staff_id: uuid.UUID,
+    payload: StaffUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(UPDATE),
+):
+    changed = await staff.update_staff(db, staff_id, payload)
+    await _audit(db, request, user, "update", "staff", staff_id, new_value=_redact(changed))
+    return SuccessResponse(data=await staff.read(db, staff_id))
+
+
+@router.delete("/staff/{staff_id}", response_model=SuccessResponse[dict])
+async def delete_staff_member(
+    staff_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(DELETE),
+):
+    await staff.delete_staff(db, staff_id)
+    await _audit(db, request, user, "delete", "staff", staff_id)
+    return SuccessResponse(data={"deleted": True})
+
+
+@router.post(
+    "/staff/{staff_id}/documents", response_model=SuccessResponse[StaffResponse], status_code=201
+)
+async def add_staff_document(
+    staff_id: uuid.UUID,
+    payload: StaffDocumentCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(UPDATE),
+):
+    await staff.add_document(db, staff_id, payload)
+    await _audit(db, request, user, "update", "staff", staff_id)
+    return SuccessResponse(data=await staff.read(db, staff_id))
+
+
+@router.delete(
+    "/staff/{staff_id}/documents/{doc_id}", response_model=SuccessResponse[StaffResponse]
+)
+async def delete_staff_document(
+    staff_id: uuid.UUID,
+    doc_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(UPDATE),
+):
+    await staff.delete_document(db, staff_id, doc_id)
+    await _audit(db, request, user, "update", "staff", staff_id)
+    return SuccessResponse(data=await staff.read(db, staff_id))
 
 
 # ── Pelatihan studio (F-33) ────────────────────────────────────────────────

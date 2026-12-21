@@ -19,7 +19,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException
@@ -68,6 +68,7 @@ def _response(row: CoachProfile, levels: list[uuid.UUID]) -> dict:
         "email": user.email,
         "avatar": user.avatar,
         "account_status": user.status,
+        "account_deleted": user.deleted_at is not None,
         "position": row.position,
         "status": row.status,
         "specialization": row.specialization,
@@ -81,6 +82,8 @@ def _response(row: CoachProfile, levels: list[uuid.UUID]) -> dict:
         "program_ids": [p.id for p in row.programs],
         "level_ids": levels,
         "certifications": list(row.certifications),
+        "note": row.note,
+        "assisted_level_ids": [lv.id for lv in row.assisted_levels],
     }
 
 
@@ -104,7 +107,6 @@ async def list_coaches(db: AsyncSession) -> list[dict]:
         (
             await db.execute(
                 select(CoachProfile).join(User, User.id == CoachProfile.user_id)
-                .where(User.deleted_at.is_(None))
                 .order_by(User.name)
             )
         ).scalars()
@@ -159,7 +161,9 @@ async def create(db: AsyncSession, payload, actor_name: str | None = None) -> tu
     whether an existing account was linked."""
     email = payload.email.strip().lower()
     user = (
-        await db.execute(select(User).where(User.email == email, User.deleted_at.is_(None)))
+        await db.execute(
+            select(User).where(func.lower(User.email) == email, User.deleted_at.is_(None))
+        )
     ).scalar_one_or_none()
     token = None
     if user is None:
@@ -221,11 +225,29 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
     if "position" in fields and payload.position and payload.position != row.position:
         if actor_id == row.user_id:
             raise _error("CONFLICT", "Peran sendiri tidak bisa diubah. Minta Head Coach lain atau admin.", 409)
+        if payload.position == "assistant":
+            # Evaluate the FINAL set of levels this coach will hold, not the
+            # one before this same request's level_ids is applied below —
+            # {position: assistant, level_ids: []} in one body must pass.
+            final_led = (
+                payload.level_ids
+                if payload.level_ids is not None
+                else (await _levels_led(db, [row.user_id])).get(row.user_id, [])
+            )
+            if final_led:
+                raise _error(
+                    "ASSISTANT_CANNOT_LEAD",
+                    "Asisten tidak bisa memegang level utama. Pindahkan level ke coach lain dulu.",
+                    409,
+                )
+        old_position = row.position
         row.position = payload.position
         await _set_role(db, row.user_id, payload.position)
+        if old_position == "assistant" and payload.position != "assistant":
+            row.assisted_levels = []
     if "name" in fields and payload.name:
         row.user.name = payload.name.strip()
-    for key in ("status", "specialization", "phone", "experience", "bio", "joined_year", "is_public"):
+    for key in ("status", "specialization", "phone", "experience", "bio", "joined_year", "is_public", "note"):
         if key in fields and not (key in ("status", "is_public") and getattr(payload, key) is None):
             setattr(row, key, getattr(payload, key))
     if "is_public" in fields and payload.is_public is not None:
@@ -253,6 +275,11 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
             await db.execute(
                 update(ClassLevel).where(ClassLevel.id.in_(wanted)).values(head_coach_id=row.user_id)
             )
+    if payload.assisted_level_ids is not None:
+        effective_position = payload.position if ("position" in fields and payload.position) else row.position
+        if effective_position != "assistant":
+            raise _error("ASSIST_ONLY_FOR_ASSISTANT", "Level yang didampingi hanya untuk posisi Asisten", 422)
+        row.assisted_levels = await _refs(db, ClassLevel, payload.assisted_level_ids, "level")
     await db.commit()
     return before
 

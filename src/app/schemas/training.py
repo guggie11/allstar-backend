@@ -184,6 +184,8 @@ class CoachProfileResponse(BaseModel):
     avatar: str | None = None
     #: Account state: "pending" until the invitation is accepted.
     account_status: str
+    #: True once the underlying account has been soft-deleted (Users & akses).
+    account_deleted: bool = False
     position: CoachPosition
     status: CoachStatus
     specialization: str | None = None
@@ -198,6 +200,9 @@ class CoachProfileResponse(BaseModel):
     #: Class levels this coach leads (class_levels.head_coach_id).
     level_ids: list[uuid.UUID]
     certifications: list[CertificationResponse]
+    note: str | None = None
+    #: Levels an assistant stands in on (position == "assistant" only).
+    assisted_level_ids: list[uuid.UUID] = []
 
 
 class _CoachFields(BaseModel):
@@ -224,6 +229,9 @@ class CoachUpdate(_CoachFields):
     program_ids: list[uuid.UUID] | None = None
     #: The full set this coach should lead; a level led by someone else moves here.
     level_ids: list[uuid.UUID] | None = None
+    note: str | None = Field(default=None, max_length=500)
+    #: Only accepted when the (resulting) position is "assistant".
+    assisted_level_ids: list[uuid.UUID] | None = None
 
 
 class CoachCreated(BaseModel):
@@ -329,3 +337,67 @@ class SlotSession(BaseModel):
     start_time: time
     end_time: time
     venue_id: uuid.UUID | None = None
+
+
+# ── Pegawai (design v6, board 5.4) ──────────────────────────────────────────
+
+StaffJob = Literal["admin_ops", "social_media", "cleaning", "other"]
+StaffStatus = Literal["active", "leave", "inactive"]
+
+
+class StaffDocumentResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    valid_until: date | None = None
+
+    model_config = {"from_attributes": True}
+
+
+class StaffDocumentCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    valid_until: date | None = None
+
+
+class StaffAccount(BaseModel):
+    user_id: uuid.UUID
+    email: str
+    account_status: str
+    role_names: list[str]
+    #: True once the underlying account has been soft-deleted (Users & akses).
+    deleted: bool = False
+
+
+class StaffResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    job: StaffJob
+    duties: str | None = None
+    phone: str | None = None
+    work_hours: str | None = None
+    status: StaffStatus
+    joined_year: int | None = None
+    note: str | None = None
+    documents: list[StaffDocumentResponse]
+    account: StaffAccount | None = None
+
+
+class _StaffFields(BaseModel):
+    job: StaffJob | None = None
+    duties: str | None = Field(default=None, max_length=200)
+    phone: str | None = Field(default=None, max_length=30)
+    work_hours: str | None = Field(default=None, max_length=100)
+    status: StaffStatus | None = None
+    joined_year: int | None = Field(default=None, ge=1990, le=2100)
+    note: str | None = Field(default=None, max_length=500)
+    #: Omitted = untouched; null or "" = lepas tautan akun.
+    account_email: str | None = Field(default=None, max_length=150)
+
+
+class StaffCreate(_StaffFields):
+    name: str = Field(min_length=1, max_length=100)
+    job: StaffJob
+    status: StaffStatus = "active"
+
+
+class StaffUpdate(_StaffFields):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
