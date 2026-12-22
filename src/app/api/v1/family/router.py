@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile
+from slowapi.util import get_remote_address
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import StreamingResponse
 
@@ -21,7 +22,9 @@ from app.api.v1.registration.router import _me, _set_session
 from app.api.v1.registration.service import family_root_id
 from app.core import storage
 from app.core.audit import audit_after_commit
+from app.core.config import settings
 from app.core.exceptions import AppException
+from app.core.security import decode_token
 from app.models.user import User
 from app.schemas.auth import TokenResponse, UserBriefResponse
 from app.schemas.common import SuccessResponse
@@ -155,6 +158,35 @@ def _parse_valid_until(raw: str | None) -> date | None:
         raise AppException("VALIDATION_ERROR", "Format tanggal salah. Gunakan YYYY-MM-DD.", 422) from None
 
 
+def _user_or_ip_key(request: Request) -> str:
+    """Rate-limit key: the authenticated user id, falling back to the remote
+    address when there is no valid bearer token. Per-user (not per-IP) so one
+    IP shared by many parents (same household, same wifi) doesn't throttle
+    them as one, and so one parent can't dodge the cap by switching devices.
+
+    Decodes the same Authorization header `get_current_user` already decodes
+    (app/api/deps.py) — this never trusts an unverified token: decode_token
+    checks the signature, same as every other authenticated request.
+    """
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        try:
+            payload = decode_token(auth[len("Bearer "):])
+        except ValueError:
+            payload = None
+        if payload and payload.get("sub"):
+            return f"user:{payload['sub']}"
+    return get_remote_address(request)
+
+
+def _upload_rate_limit() -> str:
+    """A callable, not a plain string, so tests can monkeypatch
+    settings.UPLOAD_RATE_LIMIT to something low and prove the 429 fires
+    without sending 60+ real uploads.
+    """
+    return settings.UPLOAD_RATE_LIMIT
+
+
 def _serve_file(path: Path, content_type: str, filename: str) -> StreamingResponse:
     """contract §Storage: private, no-store, nosniff, inline with an ASCII
     filename built only from a label we chose server-side — and a PDF
@@ -180,7 +212,7 @@ def _serve_file(path: Path, content_type: str, filename: str) -> StreamingRespon
 @router.put(
     "/athletes/{athlete_id}/documents/{key}", response_model=SuccessResponse[DocumentOut], status_code=201,
 )
-@limiter.limit("60/hour")
+@limiter.limit(_upload_rate_limit, key_func=_user_or_ip_key)
 async def upload_document(
     athlete_id: uuid.UUID, key: str, request: Request,
     file: UploadFile = File(...), valid_until: str | None = Form(None),
@@ -220,7 +252,7 @@ async def list_photos(athlete_id: uuid.UUID, user: User = Depends(_me), db: Asyn
 
 
 @router.post("/athletes/{athlete_id}/photos", response_model=SuccessResponse[PhotoOut], status_code=201)
-@limiter.limit("60/hour")
+@limiter.limit(_upload_rate_limit, key_func=_user_or_ip_key)
 async def add_photo(
     athlete_id: uuid.UUID, request: Request, file: UploadFile = File(...),
     user: User = Depends(_me), db: AsyncSession = Depends(get_db),
