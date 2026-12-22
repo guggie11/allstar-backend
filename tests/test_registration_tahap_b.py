@@ -27,7 +27,9 @@ from app.schemas.registration import AthleteIn
 from tests.test_admin_registrations import (
     _coach,
     _complete_checks,
+    _first_matching_date,
     _registrant,
+    _schedule,
     _schedule_and_bring_to_today,
     reviewer,  # noqa: F401  (fixture)
 )
@@ -54,7 +56,10 @@ async def _cleanup(test_db):
     await test_db.rollback()
     users = [
         u for u, in (await test_db.execute(
-            select(User.id).where(User.email.like("rev-%@example.com") | User.email.like("coachrev-%@example.com"))
+            select(User.id).where(
+                User.email.like("rev-%@example.com") | User.email.like("coachrev-%@example.com")
+                | User.email.like("fk-%@example.com")
+            )
         ))
     ]
     progs = [
@@ -81,6 +86,7 @@ async def _cleanup(test_db):
     await test_db.execute(delete(Venue).where(Venue.id.in_(rev_venue_ids)))
     mats = [m for m, in (await test_db.execute(select(CurriculumMaterial.id).where(CurriculumMaterial.name.like("Uji TB %"))))]
     await test_db.execute(delete(CurriculumMaterial).where(CurriculumMaterial.id.in_(mats)))
+    await test_db.execute(delete(TrainingTier).where(TrainingTier.name.like("Tier Uji %")))
     await test_db.execute(delete(User).where(User.id.in_(users)))
     await test_db.commit()
 
@@ -244,6 +250,53 @@ async def test_assessment_upsert_replaces_scores_and_advances_to_keputusan(async
     for entry in audit:
         assert "note" not in (entry.new_value or {})
         assert "Catatan" not in str(entry.new_value)
+
+
+@pytest.mark.asyncio
+async def test_assessment_resave_allows_already_scored_material_after_tier_deactivated(
+    async_client, test_db, actor, reviewer,  # noqa: F811
+):
+    """Review finding (MEDIUM): a material already scored for this athlete must
+    still be re-savable after its tier is deactivated; a brand-new material
+    under that same (now inactive) tier must still be rejected."""
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, slot, coach)
+    teknik_sub, _, _, _tiers = await _curriculum(test_db)
+
+    tier = TrainingTier(id=uuid.uuid4(), name=f"Tier Uji {uuid.uuid4().hex[:6]}", order_index=99, is_active=True)
+    test_db.add(tier)
+    await test_db.commit()
+    m_saved = await _material(test_db, teknik_sub.id, tier.id)
+    m_new = await _material(test_db, teknik_sub.id, tier.id)
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m_saved], [3]), headers=headers)
+    assert res.status_code == 200, res.text
+
+    tier.is_active = False
+    await test_db.commit()
+
+    # A brand-new material under the now-inactive tier is still rejected.
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m_new], [4]), headers=headers)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "ASSESSMENT_MATERIAL_INVALID"
+
+    # Re-saving the material already scored for this athlete still works.
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m_saved], [5]), headers=headers)
+    assert res.status_code == 200, res.text
+    scores = res.json()["data"]["assessment"]["scores"]
+    assert len(scores) == 1 and scores[0]["score"] == 5
+
+    # The picker (GET assessment-materials) still excludes the inactive-tier material.
+    res = await async_client.get(f"{API}/assessment-materials", headers=headers)
+    ids = {m["id"] for m in res.json()["data"]}
+    assert str(m_saved.id) not in ids
+    assert str(m_new.id) not in ids
+
+    # Sabotage: if the picker's active-tier restriction were accidentally also
+    # lifted for GET /assessment-materials, this would start failing.
+    eligible = await service._eligible_materials_map(test_db)
+    assert str(m_saved.id) not in {str(k) for k in eligible}
 
 
 # ── Suggested level vectors (contract §Suggested level) ─────────────────────
@@ -564,6 +617,130 @@ async def test_parent_me_hides_unpublished_shows_published_report(async_client, 
     assert len(mine["report"]["scores"]) == 1
 
 
+@pytest.mark.asyncio
+async def test_second_parent_sees_report_only_after_publish(async_client, test_db, actor, reviewer, auth_headers):  # noqa: F811
+    """family_owner_id: the second (linked) parent shares the family's athletes
+    and must see the same report gating as the owner (contract §Laporan)."""
+    from tests.test_family_akses import _user as _family_user
+
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    levels = await _levels(test_db)
+
+    owner, _owner_headers = await _family_user(test_db, auth_headers, relation="Ayah")
+    linked, linked_headers = await _family_user(test_db, auth_headers, relation="Ibu", family_owner_id=owner.id)
+
+    athlete = Athlete(
+        id=uuid.uuid4(), account_id=owner.id, is_self=False, name=f"Anak Keluarga TB {uuid.uuid4().hex[:6]}",
+        birth_date=date(2016, 5, 2), sex="L", experience="none", gear="advice", program_id=prog.id,
+        status="pending", reg_no=f"REG-FAM-{uuid.uuid4().hex[:4]}", submitted_at=service._now(), media_consent=False,
+        review_checks={k: True for k in ("data", "setuju", "kontak", "sehat")},
+    )
+    test_db.add(athlete)
+    await test_db.commit()
+    await test_db.refresh(athlete)
+
+    await _schedule_and_bring_to_today(async_client, test_db, headers, athlete, slot, coach)
+    res = await async_client.post(f"{API}/{athlete.id}/attendance", json={"attended": True}, headers=headers)
+    assert res.status_code == 200, res.text
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m], [3]), headers=headers)
+    assert res.status_code == 200, res.text
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+
+    res = await async_client.get("/api/v1/registration/me", headers=linked_headers)
+    assert res.status_code == 200, res.text
+    mine = next(a for a in res.json()["data"]["athletes"] if a["id"] == str(athlete.id))
+    assert mine["report"] is None  # decided but not published: second parent sees nothing yet either
+
+    res = await async_client.post(f"{API}/{athlete.id}/report", headers=headers)
+    assert res.status_code == 200, res.text
+
+    res = await async_client.get("/api/v1/registration/me", headers=linked_headers)
+    mine = next(a for a in res.json()["data"]["athletes"] if a["id"] == str(athlete.id))
+    assert mine["report"]["result"] == "diterima"
+    assert mine["report"]["level"] == "Swift"
+
+
+async def _direct_keputusan_athlete(
+    test_db, program_id, material, *, former_member=False, former_level_id=None
+):
+    """An athlete with a saved assessment, stage keputusan, built directly
+    (not through HTTP) — for cases that only need placement computed on top
+    of known former_member/former_level_id/decision fields."""
+    user = User(
+        id=uuid.uuid4(), name="Orang Tua Uji TB", email=f"rev-{uuid.uuid4().hex[:10]}@example.com",
+        password_hash=hash_password("Rahasia#2026"), status="active", is_verified=True,
+    )
+    test_db.add(user)
+    await test_db.flush()
+    test_db.add(RegistrantProfile(user_id=user.id, kind="parent", phone="081234567890", relation="Ibu"))
+    athlete = Athlete(
+        id=uuid.uuid4(), account_id=user.id, is_self=False, name=f"Anak Uji TB {uuid.uuid4().hex[:6]}",
+        birth_date=date(2016, 5, 2), sex="L", experience="none", gear="advice", program_id=program_id,
+        status="trial", reg_no=f"REG-TB-{uuid.uuid4().hex[:6]}", submitted_at=service._now(), media_consent=False,
+        trial_attended=True, review_checks={k: True for k in ("data", "setuju", "kontak", "sehat")},
+        former_member=former_member, former_level_id=former_level_id,
+    )
+    test_db.add(athlete)
+    await test_db.flush()
+    assessment = RegistrationAssessment(
+        id=uuid.uuid4(), athlete_id=athlete.id, gear_safe=True, note="Catatan uji", assessed_at=service._now(),
+    )
+    test_db.add(assessment)
+    await test_db.flush()
+    test_db.add(RegistrationAssessmentScore(
+        id=uuid.uuid4(), assessment_id=assessment.id, material_id=material.id, material_name=material.name,
+        tier_name="Pemula", tier_order=0, score=3, position=0,
+    ))
+    await test_db.commit()
+    test_db.expunge(athlete)
+    return athlete
+
+
+# ── level_change (tetap/naik/turun), contract §Owner decision 3 ────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "former_member,former_level_name,decision_level_name,expected",
+    [
+        (True, "Canopus 1", "Swift", "turun"),
+        (True, "Canopus 1", "Canopus 1", "tetap"),
+        (True, "Canopus 1", "Canopus 3", "naik"),
+        (False, None, "Swift", None),  # not a former member -> null regardless of decision
+        (True, None, "Swift", None),  # former member but no former_level_id -> null
+    ],
+)
+async def test_level_change_tetap_naik_turun(
+    async_client, test_db, actor, reviewer,  # noqa: F811
+    former_member, former_level_name, decision_level_name, expected,
+):
+    headers, _ = await reviewer()
+    await seed_training(test_db)
+    levels = await _levels(test_db)
+    prog, slot, venue = await _program(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    former_level_id = levels[former_level_name].id if former_level_name else None
+
+    athlete = await _direct_keputusan_athlete(
+        test_db, prog.id, m, former_member=former_member, former_level_id=former_level_id
+    )
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision",
+        json={"decision": "terima", "level_id": str(levels[decision_level_name].id)},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["placement"]["level_change"] == expected
+
+
 # ── Former member validation (Daftar) ───────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -581,6 +758,34 @@ async def test_former_member_requires_active_level_else_cleared(test_db):
     )
     assert body.former_member is False
     assert body.former_level_id is None
+
+
+# ── List item trial.contacted (owner: "02 Sesi coba" belum dihubungi) ──────
+
+@pytest.mark.asyncio
+async def test_list_trial_carries_contacted_flag(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+
+    _, not_contacted = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, not_contacted.id)
+    d = _first_matching_date(slot, service.club_today())
+    res = await _schedule(async_client, headers, not_contacted.id, slot, d, coach.id, contacted=False)
+    assert res.status_code == 200, res.text
+
+    prog2, slot2, _ = await _program(test_db)
+    _, contacted = await _registrant(test_db, prog2.id)
+    await _complete_checks(async_client, headers, contacted.id)
+    d2 = _first_matching_date(slot2, service.club_today())
+    res = await _schedule(async_client, headers, contacted.id, slot2, d2, coach.id, contacted=True)
+    assert res.status_code == 200, res.text
+
+    res = await async_client.get(f"{API}/", headers=headers)
+    assert res.status_code == 200, res.text
+    items = {i["id"]: i for i in res.json()["data"]["items"]}
+    assert items[str(not_contacted.id)]["trial"]["contacted"] is False
+    assert items[str(contacted.id)]["trial"]["contacted"] is True
 
 
 # ── Counts include "keputusan" (contract: Stage has 5 values) ──────────────

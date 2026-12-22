@@ -664,7 +664,7 @@ async def list_admin_registrations(
         if a.trial_session_id and a.trial_session is not None:
             sess = a.trial_session
             start, end, venue = session_schedule(sess, venues)
-            trial = ListTrialOut(date=sess.date, start=start, end=end, venue=venue)
+            trial = ListTrialOut(date=sess.date, start=start, end=end, venue=venue, contacted=a.trial_contacted)
         parent = accounts.get(a.account_id)
         items.append(AdminRegistrationItem(
             id=a.id, reg_no=a.reg_no or "", name=a.name, age=age, age_category=age_category(age),
@@ -1239,9 +1239,17 @@ async def list_levels(db: AsyncSession) -> list[LevelOut]:
 
 
 async def _eligible_materials_map(
-    db: AsyncSession,
+    db: AsyncSession, *, active_tiers_only: bool = True
 ) -> dict[uuid.UUID, tuple[CurriculumMaterial, TrainingTier, CurriculumCategory, str]]:
-    """material_id -> (material, tier, subcategory, top_code), active Teknik/Trik materials only."""
+    """material_id -> (material, tier, subcategory, top_code), active Teknik/Trik materials.
+
+    `active_tiers_only=True` (the picker, GET /assessment-materials, and new
+    scores on PUT /assessment) excludes materials whose tier was deactivated
+    after the fact. `active_tiers_only=False` is for re-saving an athlete's
+    already-scored materials: the material itself must still be active and
+    Teknik/Trik, but a tier deactivated later must not block re-saving scores
+    that already existed under it (contract: re-save after a tier is retired).
+    """
     categories = (await db.execute(select(CurriculumCategory))).scalars().all()
     cat_by_id = {c.id: c for c in categories}
 
@@ -1252,7 +1260,10 @@ async def _eligible_materials_map(
         parent = cat_by_id.get(sub.parent_id)
         return parent.code if parent else None
 
-    tiers = {t.id: t for t in await _active_tiers(db)}
+    if active_tiers_only:
+        tiers = {t.id: t for t in await _active_tiers(db)}
+    else:
+        tiers = {t.id: t for t in (await db.execute(select(TrainingTier))).scalars().all()}
     materials = (
         await db.execute(select(CurriculumMaterial).where(CurriculumMaterial.is_active.is_(True)))
     ).scalars().all()
@@ -1332,7 +1343,20 @@ async def upsert_assessment(
         )
     eligible = await _eligible_materials_map(db)
     requested = {s.material_id for s in body.scores}
-    if requested - set(eligible.keys()):
+    already_saved_ids = {s.material_id for s in athlete.assessment.scores} if athlete.assessment else set()
+    missing = requested - set(eligible.keys())
+    if missing:
+        # Contract: a material already in this athlete's saved assessment may be
+        # re-saved even if its tier was deactivated meanwhile — only brand-new
+        # materials require an active tier. The material itself must still be
+        # active and under Teknik/Trik either way.
+        resaved_missing = missing & already_saved_ids
+        if resaved_missing:
+            eligible_any_tier = await _eligible_materials_map(db, active_tiers_only=False)
+            still_invalid = resaved_missing - set(eligible_any_tier.keys())
+            missing = (missing - resaved_missing) | still_invalid
+            eligible.update({mid: eligible_any_tier[mid] for mid in resaved_missing - still_invalid})
+    if missing:
         raise AppException(
             "ASSESSMENT_MATERIAL_INVALID", "Ada trik yang tidak dikenal, tidak aktif, atau bukan Teknik/Trik.", 422
         )

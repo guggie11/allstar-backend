@@ -258,6 +258,7 @@ class ListTrialOut(BaseModel):
     start: time
     end: time
     venue: str | None
+    contacted: bool
 
 
 class AdminRegistrationItem(BaseModel):
