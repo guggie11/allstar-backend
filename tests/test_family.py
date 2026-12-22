@@ -10,7 +10,7 @@ from app.api.v1.family import service as family_service
 from app.api.v1.registration.service import club_today
 from app.core.seed import seed_roles
 from app.models.audit import AuditLog
-from app.models.family import AthleteContact, AthleteInjury, AthleteProfile
+from app.models.family import AthleteContact, AthleteFile, AthleteInjury, AthleteProfile
 from app.models.notification import Notification
 from app.models.rbac import Role, UserRole
 from app.models.registration import Athlete, RegistrantProfile, RegistrationConsent
@@ -26,6 +26,7 @@ async def _cleanup(test_db):
     await test_db.rollback()
     users = [u for u, in (await test_db.execute(select(User.id).where(User.email.like("fam-%@example.com"))))]
     athletes = [a for a, in (await test_db.execute(select(Athlete.id).where(Athlete.account_id.in_(users))))]
+    await test_db.execute(delete(AthleteFile).where(AthleteFile.athlete_id.in_(athletes)))
     await test_db.execute(delete(AthleteContact).where(AthleteContact.athlete_id.in_(athletes)))
     await test_db.execute(delete(AthleteInjury).where(AthleteInjury.athlete_id.in_(athletes)))
     await test_db.execute(delete(AthleteProfile).where(AthleteProfile.athlete_id.in_(athletes)))
@@ -121,8 +122,11 @@ async def test_detail_has_every_section_and_static_documents(async_client, test_
     }
     assert d["health"]["height_cm"] is None and d["health"]["weight_kg"] is None
     assert d["gear"]["registration_gear"] == "advice"
-    assert [doc["key"] for doc in d["documents"]] == ["birth_cert", "health_letter", "photo"]
-    assert all(doc["status"] == "missing" for doc in d["documents"])
+    assert [doc["key"] for doc in d["documents"]] == ["birth_cert", "school_card", "health_letter", "pas_photo"]
+    assert all(doc["status"] == "missing" and doc["file"] is None for doc in d["documents"])
+    assert d["cover"] is None
+    assert d["photo_count"] == 0
+    assert d["cover_photo_id"] is None
 
 
 async def test_an_adult_athletes_school_section_is_absent(async_client, test_db, create_test_user, auth_headers):
