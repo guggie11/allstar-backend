@@ -460,3 +460,107 @@ async def test_former_member_requires_active_level_else_cleared(test_db):
     )
     assert body.former_member is False
     assert body.former_level_id is None
+
+
+# ── Counts include "keputusan" (contract: Stage has 5 values) ──────────────
+
+@pytest.mark.asyncio
+async def test_counts_include_keputusan_and_total_stays_consistent(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+
+    before = (await async_client.get(f"{API}/", headers=headers)).json()["data"]["counts"]
+
+    await _registrant(test_db, prog.id)  # baru
+
+    # Each trial-bearing athlete gets its OWN program/slot: _schedule_and_bring_to_today
+    # moves a session's date to "today", and two athletes sharing one slot would
+    # collide on uq_trial_sessions_slot_date the second time this runs.
+    jadwal_prog, jadwal_slot, _ = await _program(test_db)
+    _, jadwal_athlete = await _registrant(test_db, jadwal_prog.id)
+    await _complete_checks(async_client, headers, jadwal_athlete.id)
+    await _schedule_and_bring_to_today(async_client, test_db, headers, jadwal_athlete, jadwal_slot, await _coach(test_db))  # jadwal
+
+    asesmen_prog, asesmen_slot, _ = await _program(test_db)
+    await _to_asesmen(async_client, test_db, headers, asesmen_prog, asesmen_slot, await _coach(test_db))  # asesmen
+
+    keputusan_prog, keputusan_slot, _ = await _program(test_db)
+    await _to_keputusan(
+        async_client, test_db, headers, keputusan_prog, keputusan_slot, await _coach(test_db), [m]
+    )  # keputusan
+
+    await _registrant(
+        test_db, prog.id, status="declined", decision_reason="Usia belum memenuhi",
+        decided_at=service._now(),
+    )  # selesai
+
+    after = (await async_client.get(f"{API}/", headers=headers)).json()["data"]["counts"]
+    assert after["baru"] - before["baru"] == 1
+    assert after["jadwal"] - before["jadwal"] == 1
+    assert after["asesmen"] - before["asesmen"] == 1
+    assert after["keputusan"] - before["keputusan"] == 1
+    assert after["selesai"] - before["selesai"] == 1
+    assert after["semua"] - before["semua"] == 5
+    assert after["semua"] == (
+        after["baru"] + after["jadwal"] + after["asesmen"] + after["keputusan"] + after["selesai"]
+    )
+
+
+# ── Parent AthleteOut carries former_member for draft pre-fill ──────────────
+
+@pytest.mark.asyncio
+async def test_draft_returns_and_keeps_former_member_fields(async_client, test_db, actor):  # noqa: F811
+    from unittest.mock import AsyncMock, patch
+
+    from app.core.config import settings
+
+    monkeypatch_open = settings.REGISTRATION_OPEN
+    settings.REGISTRATION_OPEN = True
+    try:
+        prog, slot, venue = await _program(test_db)
+        levels = await _levels(test_db)
+        email = f"rev-{uuid.uuid4().hex[:10]}@example.com"
+        with patch("app.api.v1.auth.email.send_verification_email", new=AsyncMock()):
+            res = await async_client.post(
+                "/api/v1/registration/account",
+                json={
+                    "kind": "parent", "name": "Orang Tua Uji TB", "email": email, "password": "Rahasia#2026",
+                    "phone": "081234567890", "relation": "Ibu",
+                },
+            )
+        assert res.status_code == 201, res.text
+        headers = {
+            "Authorization": f"Bearer {res.json()['data']['access_token']}",
+            "X-CSRF-Token": res.cookies.get("csrf_token", ""),
+        }
+
+        body = {
+            "name": "Anak Mantan Member", "birth_date": "2016-01-01", "sex": "L", "experience": "none",
+            "gear": "advice", "emergency_same_as_account": True, "program_id": str(prog.id),
+            "former_member": True, "former_level_id": str(levels["Swift"].id),
+        }
+        res = await async_client.post("/api/v1/registration/athletes", json=body, headers=headers)
+        assert res.status_code == 201, res.text
+        created = res.json()["data"]
+        assert created["former_member"] is True
+        assert created["former_level_id"] == str(levels["Swift"].id)
+        assert created["former_level"] == {"id": str(levels["Swift"].id), "name": "Swift"}
+        athlete_id = created["id"]
+
+        res = await async_client.get("/api/v1/registration/me", headers=headers)
+        mine = next(a for a in res.json()["data"]["athletes"] if a["id"] == athlete_id)
+        assert mine["former_member"] is True
+        assert mine["former_level_id"] == str(levels["Swift"].id)
+
+        # update keeps them clear when former_member turns False
+        body["former_member"] = False
+        body["former_level_id"] = None
+        res = await async_client.put(f"/api/v1/registration/athletes/{athlete_id}", json=body, headers=headers)
+        assert res.status_code == 200, res.text
+        assert res.json()["data"]["former_member"] is False
+        assert res.json()["data"]["former_level_id"] is None
+        assert res.json()["data"]["former_level"] is None
+    finally:
+        settings.REGISTRATION_OPEN = monkeypatch_open

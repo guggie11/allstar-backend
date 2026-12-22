@@ -226,6 +226,9 @@ class AthleteOut(BaseModel):
     trial: ParentTrialOut | None = None
     decision: ParentDecisionOut | None = None
     report: "ParentReportOut | None" = None
+    former_member: bool = False
+    former_level_id: uuid.UUID | None = None
+    former_level: "LevelRef | None" = None
 
 
 class RegistrationOut(BaseModel):
@@ -280,6 +283,7 @@ class Counts(BaseModel):
     baru: int
     jadwal: int
     asesmen: int
+    keputusan: int
     selesai: int
     baru_menunggu_2_hari: int
 

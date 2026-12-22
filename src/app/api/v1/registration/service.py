@@ -338,6 +338,8 @@ def athlete_out(a: Athlete, today: date | None = None, venues: dict[uuid.UUID, s
         program_name=a.program.name if a.program else "", status=a.status, reg_no=a.reg_no,
         submitted_at=a.submitted_at, media_consent=a.media_consent, trial=trial, decision=decision,
         report=parent_report_out(a, venues),
+        former_member=a.former_member, former_level_id=a.former_level_id,
+        former_level=LevelRef(id=a.former_level.id, name=a.former_level.name) if a.former_level else None,
     )
 
 
@@ -635,6 +637,7 @@ async def list_admin_registrations(
         baru=sum(1 for _, s, _ in enriched if s == "baru"),
         jadwal=sum(1 for _, s, _ in enriched if s == "jadwal"),
         asesmen=sum(1 for _, s, _ in enriched if s == "asesmen"),
+        keputusan=sum(1 for _, s, _ in enriched if s == "keputusan"),
         selesai=sum(1 for _, s, _ in enriched if s == "selesai"),
         baru_menunggu_2_hari=sum(1 for _, s, wd in enriched if s == "baru" and wd >= 2),
     )
