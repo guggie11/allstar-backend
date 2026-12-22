@@ -450,6 +450,40 @@ async def test_another_familys_athlete_photo_is_404(async_client, test_db, creat
     assert res.status_code == 404 and res.json()["error"]["code"] == "ATHLETE_NOT_FOUND"
 
 
+async def test_sibling_athletes_photo_is_404_via_the_wrong_athlete_url(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    """Two children of the SAME family: one parent, two athletes. Using
+    athlete A's url with athlete B's photo id must 404 — ownership of the
+    athlete in the URL is not enough, the photo must belong to THAT athlete.
+    """
+    prog = await _program(test_db)
+    user, athlete_a, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    athlete_b = Athlete(
+        id=uuid.uuid4(), account_id=user.id, is_self=False, name="Adik Konkuren",
+        birth_date=date(2018, 3, 1), sex="L", experience="none", gear="advice",
+        program_id=prog, status="pending", reg_no=f"REG-2612-{uuid.uuid4().hex[:4]}", media_consent=False,
+    )
+    test_db.add(athlete_b)
+    await test_db.commit()
+    await test_db.refresh(athlete_b)
+
+    photo_b = (await _upload_photo(async_client, headers, athlete_b.id, _plain_jpeg())).json()["data"]
+
+    res = await async_client.get(f"{API}/athletes/{athlete_a.id}/photos/{photo_b['id']}/file", headers=headers)
+    assert res.status_code == 404 and res.json()["error"]["code"] == "PHOTO_NOT_FOUND"
+
+    res = await async_client.put(f"{API}/athletes/{athlete_a.id}/photos/{photo_b['id']}/cover", headers=headers)
+    assert res.status_code == 404 and res.json()["error"]["code"] == "PHOTO_NOT_FOUND"
+
+    res = await async_client.delete(f"{API}/athletes/{athlete_a.id}/photos/{photo_b['id']}", headers=headers)
+    assert res.status_code == 404 and res.json()["error"]["code"] == "PHOTO_NOT_FOUND"
+
+    # The photo is untouched: still fetchable via its real (sibling B) URL.
+    res = await async_client.get(f"{API}/athletes/{athlete_b.id}/photos/{photo_b['id']}/file", headers=headers)
+    assert res.status_code == 200
+
+
 async def test_thumb_vs_full_size_param(async_client, test_db, create_test_user, auth_headers):
     prog = await _program(test_db)
     _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)

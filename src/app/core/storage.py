@@ -149,14 +149,37 @@ def thumb_path(athlete_id: uuid.UUID, file_id: uuid.UUID) -> Path:
     return _resolve_inside_root(athlete_dir(athlete_id) / f"{file_id}_t.jpg")
 
 
+def _ensure_private_dir(d: Path) -> None:
+    """Create d (and any missing parents under the private root) then force
+    0700 on every level, root included — mkdir's mode is weakened by umask,
+    so the directory bits are never guaranteed without this (contract
+    §Storage & security: explicit 0700 directories / 0600 files).
+    """
+    d.mkdir(parents=True, exist_ok=True)
+    root = root_dir().resolve()
+    cur = d.resolve()
+    while True:
+        os.chmod(cur, 0o700)
+        if cur == root:
+            break
+        parent = cur.parent
+        if parent == cur:  # reached the filesystem root; PRIVATE_UPLOAD_DIR is misconfigured
+            break
+        cur = parent
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
-    """Write to a temp name, fsync, then rename (contract §Storage)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Write to a temp name, fchmod 0600, fsync, then rename (contract
+    §Storage): the file is 0600 before it ever appears under its real name,
+    not loosened-then-tightened after the fact.
+    """
+    _ensure_private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     with open(tmp, "wb") as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+        os.fchmod(f.fileno(), 0o600)
     os.replace(tmp, path)
 
 
