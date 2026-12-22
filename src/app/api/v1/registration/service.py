@@ -433,6 +433,12 @@ async def delete_athlete(db: AsyncSession, user_id: uuid.UUID, athlete_id: uuid.
     athlete = await _own_draft(db, root, athlete_id)
     await db.delete(athlete)
     await db.commit()
+    # Drafts never reach the family endpoints that create athlete_files (they
+    # require a non-draft athlete), so this is a no-op in practice today —
+    # kept so a future hard-delete path doesn't silently leave files behind.
+    from app.core import storage
+
+    storage.remove_athlete_dir(athlete_id)
 
 
 async def _reload(db: AsyncSession, athlete_id: uuid.UUID) -> Athlete:

@@ -196,13 +196,37 @@ class ConsentsOut(BaseModel):
     ai: ConsentItem
 
 
-# ── Documents (static, Tahap 1) ─────────────────────────────────────────────
+# ── Documents & gallery (Profil anak Tahap 3 — Dokumen & Galeri foto) ──────
+
+DocumentStatus = Literal["missing", "uploaded", "expiring", "expired"]
+
+
+class DocumentFileOut(BaseModel):
+    id: uuid.UUID
+    content_type: str
+    uploaded_at: UTCDateTime
+    valid_until: date | None
+    is_pdf: bool
+
 
 class DocumentOut(BaseModel):
     key: str
     label: str
-    status: Literal["missing"]
     required: bool
+    status: DocumentStatus
+    file: DocumentFileOut | None
+
+
+class PhotoOut(BaseModel):
+    id: uuid.UUID
+    uploaded_at: UTCDateTime
+    is_cover: bool
+    width: int | None
+    height: int | None
+
+
+class AthleteCoverOut(BaseModel):
+    id: uuid.UUID
 
 
 # ── Athlete header / list / detail ──────────────────────────────────────────
@@ -225,6 +249,7 @@ class AthleteSummaryOut(BaseModel):
     coach: None = None
     submitted_at: UTCDateTime | None
     age: int
+    cover_photo_id: uuid.UUID | None = None
 
 
 class AccountHolderOut(BaseModel):
@@ -247,6 +272,8 @@ class AthleteDetailOut(AthleteSummaryOut):
     injuries: list[InjuryOut]
     consents: ConsentsOut
     documents: list[DocumentOut]
+    cover: AthleteCoverOut | None = None
+    photo_count: int = 0
 
 
 # ── Keluarga & akses, Tahap 2 (desain v6, papan 3.8/3.8b, 2.3) ──────────────

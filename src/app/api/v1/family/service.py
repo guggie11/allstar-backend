@@ -6,9 +6,10 @@ father/mother family check — nothing else here should duplicate the check.
 """
 import secrets
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,12 +20,14 @@ from app.api.v1.registration.service import (
     get_profile,
     registrant_role,
 )
+from app.core import storage
 from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.core.security import hash_password, sha256_hex, verify_password
 from app.models.family import (
     MAX_CONTACTS_PER_ATHLETE,
     AthleteContact,
+    AthleteFile,
     AthleteInjury,
     AthleteProfile,
     FamilyInvitation,
@@ -36,6 +39,7 @@ from app.models.user import User
 from app.schemas.family import (
     SECTION_SCHEMAS,
     AccountHolderOut,
+    AthleteCoverOut,
     AthleteDetailOut,
     AthleteSummaryOut,
     ConsentIn,
@@ -43,6 +47,7 @@ from app.schemas.family import (
     ConsentsOut,
     ContactIn,
     ContactOut,
+    DocumentFileOut,
     DocumentOut,
     FamilyInvitationOut,
     FamilyMembersOut,
@@ -53,16 +58,26 @@ from app.schemas.family import (
     InjuryOut,
     InvitationChildBrief,
     InvitationLookupOut,
+    PhotoOut,
     ProgramRef,
     SchoolOut,
 )
 
-#: Tahap 1 static document list (contract §Backend GET /family/athletes/{id}).
-_DOCUMENTS = [
-    {"key": "birth_cert", "label": "Akta kelahiran", "status": "missing", "required": True},
-    {"key": "health_letter", "label": "Surat keterangan sehat", "status": "missing", "required": True},
-    {"key": "photo", "label": "Pas foto", "status": "missing", "required": False},
+#: Document slots, in the order the contract's GET /family/athletes/{id} wants
+#: them (contract §API). "status" is always computed, never stored directly.
+_DOCUMENT_DEFS = [
+    {"key": "birth_cert", "label": "Akta kelahiran", "required": True},
+    {"key": "school_card", "label": "Kartu pelajar / rapor", "required": False},
+    {"key": "health_letter", "label": "Surat keterangan sehat", "required": True},
+    {"key": "pas_photo", "label": "Pas foto", "required": False},
 ]
+_DOCUMENT_KEYS = {d["key"] for d in _DOCUMENT_DEFS}
+#: A health_letter's valid_until may not reach further than this into the future.
+_VALID_UNTIL_MAX_FUTURE = timedelta(days=365 * 3)
+#: contract: "expiring = valid_until within 30 days (WIB club_today)".
+_EXPIRING_WINDOW = timedelta(days=30)
+#: contract D4: gallery max 20 photos per child.
+GALLERY_MAX_PHOTOS = 20
 
 
 def _not_found() -> AppException:
@@ -123,11 +138,11 @@ def _updated_by_role(updated_by: uuid.UUID | None, family_ids: set[uuid.UUID]) -
     return "parent" if updated_by in family_ids else "admin"
 
 
-def _summary(a: Athlete, today: date) -> AthleteSummaryOut:
+def _summary(a: Athlete, today: date, cover_photo_id: uuid.UUID | None = None) -> AthleteSummaryOut:
     return AthleteSummaryOut(
         id=a.id, is_self=a.is_self, name=a.name, first_name=first_name(a.name), initials=initials(a.name),
         reg_no=a.reg_no, status=a.status, program=ProgramRef(id=a.program_id, name=a.program.name if a.program else ""),
-        submitted_at=a.submitted_at, age=age_on(a.birth_date, today),
+        submitted_at=a.submitted_at, age=age_on(a.birth_date, today), cover_photo_id=cover_photo_id,
     )
 
 
@@ -149,11 +164,27 @@ async def _family_athletes_ordered(db: AsyncSession, root: uuid.UUID) -> list[At
     )
 
 
+async def _cover_ids(db: AsyncSession, athlete_ids: list[uuid.UUID]) -> dict[uuid.UUID, uuid.UUID]:
+    """athlete_id -> cover photo id, for every athlete that has one (batched,
+    so list_family_athletes doesn't run one query per child)."""
+    if not athlete_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(AthleteFile.athlete_id, AthleteFile.id).where(
+                AthleteFile.athlete_id.in_(athlete_ids), AthleteFile.kind == "gallery", AthleteFile.is_cover.is_(True),
+            )
+        )
+    ).all()
+    return dict(rows)
+
+
 async def list_family_athletes(db: AsyncSession, user: User) -> list[AthleteSummaryOut]:
     root = await family_root_id(db, user.id)
     rows = await _family_athletes_ordered(db, root)
     today = club_today()
-    return [_summary(a, today) for a in rows]
+    covers = await _cover_ids(db, [a.id for a in rows])
+    return [_summary(a, today, covers.get(a.id)) for a in rows]
 
 
 async def _consents_out(db: AsyncSession, athlete: Athlete) -> ConsentsOut:
@@ -241,8 +272,23 @@ async def get_athlete_detail(db: AsyncSession, user: User, athlete_id: uuid.UUID
         updated_by_role=role(profile.gear_updated_by, family_ids),
     )
 
+    cover_id = (
+        await db.execute(
+            select(AthleteFile.id).where(
+                AthleteFile.athlete_id == athlete_id, AthleteFile.kind == "gallery", AthleteFile.is_cover.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    photo_count = len(
+        (
+            await db.execute(
+                select(AthleteFile.id).where(AthleteFile.athlete_id == athlete_id, AthleteFile.kind == "gallery")
+            )
+        ).all()
+    )
+
     return AthleteDetailOut(
-        **_summary(athlete, today).model_dump(),
+        **_summary(athlete, today, cover_id).model_dump(),
         sex=athlete.sex, birth_date=athlete.birth_date,
         general=general, school=school, health=health, gear=gear,
         account_holder=AccountHolderOut(
@@ -267,7 +313,9 @@ async def get_athlete_detail(db: AsyncSession, user: User, athlete_id: uuid.UUID
             for i in injuries
         ],
         consents=await _consents_out(db, athlete),
-        documents=[DocumentOut(**d) for d in _DOCUMENTS],
+        documents=await _documents_out(db, athlete_id),
+        cover=AthleteCoverOut(id=cover_id) if cover_id is not None else None,
+        photo_count=photo_count,
     )
 
 
@@ -486,6 +534,266 @@ async def set_consent(db: AsyncSession, user: User, athlete_id: uuid.UUID, body:
     if body.kind == "media":
         athlete.media_consent = body.granted
     await db.commit()
+
+
+# ── Dokumen & Galeri foto, Tahap 3 (desain v6, papan 3.x Profil anak) ───────
+
+def _document_not_found() -> AppException:
+    return AppException("DOCUMENT_NOT_FOUND", "Dokumen tidak ditemukan.", 404)
+
+
+def _photo_not_found() -> AppException:
+    return AppException("PHOTO_NOT_FOUND", "Foto tidak ditemukan.", 404)
+
+
+def _photo_limit() -> AppException:
+    return AppException("PHOTO_LIMIT", "Maksimal 20 foto per anak. Hapus foto lama dulu.", 409)
+
+
+def document_label(key: str) -> str:
+    return next(d["label"] for d in _DOCUMENT_DEFS if d["key"] == key)
+
+
+def _document_status(key: str, file: AthleteFile | None, today: date) -> str:
+    """contract §API: expiring/expired only ever apply to health_letter;
+    every other kind is just missing or uploaded.
+    """
+    if file is None:
+        return "missing"
+    if key != "health_letter" or file.valid_until is None:
+        return "uploaded"
+    if file.valid_until < today:
+        return "expired"
+    if file.valid_until - today <= _EXPIRING_WINDOW:
+        return "expiring"
+    return "uploaded"
+
+
+def document_out(file: AthleteFile, key: str) -> DocumentOut:
+    d = next(d for d in _DOCUMENT_DEFS if d["key"] == key)
+    return DocumentOut(
+        key=key, label=d["label"], required=d["required"], status=_document_status(key, file, club_today()),
+        file=DocumentFileOut(
+            id=file.id, content_type=file.content_type, uploaded_at=file.created_at,
+            valid_until=file.valid_until, is_pdf=file.content_type == "application/pdf",
+        ),
+    )
+
+
+async def _get_document(db: AsyncSession, athlete_id: uuid.UUID, key: str) -> AthleteFile | None:
+    return (
+        await db.execute(select(AthleteFile).where(AthleteFile.athlete_id == athlete_id, AthleteFile.kind == key))
+    ).scalar_one_or_none()
+
+
+async def _documents_out(db: AsyncSession, athlete_id: uuid.UUID) -> list[DocumentOut]:
+    rows = (
+        await db.execute(
+            select(AthleteFile).where(AthleteFile.athlete_id == athlete_id, AthleteFile.kind.in_(_DOCUMENT_KEYS))
+        )
+    ).scalars().all()
+    by_kind = {r.kind: r for r in rows}
+    today = club_today()
+    out = []
+    for d in _DOCUMENT_DEFS:
+        file = by_kind.get(d["key"])
+        file_out = None
+        if file is not None:
+            file_out = DocumentFileOut(
+                id=file.id, content_type=file.content_type, uploaded_at=file.created_at,
+                valid_until=file.valid_until, is_pdf=file.content_type == "application/pdf",
+            )
+        out.append(DocumentOut(
+            key=d["key"], label=d["label"], required=d["required"],
+            status=_document_status(d["key"], file, today), file=file_out,
+        ))
+    return out
+
+
+@dataclass
+class DocumentUploadResult:
+    file: AthleteFile
+    replaced: bool
+
+
+async def upload_document(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, key: str, upload, valid_until: date | None,
+) -> DocumentUploadResult:
+    """Validate, process and store one document (contract §API PUT
+    .../documents/{key}): write the file first, THEN insert the row — if the
+    DB step fails, the just-written file is removed again (never the other
+    way around, which would leave a row pointing at nothing).
+    """
+    if key not in _DOCUMENT_KEYS:
+        raise _document_not_found()
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    today = club_today()
+    if key == "health_letter":
+        if valid_until is None:
+            raise AppException("VALID_UNTIL_REQUIRED", "Isi tanggal berlaku surat.", 422)
+        if valid_until > today + _VALID_UNTIL_MAX_FUTURE:
+            raise AppException("VALID_UNTIL_TOO_FAR", "Tanggal berlaku maksimal 3 tahun dari sekarang.", 422)
+    else:
+        valid_until = None
+
+    raw = await storage.read_upload_capped(upload)
+    file_id = uuid.uuid4()
+    if storage.is_pdf(raw):
+        storage.save_pdf_file(athlete.id, file_id, raw)
+        content_type, ext, width, height, has_thumb = "application/pdf", "pdf", None, None, False
+    else:
+        processed = storage.detect_and_process_image(raw)
+        storage.save_image_files(athlete.id, file_id, processed)
+        content_type, ext = "image/jpeg", "jpg"
+        width, height, has_thumb = processed.width, processed.height, True
+
+    existing = await _get_document(db, athlete.id, key)
+    new_row = AthleteFile(
+        id=file_id, athlete_id=athlete.id, kind=key, content_type=content_type, ext=ext,
+        size_bytes=len(raw), width=width, height=height, has_thumb=has_thumb,
+        valid_until=valid_until, is_cover=False, uploaded_by=user.id,
+    )
+    try:
+        if existing is not None:
+            await db.delete(existing)
+            await db.flush()
+        db.add(new_row)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        storage.remove_file(athlete.id, file_id, ext, has_thumb)
+        raise
+    await db.refresh(new_row)
+
+    if existing is not None:
+        storage.remove_file(athlete.id, existing.id, existing.ext, existing.has_thumb)
+    return DocumentUploadResult(file=new_row, replaced=existing is not None)
+
+
+async def delete_document(db: AsyncSession, user: User, athlete_id: uuid.UUID, key: str) -> AthleteFile:
+    if key not in _DOCUMENT_KEYS:
+        raise _document_not_found()
+    athlete = await _own_athlete(db, user, athlete_id)
+    existing = await _get_document(db, athlete.id, key)
+    if existing is None:
+        raise _document_not_found()
+    await db.delete(existing)
+    await db.commit()
+    storage.remove_file(athlete.id, existing.id, existing.ext, existing.has_thumb)
+    return existing
+
+
+async def get_document_file(db: AsyncSession, user: User, athlete_id: uuid.UUID, key: str):
+    if key not in _DOCUMENT_KEYS:
+        raise _document_not_found()
+    athlete = await _own_athlete(db, user, athlete_id)
+    file = await _get_document(db, athlete.id, key)
+    if file is None:
+        raise _document_not_found()
+    return file, storage.file_path(athlete.id, file.id, file.ext)
+
+
+def photo_out(file: AthleteFile) -> PhotoOut:
+    return PhotoOut(id=file.id, uploaded_at=file.created_at, is_cover=file.is_cover, width=file.width, height=file.height)
+
+
+async def _gallery_count(db: AsyncSession, athlete_id: uuid.UUID) -> int:
+    rows = await db.execute(select(AthleteFile.id).where(AthleteFile.athlete_id == athlete_id, AthleteFile.kind == "gallery"))
+    return len(rows.all())
+
+
+async def list_photos(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> list[AthleteFile]:
+    athlete = await _own_athlete(db, user, athlete_id)
+    return list(
+        (
+            await db.execute(
+                select(AthleteFile).where(AthleteFile.athlete_id == athlete.id, AthleteFile.kind == "gallery")
+                .order_by(AthleteFile.created_at.desc())
+            )
+        ).scalars().all()
+    )
+
+
+async def add_photo(db: AsyncSession, user: User, athlete_id: uuid.UUID, upload) -> AthleteFile:
+    """The athlete row is locked for the whole check-then-insert (contract:
+    '21st -> 409 PHOTO_LIMIT, count under the athlete FOR UPDATE lock') —
+    the same shape as add_contact's 6-contact cap.
+    """
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    count = await _gallery_count(db, athlete.id)
+    if count >= GALLERY_MAX_PHOTOS:
+        raise _photo_limit()
+
+    raw = await storage.read_upload_capped(upload)
+    processed = storage.detect_and_process_image(raw)
+    file_id = uuid.uuid4()
+    storage.save_image_files(athlete.id, file_id, processed)
+    row = AthleteFile(
+        id=file_id, athlete_id=athlete.id, kind="gallery", content_type="image/jpeg", ext="jpg",
+        size_bytes=len(raw), width=processed.width, height=processed.height, has_thumb=True,
+        valid_until=None, is_cover=(count == 0), uploaded_by=user.id,
+    )
+    try:
+        db.add(row)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        storage.remove_file(athlete.id, file_id, "jpg", True)
+        raise
+    await db.refresh(row)
+    return row
+
+
+async def _own_photo(db: AsyncSession, athlete_id: uuid.UUID, photo_id: uuid.UUID) -> AthleteFile:
+    photo = await db.get(AthleteFile, photo_id)
+    if photo is None or photo.athlete_id != athlete_id or photo.kind != "gallery":
+        raise _photo_not_found()
+    return photo
+
+
+async def set_cover(db: AsyncSession, user: User, athlete_id: uuid.UUID, photo_id: uuid.UUID) -> AthleteFile:
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    photo = await _own_photo(db, athlete.id, photo_id)
+    if not photo.is_cover:
+        await db.execute(
+            update(AthleteFile)
+            .where(AthleteFile.athlete_id == athlete.id, AthleteFile.kind == "gallery", AthleteFile.is_cover.is_(True))
+            .values(is_cover=False)
+        )
+        photo.is_cover = True
+    await db.commit()
+    await db.refresh(photo)
+    return photo
+
+
+async def delete_photo(db: AsyncSession, user: User, athlete_id: uuid.UUID, photo_id: uuid.UUID) -> AthleteFile:
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    photo = await _own_photo(db, athlete.id, photo_id)
+    was_cover = photo.is_cover
+    await db.delete(photo)
+    await db.flush()
+    if was_cover:
+        newest = (
+            await db.execute(
+                select(AthleteFile).where(AthleteFile.athlete_id == athlete.id, AthleteFile.kind == "gallery")
+                .order_by(AthleteFile.created_at.desc())
+            )
+        ).scalars().first()
+        if newest is not None:
+            newest.is_cover = True
+    await db.commit()
+    storage.remove_file(athlete.id, photo.id, photo.ext, photo.has_thumb)
+    return photo
+
+
+async def get_photo_file(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, photo_id: uuid.UUID, size: str,
+):
+    athlete = await _own_athlete(db, user, athlete_id)
+    photo = await _own_photo(db, athlete.id, photo_id)
+    if size == "thumb" and photo.has_thumb:
+        return photo, storage.thumb_path(athlete.id, photo.id)
+    return photo, storage.file_path(athlete.id, photo.id, photo.ext)
 
 
 # ── Keluarga & akses, Tahap 2 (desain v6, papan 3.8/3.8b, 2.3) ──────────────
