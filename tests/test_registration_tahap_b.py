@@ -1,0 +1,451 @@
+"""Tahap B pendaftaran — asesmen, penempatan & keputusan, laporan (contract tahap-b.md)."""
+import uuid
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import delete, select
+
+from app.api.v1.registration import service
+from app.core.curriculum_seed import seed_curriculum_categories
+from app.core.training_seed import seed_training
+from app.models.audit import AuditLog
+from app.models.coach import CoachProfile
+from app.models.curriculum import CurriculumCategory, CurriculumMaterial
+from app.models.registration import Athlete, RegistrantProfile, TrialSession
+from app.models.training import ClassLevel, Program, ProgramSlot, TrainingTier, Venue
+from app.models.user import User
+from app.schemas.registration import AthleteIn
+from tests.test_admin_registrations import (
+    _coach,
+    _complete_checks,
+    _registrant,
+    _schedule_and_bring_to_today,
+    reviewer,  # noqa: F401  (fixture)
+)
+from tests.test_admin_registrations import (
+    _program as _program_raw,
+)
+from tests.test_training import actor  # noqa: F401  (fixture)
+
+API = "/api/v1/admin/registrations"
+
+
+async def _program(test_db, *args, **kwargs):
+    """Like test_admin_registrations._program, but seeds training reference
+    data first — this file's tests must not depend on another test file
+    having already seeded tiers/levels earlier in the run (seed_training is
+    a no-op once ANY of its tables is non-empty, e.g. a bare Venue row)."""
+    await seed_training(test_db)
+    return await _program_raw(test_db, *args, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup(test_db):
+    yield
+    await test_db.rollback()
+    users = [
+        u for u, in (await test_db.execute(
+            select(User.id).where(User.email.like("rev-%@example.com") | User.email.like("coachrev-%@example.com"))
+        ))
+    ]
+    progs = [
+        p for p, in (await test_db.execute(
+            select(Program.id).where(Program.name.like("Tb prog %") | Program.name.like("Rev prog %"))
+        ))
+    ]
+    slots = [s for s, in (await test_db.execute(select(ProgramSlot.id).where(ProgramSlot.program_id.in_(progs))))]
+    rev_venue_ids = [
+        v for v, in (await test_db.execute(
+            select(Venue.id).where(Venue.name.like("Rev venue %") | Venue.name.like("Tb venue %"))
+        ))
+    ]
+    await test_db.execute(delete(Athlete).where(Athlete.account_id.in_(users)))
+    await test_db.execute(delete(RegistrantProfile).where(RegistrantProfile.user_id.in_(users)))
+    await test_db.execute(delete(AuditLog).where(AuditLog.user_id.in_(users)))
+    await test_db.execute(delete(TrialSession).where(TrialSession.program_slot_id.in_(slots)))
+    await test_db.execute(
+        delete(TrialSession).where(TrialSession.program_slot_id.is_(None), TrialSession.venue_id.in_(rev_venue_ids))
+    )
+    await test_db.execute(delete(ProgramSlot).where(ProgramSlot.id.in_(slots)))
+    await test_db.execute(delete(Program).where(Program.id.in_(progs)))
+    await test_db.execute(delete(CoachProfile).where(CoachProfile.user_id.in_(users)))
+    await test_db.execute(delete(Venue).where(Venue.id.in_(rev_venue_ids)))
+    mats = [m for m, in (await test_db.execute(select(CurriculumMaterial.id).where(CurriculumMaterial.name.like("Uji TB %"))))]
+    await test_db.execute(delete(CurriculumMaterial).where(CurriculumMaterial.id.in_(mats)))
+    await test_db.execute(delete(User).where(User.id.in_(users)))
+    await test_db.commit()
+
+
+# ── Curriculum/tier/level fixtures (shared seed data + ad-hoc materials) ────
+
+async def _curriculum(test_db):
+    await seed_training(test_db)
+    await seed_curriculum_categories(test_db)
+    cats = (await test_db.execute(select(CurriculumCategory))).scalars().all()
+    by_code = {c.code: c for c in cats}
+    teknik_sub = next(c for c in cats if c.parent_id == by_code["teknik"].id)
+    trik_sub = next(c for c in cats if c.parent_id == by_code["trik"].id)
+    other_sub = next(c for c in cats if c.parent_id == by_code["pemanasan-pendinginan-pemulihan"].id)
+    tiers = {t.name: t for t in (await test_db.execute(select(TrainingTier))).scalars().all()}
+    return teknik_sub, trik_sub, other_sub, tiers
+
+
+async def _material(test_db, subcategory_id, tier_id, is_active=True, name=None):
+    m = CurriculumMaterial(
+        id=uuid.uuid4(), subcategory_id=subcategory_id, tier_id=tier_id,
+        name=name or f"Uji TB {uuid.uuid4().hex[:8]}", is_active=is_active,
+    )
+    test_db.add(m)
+    await test_db.commit()
+    await test_db.refresh(m)
+    return m
+
+
+async def _levels(test_db) -> dict[str, ClassLevel]:
+    rows = (await test_db.execute(select(ClassLevel).order_by(ClassLevel.order_index))).scalars().all()
+    return {lv.name: lv for lv in rows}
+
+
+# ── Bringing an athlete to each Tahap B stage ───────────────────────────────
+
+async def _to_asesmen(async_client, test_db, headers, prog, slot, coach):
+    """pending -> trial scheduled -> attended (stage asesmen)."""
+    _, athlete = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, athlete.id)
+    await _schedule_and_bring_to_today(async_client, test_db, headers, athlete, slot, coach)
+    res = await async_client.post(f"{API}/{athlete.id}/attendance", json={"attended": True}, headers=headers)
+    assert res.status_code == 200, res.text
+    return athlete
+
+
+def _scores_body(materials, scores, gear_safe=True, note="Catatan uji asesmen coach."):
+    return {
+        "scores": [{"material_id": str(m.id), "score": s} for m, s in zip(materials, scores, strict=True)],
+        "gear_safe": gear_safe, "note": note,
+    }
+
+
+# ── GET /assessment-materials, GET /levels ──────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_assessment_materials_only_teknik_trik_active(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    teknik_sub, trik_sub, other_sub, tiers = await _curriculum(test_db)
+    good = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    inactive = await _material(test_db, teknik_sub.id, tiers["Pemula"].id, is_active=False)
+    fisik = await _material(test_db, other_sub.id, tiers["Pemula"].id)
+
+    res = await async_client.get(f"{API}/assessment-materials", headers=headers)
+    assert res.status_code == 200, res.text
+    ids = {m["id"] for m in res.json()["data"]}
+    assert str(good.id) in ids
+    assert str(inactive.id) not in ids
+    assert str(fisik.id) not in ids
+
+
+@pytest.mark.asyncio
+async def test_levels_endpoint_returns_active_levels_ordered(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    await seed_training(test_db)
+    res = await async_client.get(f"{API}/levels", headers=headers)
+    assert res.status_code == 200, res.text
+    names = [lv["name"] for lv in res.json()["data"]]
+    assert names == ["Swift", "Canopus 1", "Canopus 2", "Canopus 3", "Sirius"]
+
+
+# ── PUT /{id}/assessment ─────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_assessment_wrong_stage_is_409(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    _, athlete = await _registrant(test_db, prog.id)  # stage baru
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    res = await async_client.put(
+        f"{API}/{athlete.id}/assessment", json=_scores_body([m], [3]), headers=headers
+    )
+    assert res.status_code == 409
+    assert res.json()["error"]["code"] == "REGISTRATION_STAGE_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_assessment_rejects_fisik_inactive_duplicate_and_bounds(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, slot, coach)
+    teknik_sub, _, other_sub, tiers = await _curriculum(test_db)
+    ok = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    fisik = await _material(test_db, other_sub.id, tiers["Pemula"].id)
+    inactive = await _material(test_db, teknik_sub.id, tiers["Pemula"].id, is_active=False)
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([fisik], [3]), headers=headers)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "ASSESSMENT_MATERIAL_INVALID"
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([inactive], [3]), headers=headers)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "ASSESSMENT_MATERIAL_INVALID"
+
+    dup_body = {"scores": [{"material_id": str(ok.id), "score": 3}, {"material_id": str(ok.id), "score": 4}],
+                "gear_safe": True, "note": "Catatan"}
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=dup_body, headers=headers)
+    assert res.status_code == 422
+
+    res = await async_client.put(
+        f"{API}/{athlete.id}/assessment",
+        json={"scores": [{"material_id": str(ok.id), "score": 6}], "gear_safe": True, "note": "Catatan"},
+        headers=headers,
+    )
+    assert res.status_code == 422
+
+    res = await async_client.put(
+        f"{API}/{athlete.id}/assessment", json={"scores": [], "gear_safe": True, "note": "Catatan"}, headers=headers
+    )
+    assert res.status_code == 422
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([ok], [3], note=""), headers=headers)
+    assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_assessment_upsert_replaces_scores_and_advances_to_keputusan(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, slot, coach)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m1 = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    m2 = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m1, m2], [3, 4]), headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["stage"] == "keputusan"
+    scores = res.json()["data"]["assessment"]["scores"]
+    assert {s["score"] for s in scores} == {3, 4}
+
+    # Upsert: replace with one material only
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m1], [5]), headers=headers)
+    assert res.status_code == 200, res.text
+    scores = res.json()["data"]["assessment"]["scores"]
+    assert len(scores) == 1 and scores[0]["score"] == 5
+
+    audit = (
+        await test_db.execute(select(AuditLog).where(AuditLog.entity_id == str(athlete.id), AuditLog.action == "assessment"))
+    ).scalars().all()
+    for entry in audit:
+        assert "note" not in (entry.new_value or {})
+        assert "Catatan" not in str(entry.new_value)
+
+
+# ── Suggested level vectors (contract §Suggested level) ─────────────────────
+
+def _score_rows(pairs):
+    """pairs: list of (tier_order, score) -> objects with .tier_order/.score."""
+    return [SimpleNamespace(tier_order=o, score=s) for o, s in pairs]
+
+
+def test_suggested_level_vectors():
+    tiers = [SimpleNamespace(order_index=i) for i in range(3)]
+    levels = [SimpleNamespace(id=i, order_index=i) for i in range(5)]
+
+    def suggest(pairs):
+        return service.suggested_level_id(_score_rows(pairs), tiers, levels)
+
+    assert suggest([(0, 4), (0, 3)]) == 1  # t0 avg 3.5 -> L1
+    assert suggest([(0, 3), (0, 3)]) == 0  # t0 avg 3.0 -> L0
+    assert suggest([(1, 3)]) == 2  # t1 avg 3 -> L2
+    assert suggest([(1, 4), (1, 4), (0, 1)]) == 3  # t1 avg 4 -> L3
+    assert suggest([(2, 3)]) == 4  # t2 avg 3 -> L4
+    assert suggest([(2, 2), (1, 5)]) == 3  # t2<3, t1>=4 -> L3
+    assert suggest([]) is None
+
+
+# ── POST /{id}/decision ──────────────────────────────────────────────────────
+
+async def _to_keputusan(async_client, test_db, headers, prog, slot, coach, materials):
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, slot, coach)
+    res = await async_client.put(
+        f"{API}/{athlete.id}/assessment", json=_scores_body(materials, [3] * len(materials)), headers=headers
+    )
+    assert res.status_code == 200, res.text
+    return athlete
+
+
+@pytest.mark.asyncio
+async def test_decision_terima_requires_active_level_tolak_requires_reason(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    athlete = await _to_keputusan(async_client, test_db, headers, prog, slot, coach, [m])
+
+    res = await async_client.post(f"{API}/{athlete.id}/decision", json={"decision": "terima"}, headers=headers)
+    assert res.status_code == 422
+
+    res = await async_client.post(f"{API}/{athlete.id}/decision", json={"decision": "tolak"}, headers=headers)
+    assert res.status_code == 422
+
+    levels = await _levels(test_db)
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["stage"] == "selesai"
+
+    # twice -> 409 ALREADY_DECIDED
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)}, headers=headers
+    )
+    assert res.status_code == 409 and res.json()["error"]["code"] == "ALREADY_DECIDED"
+
+
+@pytest.mark.asyncio
+async def test_decision_wrong_stage_before_assessment_is_409(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, slot, coach)  # no assessment saved yet
+    levels = await _levels(test_db)
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)}, headers=headers
+    )
+    assert res.status_code == 409 and res.json()["error"]["code"] == "REGISTRATION_STAGE_INVALID"
+
+
+# ── first_session computation ───────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_first_session_level_specific_vs_null_slot_and_none(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    await seed_training(test_db)
+    from datetime import time as dtime
+
+    levels = await _levels(test_db)
+    venue = Venue(id=uuid.uuid4(), name=f"Tb venue {uuid.uuid4().hex[:6]}")
+    test_db.add(venue)
+    await test_db.flush()
+    prog = Program(id=uuid.uuid4(), name=f"Tb prog {uuid.uuid4().hex[:6]}", kind="regular", is_active=True)
+    test_db.add(prog)
+    await test_db.flush()
+    swift_slot = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=dtime(10), end_time=dtime(12),
+                              venue_id=venue.id, class_level_id=levels["Swift"].id)
+    any_level_slot = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=0, start_time=dtime(16), end_time=dtime(18),
+                                  venue_id=venue.id, class_level_id=None)
+    test_db.add_all([swift_slot, any_level_slot])
+    await test_db.commit()
+
+    coach = await _coach(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, swift_slot, coach)
+    res = await async_client.put(
+        f"{API}/{athlete.id}/assessment", json=_scores_body([m], [3]), headers=headers
+    )
+    assert res.status_code == 200, res.text
+
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    placement = res.json()["data"]["placement"]
+    assert placement["first_session"] is not None
+    tomorrow = service.club_today()
+    assert date.fromisoformat(placement["first_session"]["date"]) >= tomorrow
+
+    # No matching slot at all (level with no slots in this program) -> None
+    prog2 = Program(id=uuid.uuid4(), name=f"Tb prog {uuid.uuid4().hex[:6]}", kind="regular", is_active=True)
+    test_db.add(prog2)
+    await test_db.commit()
+    _, athlete2 = await _registrant(test_db, prog2.id)
+    await _complete_checks(async_client, headers, athlete2.id)
+    none_slot, none_date = await service._first_session(test_db, prog2.id, levels["Swift"].id)
+    assert none_slot is None and none_date is None
+
+
+# ── POST /{id}/report, PATCH /{id}/report ───────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_publish_sets_status_level_and_is_idempotent(async_client, test_db, actor, reviewer):  # noqa: F811
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    athlete = await _to_keputusan(async_client, test_db, headers, prog, slot, coach, [m])
+    levels = await _levels(test_db)
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+
+    res = await async_client.post(f"{API}/{athlete.id}/report", headers=headers)
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["status"] == "accepted"
+    assert data["placement"]["report_published_at"] is not None
+
+    await test_db.refresh(athlete)
+    assert athlete.level_id == levels["Swift"].id
+
+    res = await async_client.post(f"{API}/{athlete.id}/report", headers=headers)
+    assert res.status_code == 409 and res.json()["error"]["code"] == "REPORT_ALREADY_PUBLISHED"
+
+    res = await async_client.patch(f"{API}/{athlete.id}/report", json={"called": True}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["placement"]["report_called"] is True
+
+
+# ── Parent /registration/me: report only once published ────────────────────
+
+@pytest.mark.asyncio
+async def test_parent_me_hides_unpublished_shows_published_report(async_client, test_db, actor, reviewer):  # noqa: F811
+    from app.core.security import create_access_token
+
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    athlete = await _to_keputusan(async_client, test_db, headers, prog, slot, coach, [m])
+    levels = await _levels(test_db)
+    await async_client.post(
+        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)}, headers=headers
+    )
+
+    parent_token, _ = create_access_token(str(athlete.account_id))
+    parent_headers = {"Authorization": f"Bearer {parent_token}"}
+    res = await async_client.get("/api/v1/registration/me", headers=parent_headers)
+    assert res.status_code == 200, res.text
+    mine = next(a for a in res.json()["data"]["athletes"] if a["id"] == str(athlete.id))
+    assert mine["report"] is None  # decided but not published
+
+    res = await async_client.post(f"{API}/{athlete.id}/report", headers=headers)
+    assert res.status_code == 200, res.text
+
+    res = await async_client.get("/api/v1/registration/me", headers=parent_headers)
+    mine = next(a for a in res.json()["data"]["athletes"] if a["id"] == str(athlete.id))
+    assert mine["report"]["result"] == "diterima"
+    assert mine["report"]["level"] == "Swift"
+    assert len(mine["report"]["scores"]) == 1
+
+
+# ── Former member validation (Daftar) ───────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_former_member_requires_active_level_else_cleared(test_db):
+    await seed_training(test_db)
+    levels = await _levels(test_db)
+    with pytest.raises(ValidationError):
+        AthleteIn(
+            name="Anak Uji TB", birth_date=date(2016, 1, 1), sex="L", experience="none", gear="advice",
+            program_id=uuid.uuid4(), former_member=True,
+        )
+    body = AthleteIn(
+        name="Anak Uji TB", birth_date=date(2016, 1, 1), sex="L", experience="none", gear="advice",
+        program_id=uuid.uuid4(), former_member=False, former_level_id=levels["Swift"].id,
+    )
+    assert body.former_member is False
+    assert body.former_level_id is None

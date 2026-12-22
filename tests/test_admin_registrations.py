@@ -152,11 +152,20 @@ def _first_matching_date(slot: ProgramSlot, today: date) -> date:
 
 # ── Pure helpers (unit) ──────────────────────────────────────────────────────
 
+def _ns(status, trial_attended, decision=None, assessment=None):
+    return SimpleNamespace(status=status, trial_attended=trial_attended, decision=decision, assessment=assessment)
+
+
 def test_stage_is_derived_never_stored():
-    assert service.stage_of(SimpleNamespace(status="pending", trial_attended=None)) == "baru"
-    assert service.stage_of(SimpleNamespace(status="trial", trial_attended=None)) == "jadwal"
-    assert service.stage_of(SimpleNamespace(status="trial", trial_attended=True)) == "asesmen"
-    assert service.stage_of(SimpleNamespace(status="declined", trial_attended=None)) == "selesai"
+    assert service.stage_of(_ns("pending", None)) == "baru"
+    assert service.stage_of(_ns("trial", None)) == "jadwal"
+    assert service.stage_of(_ns("trial", True)) == "asesmen"
+    assert service.stage_of(_ns("declined", None)) == "selesai"
+    # Tahap B: an assessment with no decision yet is "keputusan"; a decision
+    # saved but not yet published keeps status "trial" and is also "selesai".
+    assert service.stage_of(_ns("trial", True, assessment=object())) == "keputusan"
+    assert service.stage_of(_ns("trial", True, decision="terima", assessment=object())) == "selesai"
+    assert service.stage_of(_ns("accepted", True, decision="terima", assessment=object())) == "selesai"
 
 
 def test_waiting_days_counts_wib_calendar_days_and_zero_once_selesai():
