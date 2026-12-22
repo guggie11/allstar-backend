@@ -49,6 +49,7 @@ REQUIRED_CONSENTS = ("rules", "risk", "data")
 #: Keys of Athlete.review_checks (Tahap A, admin registration review).
 REVIEW_CHECK_KEYS = ("data", "setuju", "kontak", "sehat")
 #: Reject reasons admitted by POST /{id}/reject (contract, pendaftaran-a-api.md).
+#: Tahap B §API reuses the same list for POST /{id}/decision 'tolak'.reason.
 REJECT_REASONS = (
     "Usia belum memenuhi",
     "Perlu surat izin dokter dulu",
@@ -56,6 +57,8 @@ REJECT_REASONS = (
     "Tidak hadir sesi coba 2 kali",
     "Lainnya",
 )
+#: Tahap B §Data model: athletes.decision.
+DECISIONS = ("terima", "tolak")
 
 
 class TrialSession(Base, TimestampMixin):
@@ -210,6 +213,27 @@ class Athlete(Base, TimestampMixin):
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
 
+    # ── Tahap B: asesmen, penempatan & keputusan, laporan ──────────────────
+    former_member: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    # SET NULL: a class level can be retired without losing the athlete's history.
+    former_level_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("class_levels.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
+    # RESTRICT: a level an athlete is currently placed in cannot vanish underneath them.
+    level_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("class_levels.id", ondelete="RESTRICT"), nullable=True, index=True,
+    )
+    decision: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    decision_level_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("class_levels.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
+    first_session_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    first_slot_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("training_program_slots.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
+    report_published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    report_called: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+
     program = relationship("Program", lazy="selectin")
     consents: Mapped[list["RegistrationConsent"]] = relationship(
         back_populates="athlete", cascade="all, delete-orphan", lazy="selectin"
@@ -217,6 +241,13 @@ class Athlete(Base, TimestampMixin):
     trial_session: Mapped["TrialSession | None"] = relationship(lazy="selectin")
     trial_coach = relationship("CoachProfile", lazy="selectin", foreign_keys=[trial_coach_id])
     decided_by_user = relationship("User", lazy="selectin", foreign_keys=[decided_by])
+    former_level = relationship("ClassLevel", lazy="selectin", foreign_keys=[former_level_id])
+    level = relationship("ClassLevel", lazy="selectin", foreign_keys=[level_id])
+    decision_level = relationship("ClassLevel", lazy="selectin", foreign_keys=[decision_level_id])
+    first_slot = relationship("ProgramSlot", lazy="selectin", foreign_keys=[first_slot_id])
+    assessment: Mapped["RegistrationAssessment | None"] = relationship(
+        back_populates="athlete", cascade="all, delete-orphan", lazy="selectin", uselist=False,
+    )
 
 
 class RegistrationConsent(Base):
@@ -250,3 +281,64 @@ class RegistrationConsent(Base):
     seq: Mapped[int] = mapped_column(BigInteger, default=time_ns, nullable=False)
 
     athlete: Mapped[Athlete] = relationship(back_populates="consents")
+
+
+class RegistrationAssessment(Base, TimestampMixin):
+    """Coach's asesmen for one athlete's sesi coba (Tahap B §Data model).
+
+    One per athlete (unique athlete_id): editable until a decision is saved
+    (D6), then frozen. coach_id/coach_name snapshot the trial coach at the
+    time of saving, since trial_coach_id on Athlete can later change.
+    """
+
+    __tablename__ = "registration_assessments"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    athlete_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("athletes.id", ondelete="CASCADE"), nullable=False, unique=True, index=True,
+    )
+    coach_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("coach_profiles.id", ondelete="SET NULL"), nullable=True,
+    )
+    coach_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    gear_safe: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    note: Mapped[str] = mapped_column(Text, nullable=False)
+    assessed_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    assessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+
+    athlete: Mapped[Athlete] = relationship(back_populates="assessment", foreign_keys=[athlete_id])
+    scores: Mapped[list["RegistrationAssessmentScore"]] = relationship(
+        back_populates="assessment", cascade="all, delete-orphan", lazy="selectin",
+        order_by="RegistrationAssessmentScore.position",
+    )
+
+
+class RegistrationAssessmentScore(Base):
+    """One scored material (1..5), snapshotted so a later curriculum edit
+    does not change what a published report already showed (contract)."""
+
+    __tablename__ = "registration_assessment_scores"
+    __table_args__ = (
+        UniqueConstraint("assessment_id", "material_id", name="uq_registration_assessment_scores_material"),
+        CheckConstraint("score >= 1 AND score <= 5", name="ck_registration_assessment_scores_range"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    assessment_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("registration_assessments.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    # SET NULL: a material later deactivated/removed from the curriculum must
+    # not erase an already-saved score; material_name/tier_name/tier_order
+    # below are the snapshot that keeps the report readable regardless.
+    material_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("curriculum_materials.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
+    material_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    tier_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    tier_order: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    score: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    assessment: Mapped[RegistrationAssessment] = relationship(back_populates="scores")

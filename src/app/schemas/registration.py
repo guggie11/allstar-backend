@@ -129,6 +129,9 @@ class AthleteIn(BaseModel):
     emergency_name: str | None = Field(default=None, max_length=100)
     emergency_phone: str | None = None
     program_id: uuid.UUID
+    #: Tahap B owner decision 3: "Sudah member ALLSTAR" + "Level terakhir".
+    former_member: bool = False
+    former_level_id: uuid.UUID | None = None
 
     @field_validator("name")
     @classmethod
@@ -157,6 +160,10 @@ class AthleteIn(BaseModel):
             self.emergency_phone = None
         elif not self.emergency_name or len(self.emergency_name) < 3 or not self.emergency_phone:
             raise ValueError("Isi nama dan nomor kontak darurat.")
+        if not self.former_member:
+            self.former_level_id = None
+        elif self.former_level_id is None:
+            raise ValueError("Pilih level terakhir.")
         return self
 
 
@@ -218,6 +225,10 @@ class AthleteOut(BaseModel):
     media_consent: bool
     trial: ParentTrialOut | None = None
     decision: ParentDecisionOut | None = None
+    report: "ParentReportOut | None" = None
+    former_member: bool = False
+    former_level_id: uuid.UUID | None = None
+    former_level: "LevelRef | None" = None
 
 
 class RegistrationOut(BaseModel):
@@ -234,7 +245,7 @@ class RegistrationOut(BaseModel):
 # Admin registration review — Tahap A (pendaftaran-a-api.md)
 # ─────────────────────────────────────────────────────────────────────────
 
-Stage = Literal["baru", "jadwal", "asesmen", "selesai"]
+Stage = Literal["baru", "jadwal", "asesmen", "keputusan", "selesai"]
 
 
 class ProgramRef(BaseModel):
@@ -247,6 +258,7 @@ class ListTrialOut(BaseModel):
     start: time
     end: time
     venue: str | None
+    contacted: bool
 
 
 class AdminRegistrationItem(BaseModel):
@@ -263,6 +275,8 @@ class AdminRegistrationItem(BaseModel):
     waiting_days: int
     trial: ListTrialOut | None
     decision_reason: str | None
+    former_member: bool
+    report_published_at: UTCDateTime | None
 
 
 class Counts(BaseModel):
@@ -270,6 +284,7 @@ class Counts(BaseModel):
     baru: int
     jadwal: int
     asesmen: int
+    keputusan: int
     selesai: int
     baru_menunggu_2_hari: int
 
@@ -370,6 +385,10 @@ class AdminRegistrationDetail(BaseModel):
     trial: TrialDetailOut | None
     decision: DecisionOut | None
     family: FamilyAdminOut
+    former_member: bool
+    former_level: "LevelRef | None"
+    assessment: "AssessmentOut | None"
+    placement: "PlacementOut | None"
 
 
 class ChecksIn(BaseModel):
@@ -476,3 +495,179 @@ class CoachOut(BaseModel):
     name: str
     specialization: str | None
     position: str
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Tahap B — asesmen, penempatan & keputusan, laporan
+# ─────────────────────────────────────────────────────────────────────────
+
+class LevelRef(BaseModel):
+    id: uuid.UUID
+    name: str
+
+
+class LevelOut(BaseModel):
+    """GET /registration/levels (public) and GET /admin/registrations/levels."""
+
+    id: uuid.UUID
+    name: str
+    order: int
+
+
+class TierRef(BaseModel):
+    id: uuid.UUID
+    name: str
+    order: int
+
+
+class DisciplineRef(BaseModel):
+    id: uuid.UUID
+    name: str
+
+
+class AssessmentMaterialOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    hint: str | None
+    tier: TierRef
+    subcategory: str
+    top: Literal["teknik", "trik"]
+    disciplines: list[DisciplineRef]
+
+
+class ScoreIn(BaseModel):
+    material_id: uuid.UUID
+    score: int = Field(ge=1, le=5)
+
+
+class AssessmentIn(BaseModel):
+    """PUT /{id}/assessment."""
+
+    scores: list[ScoreIn] = Field(min_length=1, max_length=40)
+    gear_safe: bool
+    note: str
+
+    @field_validator("scores")
+    @classmethod
+    def _unique_materials(cls, v: list[ScoreIn]) -> list[ScoreIn]:
+        if len(v) != len({s.material_id for s in v}):
+            raise ValueError("Trik tidak boleh dinilai dua kali.")
+        return v
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("Tulis catatan coach untuk orang tua.")
+        if len(v) > 1000:
+            raise ValueError("Catatan maksimal 1000 karakter.")
+        return v
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> "AssessmentIn":
+        if not self.scores:
+            raise ValueError("Pilih minimal satu trik untuk dinilai.")
+        return self
+
+
+class AssessmentScoreOut(BaseModel):
+    material_id: uuid.UUID | None
+    name: str
+    tier_name: str
+    score: int
+
+
+class AssessmentOut(BaseModel):
+    coach_name: str | None
+    gear_safe: bool
+    note: str
+    assessed_at: UTCDateTime | None
+    avg: float | None
+    suggested_level: LevelRef | None
+    scores: list[AssessmentScoreOut]
+
+
+class DecisionIn(BaseModel):
+    """POST /{id}/decision."""
+
+    decision: Literal["terima", "tolak"]
+    level_id: uuid.UUID | None = None
+    reason: str | None = None
+    note: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, v: str | None) -> str | None:
+        return _clean(v)
+
+    @model_validator(mode="after")
+    def _rules(self) -> "DecisionIn":
+        if self.decision == "terima":
+            if self.level_id is None:
+                raise ValueError("Pilih level awal.")
+            self.reason = None
+        else:
+            if not self.reason or self.reason not in REJECT_REASONS:
+                raise ValueError("Pilih alasan penolakan yang tersedia.")
+            self.level_id = None
+        return self
+
+
+class ReportCalledIn(BaseModel):
+    called: bool
+
+
+class FirstSessionOut(BaseModel):
+    date: date
+    start: time
+    end: time
+    venue: str | None
+
+
+class PlacementOptionOut(BaseModel):
+    """Preview for each active class level, for the radiogroup in step 4 —
+    before a decision is saved (and kept, harmlessly, after)."""
+
+    level_id: uuid.UUID
+    class_schedule: str | None
+    first_session: FirstSessionOut | None
+
+
+class PlacementOut(BaseModel):
+    decision: Literal["terima", "tolak"] | None
+    level: LevelRef | None
+    reason: str | None
+    note: str | None
+    first_session: FirstSessionOut | None
+    class_schedule: str | None
+    report_published_at: UTCDateTime | None
+    report_called: bool
+    level_change: Literal["tetap", "naik", "turun"] | None
+    options: list[PlacementOptionOut]
+
+
+class ParentReportScoreOut(BaseModel):
+    """registration/me athletes[].report.scores[] — no material ids to the parent."""
+
+    name: str
+    tier_name: str
+    score: int
+
+
+class ParentReportOut(BaseModel):
+    """registration/me athletes[].report — only present once published."""
+
+    result: Literal["diterima", "ditolak"]
+    level: str | None
+    program: str | None
+    first_session: FirstSessionOut | None
+    coach_name: str | None
+    scores: list[ParentReportScoreOut]
+    note: str | None
+    reason: str | None
+    advice: str | None
+
+
+AthleteOut.model_rebuild()
+AdminRegistrationDetail.model_rebuild()

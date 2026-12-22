@@ -152,11 +152,20 @@ def _first_matching_date(slot: ProgramSlot, today: date) -> date:
 
 # ── Pure helpers (unit) ──────────────────────────────────────────────────────
 
+def _ns(status, trial_attended, decision=None, assessment=None):
+    return SimpleNamespace(status=status, trial_attended=trial_attended, decision=decision, assessment=assessment)
+
+
 def test_stage_is_derived_never_stored():
-    assert service.stage_of(SimpleNamespace(status="pending", trial_attended=None)) == "baru"
-    assert service.stage_of(SimpleNamespace(status="trial", trial_attended=None)) == "jadwal"
-    assert service.stage_of(SimpleNamespace(status="trial", trial_attended=True)) == "asesmen"
-    assert service.stage_of(SimpleNamespace(status="declined", trial_attended=None)) == "selesai"
+    assert service.stage_of(_ns("pending", None)) == "baru"
+    assert service.stage_of(_ns("trial", None)) == "jadwal"
+    assert service.stage_of(_ns("trial", True)) == "asesmen"
+    assert service.stage_of(_ns("declined", None)) == "selesai"
+    # Tahap B: an assessment with no decision yet is "keputusan"; a decision
+    # saved but not yet published keeps status "trial" and is also "selesai".
+    assert service.stage_of(_ns("trial", True, assessment=object())) == "keputusan"
+    assert service.stage_of(_ns("trial", True, decision="terima", assessment=object())) == "selesai"
+    assert service.stage_of(_ns("accepted", True, decision="terima", assessment=object())) == "selesai"
 
 
 def test_waiting_days_counts_wib_calendar_days_and_zero_once_selesai():
@@ -684,6 +693,17 @@ async def test_registration_me_shows_trial_while_scheduled_and_decision_once_dec
     athlete_out = next(x for x in res.json()["data"]["athletes"] if x["id"] == str(a.id))
     assert athlete_out["decision"] == {"reason": "Perlu surat izin dokter dulu", "note": None}
     assert athlete_out["trial"] is None
+    # Tahap B: unchanged behaviour — a Tahap-A reject never touches report_*,
+    # so /registration/me keeps showing the old `decision` field and `report`
+    # (the Tahap B field) stays null; the admin list instead treats this as
+    # already "published" (contract §Stage: Tahap-A reject counts as
+    # published) by falling back to decided_at.
+    assert athlete_out["report"] is None
+
+    list_res = await async_client.get(f"{API}/", headers=headers)
+    item = next(i for i in list_res.json()["data"]["items"] if i["id"] == str(a.id))
+    assert item["stage"] == "selesai"
+    assert item["report_published_at"] is not None
 
 
 @pytest.mark.asyncio

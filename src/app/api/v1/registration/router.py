@@ -29,6 +29,7 @@ from app.schemas.registration import (
     AthleteOut,
     GoogleAccountCreate,
     GoogleSignupOut,
+    LevelOut,
     ProgramOption,
     RegistrationOut,
     SubmitIn,
@@ -83,6 +84,13 @@ async def programs(db: AsyncSession = Depends(get_db)):
     """Programs to pick from, with their weekly times. Public: shown before an account exists."""
     _require_open()
     return SuccessResponse(data=[ProgramOption(**p) for p in await service.list_programs(db)], message="OK")
+
+
+@router.get("/levels", response_model=SuccessResponse[list[LevelOut]])
+async def levels(db: AsyncSession = Depends(get_db)):
+    """Active class levels, for Daftar's 'Level terakhir' select (Tahap B §Owner decision 3)."""
+    _require_open()
+    return SuccessResponse(data=await service.list_levels(db), message="OK")
 
 
 @router.post("/account", response_model=SuccessResponse[TokenResponse], status_code=201)

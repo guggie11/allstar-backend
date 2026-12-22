@@ -3,6 +3,26 @@
 Reviewing, scheduling a trial session, attendance, and rejection. Unlike
 app.api.v1.registration.router (the parent's own view), every endpoint here
 is gated by the `registration.review` permission, not by ownership.
+
+Tahap B (asesmen, penempatan & keputusan, laporan) design decisions:
+
+- POST /{id}/report twice (already published) and POST /{id}/report before
+  a decision exists both return 409, with distinct codes:
+  REPORT_ALREADY_PUBLISHED (idempotency guard) vs REGISTRATION_STAGE_INVALID
+  (nothing to publish yet). Neither is in the contract by name; these are
+  the ones this backend ships and tests against.
+- `placement` on GET /{id} is present as soon as an assessment exists
+  (stage "keputusan" onward), not only once a decision is saved: decision,
+  level, reason, note, first_session and class_schedule start out null and
+  fill in once POST /{id}/decision runs. This lets the FE render the
+  "Penempatan & keputusan" panel's static parts before the admin decides.
+- `placement.options` is the step 4 "preview per level" (Jadwal kelas /
+  Latihan pertama shown under the level radiogroup before saving): one
+  entry per ACTIVE class level, in order, computed with the same
+  class_schedule_text / first-session helpers used by POST /{id}/decision.
+  It stays populated (harmlessly) after a decision is saved too — the FE
+  only needs options before saving, but there is no reason to blank it out
+  afterwards, and keeping it avoids a second branch for "did we decide yet".
 """
 import logging
 import uuid
@@ -18,11 +38,16 @@ from app.schemas.common import SuccessResponse
 from app.schemas.registration import (
     AdminRegistrationDetail,
     AdminRegistrationList,
+    AssessmentIn,
+    AssessmentMaterialOut,
     AttendanceIn,
     CapacityIn,
     ChecksIn,
     CoachOut,
+    DecisionIn,
+    LevelOut,
     RejectIn,
+    ReportCalledIn,
     ScheduleIn,
     TrialContactIn,
     TrialSessionCreate,
@@ -74,6 +99,18 @@ async def coaches(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW))
 async def venues(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
     """Active venues for the 'Tambah slot' dropdown (pendaftaran-slot-khusus.md)."""
     return SuccessResponse(data=await service.list_venues(db), message="OK")
+
+
+@router.get("/assessment-materials", response_model=SuccessResponse[list[AssessmentMaterialOut]])
+async def assessment_materials(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
+    """Active Teknik/Trik materials, for the asesmen rubric (Tahap B)."""
+    return SuccessResponse(data=await service.list_assessment_materials(db), message="OK")
+
+
+@router.get("/levels", response_model=SuccessResponse[list[LevelOut]])
+async def levels(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
+    """Active class levels, for the Level awal radiogroup (Tahap B)."""
+    return SuccessResponse(data=await service.list_levels(db), message="OK")
 
 
 @router.post("/trial-sessions", response_model=SuccessResponse[TrialSlotItem], status_code=201)
@@ -230,3 +267,62 @@ async def reject(
     except Exception:  # noqa: BLE001
         logger.warning("rejection email for athlete %s not sent", athlete_id, exc_info=True)
     return SuccessResponse(data=detail_out, message="Pendaftaran ditolak")
+
+
+@router.put("/{athlete_id}/assessment", response_model=SuccessResponse[AdminRegistrationDetail])
+async def save_assessment(
+    athlete_id: uuid.UUID,
+    body: AssessmentIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.upsert_assessment(db, athlete_id, body, _actor_id(user))
+    # Audit has no note text (contract §Tests): only the shape of what was saved.
+    await _audit(
+        db, request, user, "assessment", athlete_id,
+        new_value={"material_count": len(body.scores), "gear_safe": body.gear_safe},
+    )
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Asesmen disimpan")
+
+
+@router.post("/{athlete_id}/decision", response_model=SuccessResponse[AdminRegistrationDetail])
+async def decision(
+    athlete_id: uuid.UUID,
+    body: DecisionIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.save_decision(db, athlete_id, body, _actor_id(user))
+    await _audit(
+        db, request, user, "decision", athlete_id,
+        new_value={"decision": body.decision, "level_id": str(body.level_id) if body.level_id else None,
+                   "reason": body.reason},
+    )
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Keputusan disimpan")
+
+
+@router.post("/{athlete_id}/report", response_model=SuccessResponse[AdminRegistrationDetail])
+async def publish_report(
+    athlete_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.publish_report(db, athlete_id)
+    await _audit(db, request, user, "publish_report", athlete_id, new_value={})
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Laporan tampil di akun orang tua")
+
+
+@router.patch("/{athlete_id}/report", response_model=SuccessResponse[AdminRegistrationDetail])
+async def report_called(
+    athlete_id: uuid.UUID,
+    body: ReportCalledIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.set_report_called(db, athlete_id, body)
+    await _audit(db, request, user, "report_called", athlete_id, new_value={"called": body.called})
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Data disimpan")
