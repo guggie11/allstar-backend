@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     # Pendaftaran mandiri lewat /auth/register; mati kecuali diaktifkan.
     ALLOW_REGISTRATION: bool = False
     ALGORITHM: str = "HS256"
+    # Profil anak Tahap 3 (Dokumen & Galeri): private file storage root — never
+    # under /static, never a public URL (contract §Storage & security).
+    PRIVATE_UPLOAD_DIR: str = "/app/var/private"
 
     @model_validator(mode="after")
     def _one_tls_mode(self) -> "Settings":
