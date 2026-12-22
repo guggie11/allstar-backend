@@ -15,7 +15,9 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; frame-ancestors 'none'"
-        )
+        # A route may already have set its own CSP (e.g. family/router.py's
+        # file-serving endpoints: "sandbox" for a stored PDF, contract
+        # §Storage) — that is stricter for its one response, never looser,
+        # so it must not be clobbered by this module-wide default.
+        response.headers.setdefault("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
         return response

@@ -39,6 +39,13 @@ class Settings(BaseSettings):
     # Pendaftaran mandiri lewat /auth/register; mati kecuali diaktifkan.
     ALLOW_REGISTRATION: bool = False
     ALGORITHM: str = "HS256"
+    # Profil anak Tahap 3 (Dokumen & Galeri): private file storage root — never
+    # under /static, never a public URL (contract §Storage & security).
+    PRIVATE_UPLOAD_DIR: str = "/app/var/private"
+    # Document/photo upload rate limit, per user (fallback: per IP if
+    # unauthenticated) — a string so tests can monkeypatch it to something
+    # low instead of sending 60+ real uploads to prove the 429 fires.
+    UPLOAD_RATE_LIMIT: str = "60/hour"
 
     @model_validator(mode="after")
     def _one_tls_mode(self) -> "Settings":

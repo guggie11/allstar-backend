@@ -5,9 +5,13 @@ registration/router.py's `_me`: the signed-in registrant account, not a
 permission — ownership is decided by `service._own_athlete`.
 """
 import uuid
+from datetime import date
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile
+from slowapi.util import get_remote_address
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.responses import StreamingResponse
 
 from app.api.deps import get_db
 from app.api.v1.auth import email as email_service
@@ -16,7 +20,11 @@ from app.api.v1.auth.router import limiter  # one limiter: tests switch it off i
 from app.api.v1.family import service
 from app.api.v1.registration.router import _me, _set_session
 from app.api.v1.registration.service import family_root_id
+from app.core import storage
 from app.core.audit import audit_after_commit
+from app.core.config import settings
+from app.core.exceptions import AppException
+from app.core.security import decode_token
 from app.models.user import User
 from app.schemas.auth import TokenResponse, UserBriefResponse
 from app.schemas.common import SuccessResponse
@@ -28,12 +36,14 @@ from app.schemas.family import (
     ConsentIn,
     ContactIn,
     ContactOut,
+    DocumentOut,
     FamilyMembersOut,
     InjuryIn,
     InjuryOut,
     InvitationCreateIn,
     InvitationCreateOut,
     InvitationLookupOut,
+    PhotoOut,
 )
 
 router = APIRouter(prefix="/family", tags=["family"])
@@ -135,6 +145,156 @@ async def set_consent(
     await service.set_consent(db, user, athlete_id, body)
     await _audit(db, request, user, "set_consent", athlete_id, {"kind": body.kind, "granted": body.granted})
     return SuccessResponse(data=None, message="Izin disimpan")
+
+
+# ── Dokumen & Galeri foto, Tahap 3 (desain v6, papan 3.x Profil anak) ───────
+
+def _parse_valid_until(raw: str | None) -> date | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError:
+        raise AppException("VALIDATION_ERROR", "Format tanggal salah. Gunakan YYYY-MM-DD.", 422) from None
+
+
+def _user_or_ip_key(request: Request) -> str:
+    """Rate-limit key: the authenticated user id, falling back to the remote
+    address when there is no valid bearer token. Per-user (not per-IP) so one
+    IP shared by many parents (same household, same wifi) doesn't throttle
+    them as one, and so one parent can't dodge the cap by switching devices.
+
+    Decodes the same Authorization header `get_current_user` already decodes
+    (app/api/deps.py) — this never trusts an unverified token: decode_token
+    checks the signature, same as every other authenticated request.
+    """
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        try:
+            payload = decode_token(auth[len("Bearer "):])
+        except ValueError:
+            payload = None
+        if payload and payload.get("sub"):
+            return f"user:{payload['sub']}"
+    return get_remote_address(request)
+
+
+def _upload_rate_limit() -> str:
+    """A callable, not a plain string, so tests can monkeypatch
+    settings.UPLOAD_RATE_LIMIT to something low and prove the 429 fires
+    without sending 60+ real uploads.
+    """
+    return settings.UPLOAD_RATE_LIMIT
+
+
+def _serve_file(path: Path, content_type: str, filename: str) -> StreamingResponse:
+    """contract §Storage: private, no-store, nosniff, inline with an ASCII
+    filename built only from a label we chose server-side — and a PDF
+    sandbox CSP, since a stored PDF is otherwise rendered inline by the browser.
+    """
+    if not path.exists():
+        raise AppException("FILE_NOT_FOUND", "Berkas tidak ditemukan.", 404)
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'inline; filename="{filename}"',
+    }
+    if content_type == "application/pdf":
+        headers["Content-Security-Policy"] = "sandbox"
+
+    def _iter():
+        with open(path, "rb") as f:
+            yield from iter(lambda: f.read(65536), b"")
+
+    return StreamingResponse(_iter(), media_type=content_type, headers=headers)
+
+
+@router.put(
+    "/athletes/{athlete_id}/documents/{key}", response_model=SuccessResponse[DocumentOut], status_code=201,
+)
+@limiter.limit(_upload_rate_limit, key_func=_user_or_ip_key)
+async def upload_document(
+    athlete_id: uuid.UUID, key: str, request: Request,
+    file: UploadFile = File(...), valid_until: str | None = Form(None),
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    parsed_valid_until = _parse_valid_until(valid_until)
+    result = await service.upload_document(db, user, athlete_id, key, file, parsed_valid_until)
+    await _audit(
+        db, request, user, "replace_document" if result.replaced else "upload_document", result.file.id,
+        {"kind": key, "content_type": result.file.content_type, "size_bucket": storage.size_bucket(result.file.size_bytes)},
+    )
+    return SuccessResponse(data=service.document_out(result.file, key), message="Dokumen disimpan")
+
+
+@router.delete("/athletes/{athlete_id}/documents/{key}", response_model=SuccessResponse[None])
+async def delete_document(
+    athlete_id: uuid.UUID, key: str, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    deleted = await service.delete_document(db, user, athlete_id, key)
+    await _audit(db, request, user, "delete_document", deleted.id, {"kind": key})
+    return SuccessResponse(data=None, message="Dokumen dihapus")
+
+
+@router.get("/athletes/{athlete_id}/documents/{key}/file")
+async def document_file(
+    athlete_id: uuid.UUID, key: str, user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    file_row, path = await service.get_document_file(db, user, athlete_id, key)
+    return _serve_file(path, file_row.content_type, f"{service.document_label(key)}.{file_row.ext}")
+
+
+@router.get("/athletes/{athlete_id}/photos", response_model=SuccessResponse[list[PhotoOut]])
+async def list_photos(athlete_id: uuid.UUID, user: User = Depends(_me), db: AsyncSession = Depends(get_db)):
+    rows = await service.list_photos(db, user, athlete_id)
+    return SuccessResponse(data=[service.photo_out(r) for r in rows], message="OK")
+
+
+@router.post("/athletes/{athlete_id}/photos", response_model=SuccessResponse[PhotoOut], status_code=201)
+@limiter.limit(_upload_rate_limit, key_func=_user_or_ip_key)
+async def add_photo(
+    athlete_id: uuid.UUID, request: Request, file: UploadFile = File(...),
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    row = await service.add_photo(db, user, athlete_id, file)
+    await _audit(
+        db, request, user, "upload_photo", row.id,
+        {"kind": "gallery", "content_type": row.content_type, "size_bucket": storage.size_bucket(row.size_bytes)},
+    )
+    return SuccessResponse(data=service.photo_out(row), message="Foto ditambahkan")
+
+
+@router.put("/athletes/{athlete_id}/photos/{photo_id}/cover", response_model=SuccessResponse[PhotoOut])
+async def set_cover(
+    athlete_id: uuid.UUID, photo_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    row = await service.set_cover(db, user, athlete_id, photo_id)
+    await _audit(db, request, user, "set_cover", row.id, {"kind": "gallery"})
+    return SuccessResponse(data=service.photo_out(row), message="Foto utama diperbarui")
+
+
+@router.delete("/athletes/{athlete_id}/photos/{photo_id}", response_model=SuccessResponse[None])
+async def delete_photo(
+    athlete_id: uuid.UUID, photo_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    row = await service.delete_photo(db, user, athlete_id, photo_id)
+    await _audit(db, request, user, "delete_photo", row.id, {"kind": "gallery"})
+    return SuccessResponse(data=None, message="Foto dihapus")
+
+
+@router.get("/athletes/{athlete_id}/photos/{photo_id}/file")
+async def photo_file(
+    athlete_id: uuid.UUID, photo_id: uuid.UUID, size: str = "full",
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    if size not in ("thumb", "full"):
+        raise AppException("VALIDATION_ERROR", "Parameter size tidak valid.", 422)
+    file_row, path = await service.get_photo_file(db, user, athlete_id, photo_id, size)
+    ext = "jpg" if size == "thumb" else file_row.ext
+    return _serve_file(path, file_row.content_type, f"foto.{ext}")
 
 
 # ── Keluarga & akses, Tahap 2: anggota & undangan (papan 3.8/3.8b) ──────────

@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     SmallInteger,
     String,
     Text,
@@ -34,6 +35,11 @@ MAX_CONTACTS_PER_ATHLETE = 6
 #: Keluarga & akses, Tahap 2 (desain v6): the only two relations an invitation can carry.
 INVITATION_RELATIONS = ("Ayah", "Ibu")
 INVITATION_STATUSES = ("pending", "accepted", "cancelled")
+
+#: Profil anak Tahap 3 (Dokumen & Galeri foto): athlete_files.kind values.
+#: "gallery" may repeat per athlete; every other kind is at most one row.
+DOCUMENT_KINDS = ("birth_cert", "school_card", "health_letter", "pas_photo")
+FILE_KINDS = ("gallery", *DOCUMENT_KINDS)
 
 
 class AthleteProfile(Base):
@@ -173,4 +179,65 @@ class FamilyInvitation(Base, TimestampMixin):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)
     accepted_user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+
+class AthleteFile(Base):
+    """One stored file: a gallery photo, or one of the four document slots
+    (Profil anak Tahap 3 — Dokumen & Galeri foto).
+
+    Private storage only (contract §Storage): this row never carries a URL,
+    just enough to rebuild the on-disk path from `athlete_id` + `id` + `ext`
+    (app/core/storage.py) and to answer "what is this, and is it still
+    valid" without ever touching the file itself.
+    """
+
+    __tablename__ = "athlete_files"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('gallery','birth_cert','school_card','health_letter','pas_photo')",
+            name="ck_athlete_files_kind",
+        ),
+        # One row per (athlete, kind) for every kind except gallery, which
+        # may repeat — enforced here, not only in the app. The real
+        # concurrency control for "two concurrent first uploads of the same
+        # document key" is the athlete FOR UPDATE lock in
+        # service._own_athlete_for_update (serializes the whole
+        # check-then-write); this index is the backstop in case that lock is
+        # ever bypassed, not the primary mechanism.
+        Index(
+            "uq_athlete_files_doc_kind", "athlete_id", "kind",
+            unique=True,
+            postgresql_where=text("kind != 'gallery'"),
+            sqlite_where=text("kind != 'gallery'"),
+        ),
+        # At most one cover photo per athlete.
+        Index(
+            "uq_athlete_files_cover", "athlete_id",
+            unique=True,
+            postgresql_where=text("is_cover"),
+            sqlite_where=text("is_cover"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    athlete_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("athletes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    ext: Mapped[str] = mapped_column(String(5), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    has_thumb: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    #: health_letter only; required there (service layer), NULL everywhere else.
+    valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    is_cover: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    uploaded_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), default=lambda: datetime.now(UTC).replace(tzinfo=None),
+        server_default="now()", nullable=False,
     )
