@@ -693,6 +693,17 @@ async def test_registration_me_shows_trial_while_scheduled_and_decision_once_dec
     athlete_out = next(x for x in res.json()["data"]["athletes"] if x["id"] == str(a.id))
     assert athlete_out["decision"] == {"reason": "Perlu surat izin dokter dulu", "note": None}
     assert athlete_out["trial"] is None
+    # Tahap B: unchanged behaviour — a Tahap-A reject never touches report_*,
+    # so /registration/me keeps showing the old `decision` field and `report`
+    # (the Tahap B field) stays null; the admin list instead treats this as
+    # already "published" (contract §Stage: Tahap-A reject counts as
+    # published) by falling back to decided_at.
+    assert athlete_out["report"] is None
+
+    list_res = await async_client.get(f"{API}/", headers=headers)
+    item = next(i for i in list_res.json()["data"]["items"] if i["id"] == str(a.id))
+    assert item["stage"] == "selesai"
+    assert item["report_published_at"] is not None
 
 
 @pytest.mark.asyncio

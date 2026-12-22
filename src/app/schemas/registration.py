@@ -632,6 +632,14 @@ class PlacementOut(BaseModel):
     level_change: Literal["tetap", "naik", "turun"] | None
 
 
+class ParentReportScoreOut(BaseModel):
+    """registration/me athletes[].report.scores[] — no material ids to the parent."""
+
+    name: str
+    tier_name: str
+    score: int
+
+
 class ParentReportOut(BaseModel):
     """registration/me athletes[].report — only present once published."""
 
@@ -640,7 +648,7 @@ class ParentReportOut(BaseModel):
     program: str | None
     first_session: FirstSessionOut | None
     coach_name: str | None
-    scores: list[dict]
+    scores: list[ParentReportScoreOut]
     note: str | None
     reason: str | None
     advice: str | None

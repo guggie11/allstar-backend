@@ -290,10 +290,21 @@ async def test_decision_terima_requires_active_level_tolak_requires_reason(async
 
     levels = await _levels(test_db)
     res = await async_client.post(
-        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)}, headers=headers
+        f"{API}/{athlete.id}/decision",
+        json={"decision": "terima", "level_id": str(levels["Swift"].id), "note": "Catatan rahasia keputusan"},
+        headers=headers,
     )
     assert res.status_code == 200, res.text
     assert res.json()["data"]["stage"] == "selesai"
+
+    audit = (
+        await test_db.execute(
+            select(AuditLog).where(AuditLog.entity_id == str(athlete.id), AuditLog.action == "decision")
+        )
+    ).scalars().all()
+    assert len(audit) == 1
+    assert "note" not in (audit[0].new_value or {})
+    assert "Catatan rahasia keputusan" not in str(audit[0].new_value)
 
     # twice -> 409 ALREADY_DECIDED
     res = await async_client.post(

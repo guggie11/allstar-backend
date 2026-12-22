@@ -62,6 +62,7 @@ from app.schemas.registration import (
     ParentDecisionOut,
     ParentRef,
     ParentReportOut,
+    ParentReportScoreOut,
     ParentTrialOut,
     PlacementOut,
     ProgramRef,
@@ -276,8 +277,10 @@ def session_schedule(sess: TrialSession, venues: dict[uuid.UUID, str]) -> tuple[
     return sess.start_time, sess.end_time, venues.get(sess.venue_id)
 
 
-def _score_dicts(assessment: "RegistrationAssessment") -> list[dict]:
-    return [{"name": s.material_name, "tier_name": s.tier_name, "score": s.score} for s in assessment.scores]
+def _score_dicts(assessment: "RegistrationAssessment") -> list[ParentReportScoreOut]:
+    return [
+        ParentReportScoreOut(name=s.material_name, tier_name=s.tier_name, score=s.score) for s in assessment.scores
+    ]
 
 
 def _parent_first_session(a: Athlete, venues: dict[uuid.UUID, str]) -> FirstSessionOut | None:

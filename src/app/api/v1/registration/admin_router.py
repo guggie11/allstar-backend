@@ -3,6 +3,19 @@
 Reviewing, scheduling a trial session, attendance, and rejection. Unlike
 app.api.v1.registration.router (the parent's own view), every endpoint here
 is gated by the `registration.review` permission, not by ownership.
+
+Tahap B (asesmen, penempatan & keputusan, laporan) design decisions:
+
+- POST /{id}/report twice (already published) and POST /{id}/report before
+  a decision exists both return 409, with distinct codes:
+  REPORT_ALREADY_PUBLISHED (idempotency guard) vs REGISTRATION_STAGE_INVALID
+  (nothing to publish yet). Neither is in the contract by name; these are
+  the ones this backend ships and tests against.
+- `placement` on GET /{id} is present as soon as an assessment exists
+  (stage "keputusan" onward), not only once a decision is saved: decision,
+  level, reason, note, first_session and class_schedule start out null and
+  fill in once POST /{id}/decision runs. This lets the FE render the
+  "Penempatan & keputusan" panel's static parts before the admin decides.
 """
 import logging
 import uuid
