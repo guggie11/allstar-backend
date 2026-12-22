@@ -624,6 +624,15 @@ class FirstSessionOut(BaseModel):
     venue: str | None
 
 
+class PlacementOptionOut(BaseModel):
+    """Preview for each active class level, for the radiogroup in step 4 —
+    before a decision is saved (and kept, harmlessly, after)."""
+
+    level_id: uuid.UUID
+    class_schedule: str | None
+    first_session: FirstSessionOut | None
+
+
 class PlacementOut(BaseModel):
     decision: Literal["terima", "tolak"] | None
     level: LevelRef | None
@@ -634,6 +643,7 @@ class PlacementOut(BaseModel):
     report_published_at: UTCDateTime | None
     report_called: bool
     level_change: Literal["tetap", "naik", "turun"] | None
+    options: list[PlacementOptionOut]
 
 
 class ParentReportScoreOut(BaseModel):

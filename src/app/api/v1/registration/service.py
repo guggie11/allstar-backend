@@ -64,6 +64,7 @@ from app.schemas.registration import (
     ParentReportOut,
     ParentReportScoreOut,
     ParentTrialOut,
+    PlacementOptionOut,
     PlacementOut,
     ProgramRef,
     RejectIn,
@@ -1383,28 +1384,32 @@ def _next_weekday_on_or_after(start: date, weekday: int) -> date:
     return start + timedelta(days=delta)
 
 
+def _first_session_from_slots(
+    all_slots: list[ProgramSlot], level_id: uuid.UUID
+) -> tuple[ProgramSlot | None, date | None]:
+    """Pure: earliest date >= tomorrow of a slot whose class_level_id is
+    `level_id` or NULL (every-level). Shared by _first_session (decision,
+    one program at a time) and the per-level `options` preview in
+    _placement_out (all active levels, zero extra queries)."""
+    candidates = [s for s in all_slots if s.class_level_id in (None, level_id)]
+    if not candidates:
+        return None, None
+    tomorrow = club_today() + timedelta(days=1)
+    ranked = sorted(
+        ((_next_weekday_on_or_after(tomorrow, s.weekday), s.start_time, str(s.id), s) for s in candidates),
+        key=lambda c: (c[0], c[1], c[2]),
+    )
+    best = ranked[0]
+    return best[3], best[0]
+
+
 async def _first_session(
     db: AsyncSession, program_id: uuid.UUID, level_id: uuid.UUID
 ) -> tuple[ProgramSlot | None, date | None]:
     """Tahap B §API decision: earliest date >= tomorrow of a slot of the program
     whose class_level_id is `level_id` or NULL (venue any); (None, None) when none."""
-    slots = (
-        await db.execute(
-            select(ProgramSlot).where(
-                ProgramSlot.program_id == program_id,
-                or_(ProgramSlot.class_level_id == level_id, ProgramSlot.class_level_id.is_(None)),
-            )
-        )
-    ).scalars().all()
-    if not slots:
-        return None, None
-    tomorrow = club_today() + timedelta(days=1)
-    candidates = sorted(
-        ((_next_weekday_on_or_after(tomorrow, s.weekday), s.start_time, str(s.id), s) for s in slots),
-        key=lambda c: (c[0], c[1], c[2]),
-    )
-    best = candidates[0]
-    return best[3], best[0]
+    slots = (await db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program_id))).scalars().all()
+    return _first_session_from_slots(list(slots), level_id)
 
 
 async def save_decision(
@@ -1532,9 +1537,29 @@ async def _placement_out(
             level_change = "naik"
         else:
             level_change = "turun"
+
+    # Step 4 preview, one entry per active level — same helpers as decision
+    # time, computed against the slots already loaded on athlete.program (no
+    # query per level); kept (harmlessly) after a decision is saved too.
+    all_slots = list(athlete.program.slots) if athlete.program is not None else []
+    options = []
+    for lv in await _active_levels(db):
+        lv_slot, lv_date = _first_session_from_slots(all_slots, lv.id)
+        lv_first_session = None
+        if lv_slot is not None and lv_date is not None:
+            lv_first_session = FirstSessionOut(
+                date=lv_date, start=lv_slot.start_time, end=lv_slot.end_time,
+                venue=venues.get(lv_slot.venue_id) if lv_slot.venue_id else None,
+            )
+        options.append(PlacementOptionOut(
+            level_id=lv.id,
+            class_schedule=class_schedule_text(athlete.program, lv.id, venues) if athlete.program else None,
+            first_session=lv_first_session,
+        ))
+
     return PlacementOut(
         decision=decision, level=level, reason=athlete.decision_reason if decision == "tolak" else None,
         note=athlete.decision_note, first_session=first_session, class_schedule=class_schedule,
         report_published_at=athlete.report_published_at, report_called=athlete.report_called,
-        level_change=level_change,
+        level_change=level_change, options=options,
     )

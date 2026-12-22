@@ -16,6 +16,13 @@ Tahap B (asesmen, penempatan & keputusan, laporan) design decisions:
   level, reason, note, first_session and class_schedule start out null and
   fill in once POST /{id}/decision runs. This lets the FE render the
   "Penempatan & keputusan" panel's static parts before the admin decides.
+- `placement.options` is the step 4 "preview per level" (Jadwal kelas /
+  Latihan pertama shown under the level radiogroup before saving): one
+  entry per ACTIVE class level, in order, computed with the same
+  class_schedule_text / first-session helpers used by POST /{id}/decision.
+  It stays populated (harmlessly) after a decision is saved too — the FE
+  only needs options before saving, but there is no reason to blank it out
+  afterwards, and keeping it avoids a second branch for "did we decide yet".
 """
 import logging
 import uuid

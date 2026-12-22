@@ -9,11 +9,18 @@ from sqlalchemy import delete, select
 
 from app.api.v1.registration import service
 from app.core.curriculum_seed import seed_curriculum_categories
+from app.core.security import hash_password
 from app.core.training_seed import seed_training
 from app.models.audit import AuditLog
 from app.models.coach import CoachProfile
 from app.models.curriculum import CurriculumCategory, CurriculumMaterial
-from app.models.registration import Athlete, RegistrantProfile, TrialSession
+from app.models.registration import (
+    Athlete,
+    RegistrantProfile,
+    RegistrationAssessment,
+    RegistrationAssessmentScore,
+    TrialSession,
+)
 from app.models.training import ClassLevel, Program, ProgramSlot, TrainingTier, Venue
 from app.models.user import User
 from app.schemas.registration import AthleteIn
@@ -374,6 +381,120 @@ async def test_first_session_level_specific_vs_null_slot_and_none(async_client, 
     await _complete_checks(async_client, headers, athlete2.id)
     none_slot, none_date = await service._first_session(test_db, prog2.id, levels["Swift"].id)
     assert none_slot is None and none_date is None
+
+
+@pytest.mark.asyncio
+async def test_placement_options_one_per_active_level(async_client, test_db, actor, reviewer):  # noqa: F811
+    """Step 4 preview: options[] covers every active level, computed with the
+    same helpers as the saved decision — level-specific slot, NULL-level
+    (every-level) slot, and no slot at all for that program."""
+    from datetime import time as dtime
+
+    headers, _ = await reviewer()
+    await seed_training(test_db)
+    levels = await _levels(test_db)
+    venue = Venue(id=uuid.uuid4(), name=f"Tb venue {uuid.uuid4().hex[:6]}")
+    test_db.add(venue)
+    await test_db.flush()
+    prog = Program(id=uuid.uuid4(), name=f"Tb prog {uuid.uuid4().hex[:6]}", kind="regular", is_active=True)
+    test_db.add(prog)
+    await test_db.flush()
+    swift_slot = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=dtime(10), end_time=dtime(12),
+                              venue_id=venue.id, class_level_id=levels["Swift"].id)
+    any_level_slot = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=0, start_time=dtime(16), end_time=dtime(18),
+                                  venue_id=venue.id, class_level_id=None)
+    test_db.add_all([swift_slot, any_level_slot])
+    await test_db.commit()
+
+    coach = await _coach(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+    athlete = await _to_keputusan(async_client, test_db, headers, prog, swift_slot, coach, [m])
+
+    res = await async_client.get(f"{API}/{athlete.id}", headers=headers)
+    assert res.status_code == 200, res.text
+    options = res.json()["data"]["placement"]["options"]
+    level_order = ["Swift", "Canopus 1", "Canopus 2", "Canopus 3", "Sirius"]
+    assert [o["level_id"] for o in options] == [str(levels[n].id) for n in level_order]
+
+    by_level = {n: o for n, o in zip(level_order, options, strict=True)}
+    # Swift: both slots qualify (level-specific + every-level); earliest of the two wins.
+    swift_fs = by_level["Swift"]["first_session"]
+    assert swift_fs is not None
+    tomorrow = service.club_today()
+    assert date.fromisoformat(swift_fs["date"]) >= tomorrow
+    assert by_level["Swift"]["class_schedule"] is not None
+    # Canopus 1: only the every-level (NULL) slot qualifies -> its weekday (Monday).
+    canopus1_fs = by_level["Canopus 1"]["first_session"]
+    assert canopus1_fs is not None
+    assert date.fromisoformat(canopus1_fs["date"]).weekday() == 0
+    assert by_level["Canopus 1"]["class_schedule"] is not None
+
+    # Saving a decision for Swift must not blank the preview for the other levels.
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    options_after = res.json()["data"]["placement"]["options"]
+    assert len(options_after) == 5
+    assert by_level["Canopus 1"]["first_session"] == next(
+        o for o in options_after if o["level_id"] == str(levels["Canopus 1"].id)
+    )["first_session"]
+
+
+@pytest.mark.asyncio
+async def test_placement_options_none_when_program_has_no_matching_slots(async_client, test_db, actor, reviewer):  # noqa: F811
+    """A fresh athlete built directly on an empty-slots program (not migrated
+    mid-test), to avoid the shared-session identity-map pitfall of mutating
+    an already-loaded ORM object's FK underneath it."""
+    headers, _ = await reviewer()
+    await seed_training(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+
+    empty_prog = Program(id=uuid.uuid4(), name=f"Tb prog {uuid.uuid4().hex[:6]}", kind="regular", is_active=True)
+    test_db.add(empty_prog)
+    await test_db.flush()
+
+    user = User(
+        id=uuid.uuid4(), name="Orang Tua Uji TB", email=f"rev-{uuid.uuid4().hex[:10]}@example.com",
+        password_hash=hash_password("Rahasia#2026"), status="active", is_verified=True,
+    )
+    test_db.add(user)
+    await test_db.flush()
+    test_db.add(RegistrantProfile(user_id=user.id, kind="parent", phone="081234567890", relation="Ibu"))
+    athlete = Athlete(
+        id=uuid.uuid4(), account_id=user.id, is_self=False, name=f"Anak Uji TB {uuid.uuid4().hex[:6]}",
+        birth_date=date(2016, 5, 2), sex="L", experience="none", gear="advice", program_id=empty_prog.id,
+        status="trial", reg_no=f"REG-TB-{uuid.uuid4().hex[:6]}", submitted_at=service._now(), media_consent=False,
+        trial_attended=True, review_checks={k: True for k in ("data", "setuju", "kontak", "sehat")},
+    )
+    test_db.add(athlete)
+    await test_db.flush()
+    assessment = RegistrationAssessment(
+        id=uuid.uuid4(), athlete_id=athlete.id, gear_safe=True, note="Catatan uji", assessed_at=service._now(),
+    )
+    test_db.add(assessment)
+    await test_db.flush()
+    test_db.add(RegistrationAssessmentScore(
+        id=uuid.uuid4(), assessment_id=assessment.id, material_id=m.id, material_name=m.name,
+        tier_name="Pemula", tier_order=0, score=3, position=0,
+    ))
+    await test_db.commit()
+    # Detach so the request below does a genuinely fresh load (eager-loading
+    # every selectin relationship cleanly) instead of reusing this partially
+    # populated Python object through the shared test session's identity map.
+    test_db.expunge(athlete)
+
+    res = await async_client.get(f"{API}/{athlete.id}", headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["stage"] == "keputusan"
+    options = res.json()["data"]["placement"]["options"]
+    assert len(options) == 5
+    for o in options:
+        assert o["first_session"] is None
+        assert o["class_schedule"] == "Jadwal diumumkan"  # default text, no slots at all
 
 
 # ── POST /{id}/report, PATCH /{id}/report ───────────────────────────────────
