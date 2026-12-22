@@ -9,7 +9,7 @@ the service layer takes before any check-then-write on these rows
 (service._own_athlete_for_update; same lock the 6-contact cap uses).
 
 Revision ID: b8d2f4a6c1e3
-Revises: d1e2f3a4b5c6
+Revises: f3a9c1d2e4b7
 Create Date: 2026-12-22
 """
 from collections.abc import Sequence
@@ -18,7 +18,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "b8d2f4a6c1e3"
-down_revision: str | None = "d1e2f3a4b5c6"
+down_revision: str | None = "f3a9c1d2e4b7"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
