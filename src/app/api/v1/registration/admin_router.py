@@ -18,11 +18,16 @@ from app.schemas.common import SuccessResponse
 from app.schemas.registration import (
     AdminRegistrationDetail,
     AdminRegistrationList,
+    AssessmentIn,
+    AssessmentMaterialOut,
     AttendanceIn,
     CapacityIn,
     ChecksIn,
     CoachOut,
+    DecisionIn,
+    LevelOut,
     RejectIn,
+    ReportCalledIn,
     ScheduleIn,
     TrialContactIn,
     TrialSessionCreate,
@@ -74,6 +79,18 @@ async def coaches(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW))
 async def venues(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
     """Active venues for the 'Tambah slot' dropdown (pendaftaran-slot-khusus.md)."""
     return SuccessResponse(data=await service.list_venues(db), message="OK")
+
+
+@router.get("/assessment-materials", response_model=SuccessResponse[list[AssessmentMaterialOut]])
+async def assessment_materials(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
+    """Active Teknik/Trik materials, for the asesmen rubric (Tahap B)."""
+    return SuccessResponse(data=await service.list_assessment_materials(db), message="OK")
+
+
+@router.get("/levels", response_model=SuccessResponse[list[LevelOut]])
+async def levels(db: AsyncSession = Depends(get_db), _: dict = Depends(REVIEW)):
+    """Active class levels, for the Level awal radiogroup (Tahap B)."""
+    return SuccessResponse(data=await service.list_levels(db), message="OK")
 
 
 @router.post("/trial-sessions", response_model=SuccessResponse[TrialSlotItem], status_code=201)
@@ -230,3 +247,62 @@ async def reject(
     except Exception:  # noqa: BLE001
         logger.warning("rejection email for athlete %s not sent", athlete_id, exc_info=True)
     return SuccessResponse(data=detail_out, message="Pendaftaran ditolak")
+
+
+@router.put("/{athlete_id}/assessment", response_model=SuccessResponse[AdminRegistrationDetail])
+async def save_assessment(
+    athlete_id: uuid.UUID,
+    body: AssessmentIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.upsert_assessment(db, athlete_id, body, _actor_id(user))
+    # Audit has no note text (contract §Tests): only the shape of what was saved.
+    await _audit(
+        db, request, user, "assessment", athlete_id,
+        new_value={"material_count": len(body.scores), "gear_safe": body.gear_safe},
+    )
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Asesmen disimpan")
+
+
+@router.post("/{athlete_id}/decision", response_model=SuccessResponse[AdminRegistrationDetail])
+async def decision(
+    athlete_id: uuid.UUID,
+    body: DecisionIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.save_decision(db, athlete_id, body, _actor_id(user))
+    await _audit(
+        db, request, user, "decision", athlete_id,
+        new_value={"decision": body.decision, "level_id": str(body.level_id) if body.level_id else None,
+                   "reason": body.reason},
+    )
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Keputusan disimpan")
+
+
+@router.post("/{athlete_id}/report", response_model=SuccessResponse[AdminRegistrationDetail])
+async def publish_report(
+    athlete_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.publish_report(db, athlete_id)
+    await _audit(db, request, user, "publish_report", athlete_id, new_value={})
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Laporan tampil di akun orang tua")
+
+
+@router.patch("/{athlete_id}/report", response_model=SuccessResponse[AdminRegistrationDetail])
+async def report_called(
+    athlete_id: uuid.UUID,
+    body: ReportCalledIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: dict = Depends(REVIEW),
+):
+    await service.set_report_called(db, athlete_id, body)
+    await _audit(db, request, user, "report_called", athlete_id, new_value={"called": body.called})
+    return SuccessResponse(data=await service.get_admin_detail(db, athlete_id), message="Data disimpan")
