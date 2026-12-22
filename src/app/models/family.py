@@ -199,9 +199,12 @@ class AthleteFile(Base):
             name="ck_athlete_files_kind",
         ),
         # One row per (athlete, kind) for every kind except gallery, which
-        # may repeat — enforced here, not only in the app, so two concurrent
-        # first uploads of the same document key can't both win (contract
-        # §Model data; SAVEPOINT + is_unique_violation on this name only).
+        # may repeat — enforced here, not only in the app. The real
+        # concurrency control for "two concurrent first uploads of the same
+        # document key" is the athlete FOR UPDATE lock in
+        # service._own_athlete_for_update (serializes the whole
+        # check-then-write); this index is the backstop in case that lock is
+        # ever bypassed, not the primary mechanism.
         Index(
             "uq_athlete_files_doc_kind", "athlete_id", "kind",
             unique=True,

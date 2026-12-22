@@ -3,8 +3,10 @@
 One row per stored file: a gallery photo (repeatable) or one of the four
 document slots (birth_cert, school_card, health_letter, pas_photo — at most
 one each). Partial unique indexes back both the "one per (athlete, kind)"
-and the "one cover per athlete" rules straight in the database, matching
-the SAVEPOINT + is_unique_violation pattern the service layer uses for them.
+and the "one cover per athlete" rules straight in the database — a backstop
+behind the real concurrency control, which is the athlete FOR UPDATE lock
+the service layer takes before any check-then-write on these rows
+(service._own_athlete_for_update; same lock the 6-contact cap uses).
 
 Revision ID: b8d2f4a6c1e3
 Revises: d1e2f3a4b5c6
