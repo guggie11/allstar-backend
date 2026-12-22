@@ -4,15 +4,17 @@ from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import exceptions as exc
 from app.core.config import settings
+from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.core.security import hash_password, sha256_hex
 from app.models.coach import CoachProfile
+from app.models.curriculum import CurriculumCategory, CurriculumMaterial
 from app.models.family import AthleteContact, FamilyInvitation
 from app.models.notification import Notification
 from app.models.rbac import Role, UserRole
@@ -21,10 +23,12 @@ from app.models.registration import (
     REVIEW_CHECK_KEYS,
     Athlete,
     RegistrantProfile,
+    RegistrationAssessment,
+    RegistrationAssessmentScore,
     RegistrationConsent,
     TrialSession,
 )
-from app.models.training import ClassLevel, Program, ProgramSlot, Venue
+from app.models.training import ClassLevel, Program, ProgramSlot, TrainingTier, Venue
 from app.models.user import EmailVerification, User
 from app.schemas.registration import (
     AccountCreate,
@@ -32,6 +36,10 @@ from app.schemas.registration import (
     AdminRegistrationDetail,
     AdminRegistrationItem,
     AdminRegistrationList,
+    AssessmentIn,
+    AssessmentMaterialOut,
+    AssessmentOut,
+    AssessmentScoreOut,
     AthleteIn,
     AthleteOut,
     AttendanceIn,
@@ -41,18 +49,27 @@ from app.schemas.registration import (
     CoachOut,
     CoachRef,
     Counts,
+    DecisionIn,
     DecisionOut,
+    DisciplineRef,
     FamilyAdminOut,
     FamilyInvitationAdminOut,
     FamilyMemberAdminOut,
+    FirstSessionOut,
+    LevelOut,
+    LevelRef,
     ListTrialOut,
     ParentDecisionOut,
     ParentRef,
+    ParentReportOut,
     ParentTrialOut,
+    PlacementOut,
     ProgramRef,
     RejectIn,
+    ReportCalledIn,
     ScheduleIn,
     SubmitIn,
+    TierRef,
     TrialContactIn,
     TrialDetailOut,
     TrialSessionCreate,
@@ -145,6 +162,15 @@ async def _active_program(db: AsyncSession, program_id: uuid.UUID) -> Program:
     if program is None or not program.is_active:
         raise AppException("REGISTRATION_PROGRAM_INVALID", "Program tidak tersedia. Pilih program lain.", 422)
     return program
+
+
+async def _check_former_level(db: AsyncSession, body: AthleteIn) -> None:
+    """Daftar §Owner decision 3: former_level_id must be an active class level."""
+    if body.former_level_id is None:
+        return
+    level = await db.get(ClassLevel, body.former_level_id)
+    if level is None or not level.is_active:
+        raise AppException("REGISTRATION_LEVEL_INVALID", "Level terakhir tidak ditemukan atau tidak aktif.", 422)
 
 
 # ── Account ─────────────────────────────────────────────────────────────────
@@ -250,6 +276,42 @@ def session_schedule(sess: TrialSession, venues: dict[uuid.UUID, str]) -> tuple[
     return sess.start_time, sess.end_time, venues.get(sess.venue_id)
 
 
+def _score_dicts(assessment: "RegistrationAssessment") -> list[dict]:
+    return [{"name": s.material_name, "tier_name": s.tier_name, "score": s.score} for s in assessment.scores]
+
+
+def _parent_first_session(a: Athlete, venues: dict[uuid.UUID, str]) -> FirstSessionOut | None:
+    if a.first_session_date is None:
+        return None
+    if a.first_slot_id is not None and a.first_slot is not None:
+        slot = a.first_slot
+        return FirstSessionOut(
+            date=a.first_session_date, start=slot.start_time, end=slot.end_time,
+            venue=venues.get(slot.venue_id) if slot.venue_id else None,
+        )
+    return None
+
+
+def parent_report_out(a: Athlete, venues: dict[uuid.UUID, str] | None = None) -> ParentReportOut | None:
+    """registration/me athletes[].report — only once report_published_at is set."""
+    if a.report_published_at is None:
+        return None
+    venues = venues or {}
+    if a.decision == "terima" or (a.status == "accepted"):
+        scores = _score_dicts(a.assessment) if a.assessment else []
+        return ParentReportOut(
+            result="diterima", level=a.level.name if a.level else None,
+            program=a.program.name if a.program else None,
+            first_session=_parent_first_session(a, venues),
+            coach_name=a.assessment.coach_name if a.assessment else None,
+            scores=scores, note=a.assessment.note if a.assessment else None, reason=None, advice=None,
+        )
+    return ParentReportOut(
+        result="ditolak", level=None, program=None, first_session=None, coach_name=None, scores=[],
+        note=None, reason=a.decision_reason, advice=a.decision_note,
+    )
+
+
 def athlete_out(a: Athlete, today: date | None = None, venues: dict[uuid.UUID, str] | None = None) -> AthleteOut:
     age = age_on(a.birth_date, today or club_today())
     stage = stage_of(a)
@@ -272,6 +334,7 @@ def athlete_out(a: Athlete, today: date | None = None, venues: dict[uuid.UUID, s
         emergency_phone=a.emergency_phone, program_id=a.program_id,
         program_name=a.program.name if a.program else "", status=a.status, reg_no=a.reg_no,
         submitted_at=a.submitted_at, media_consent=a.media_consent, trial=trial, decision=decision,
+        report=parent_report_out(a, venues),
     )
 
 
@@ -307,6 +370,7 @@ def _apply(a: Athlete, body: AthleteIn) -> None:
     for field in (
         "name", "birth_date", "sex", "experience", "previous_club", "gear", "health_condition", "allergy",
         "injury", "emergency_same_as_account", "emergency_name", "emergency_phone", "program_id",
+        "former_member", "former_level_id",
     ):
         setattr(a, field, getattr(body, field))
 
@@ -322,6 +386,7 @@ async def add_athlete(db: AsyncSession, user_id: uuid.UUID, body: AthleteIn) -> 
             raise AppException("REGISTRATION_EMERGENCY_REQUIRED", "Isi nama dan nomor kontak darurat.", 422)
     _check_age(body.birth_date, profile.kind)
     await _active_program(db, body.program_id)
+    await _check_former_level(db, body)
     athlete = Athlete(id=uuid.uuid4(), account_id=root, is_self=profile.kind == "self")
     _apply(athlete, body)
     db.add(athlete)
@@ -351,6 +416,7 @@ async def update_athlete(db: AsyncSession, user_id: uuid.UUID, athlete_id: uuid.
         raise AppException("REGISTRATION_EMERGENCY_REQUIRED", "Isi nama dan nomor kontak darurat.", 422)
     _check_age(body.birth_date, profile.kind)
     await _active_program(db, body.program_id)
+    await _check_former_level(db, body)
     _apply(athlete, body)
     await db.commit()
     return await _reload(db, athlete.id)
@@ -459,17 +525,28 @@ async def submit(db: AsyncSession, user: User, body: SubmitIn) -> list[Athlete]:
 
 # ── Admin registration review — Tahap A (pendaftaran-a-api.md) ─────────────
 
-#: Order the admin list by stage, "baru" first.
-_STAGE_RANK = {"baru": 0, "jadwal": 1, "asesmen": 2, "selesai": 3}
+#: Order the admin list by stage, "baru" first. Keputusan sits between asesmen and selesai.
+_STAGE_RANK = {"baru": 0, "jadwal": 1, "asesmen": 2, "keputusan": 3, "selesai": 4}
 
 
 def stage_of(a: Athlete) -> str:
-    """Derived, never stored (contract §Tahap)."""
-    if a.status == "declined":
+    """Derived, never stored (contract §Tahap, extended for Tahap B)."""
+    if a.status in ("declined", "accepted"):
         return "selesai"
-    if a.status == "trial":
-        return "asesmen" if a.trial_attended else "jadwal"
-    return "baru"  # pending, including right after a "tidak hadir"
+    if a.status != "trial":
+        return "baru"  # pending, including right after a "tidak hadir"
+    if not a.trial_attended:
+        return "jadwal"
+    if a.decision is not None:
+        return "selesai"  # decision saved, report not yet published
+    if a.assessment is not None:
+        return "keputusan"
+    return "asesmen"
+
+
+def is_report_published(a: Athlete) -> bool:
+    """Tahap B §Stage: Tahap-A reject counts as published — unchanged behaviour."""
+    return a.report_published_at is not None or a.status in ("declined", "accepted")
 
 
 def _wib_date(value: datetime) -> date:
@@ -588,6 +665,11 @@ async def list_admin_registrations(
             parent_name=parent.name if parent else "",
             stage=s, status=a.status, submitted_at=a.submitted_at, waiting_days=wd, trial=trial,
             decision_reason=a.decision_reason if s == "selesai" else None,
+            former_member=a.former_member,
+            report_published_at=(
+                a.report_published_at or a.decided_at
+                if s == "selesai" and is_report_published(a) else None
+            ),
         ))
     return AdminRegistrationList(items=items, counts=counts, total=total, page=page, per_page=per_page)
 
@@ -676,6 +758,7 @@ async def get_admin_detail(db: AsyncSession, athlete_id: uuid.UUID) -> AdminRegi
             decided_by_name=athlete.decided_by_user.name if athlete.decided_by_user else None,
         )
 
+    venues_for_placement = await venues_map(db)
     return AdminRegistrationDetail(
         id=athlete.id, reg_no=athlete.reg_no or "", name=athlete.name, birth_date=athlete.birth_date,
         age=age, age_category=age_category(age), sex=athlete.sex,
@@ -697,6 +780,10 @@ async def get_admin_detail(db: AsyncSession, athlete_id: uuid.UUID) -> AdminRegi
         ),
         checks=ChecksOut(**checks), trial=trial, decision=decision,
         family=await _family_admin_out(db, athlete.account_id),
+        former_member=athlete.former_member,
+        former_level=LevelRef(id=athlete.former_level.id, name=athlete.former_level.name) if athlete.former_level else None,
+        assessment=await _assessment_out(db, athlete),
+        placement=await _placement_out(db, athlete, stage, venues_for_placement),
     )
 
 
@@ -1118,3 +1205,330 @@ async def reject_registration(
     athlete.trial_coach_id = None
     await db.commit()
     return await _reload(db, athlete.id)
+
+
+# ── Tahap B — asesmen, penempatan & keputusan, laporan ─────────────────────
+
+#: Top curriculum categories a material must sit under to be assessable (contract §Owner decision 2).
+TOP_CODES = ("teknik", "trik")
+
+
+async def _active_tiers(db: AsyncSession) -> list[TrainingTier]:
+    rows = (
+        await db.execute(select(TrainingTier).where(TrainingTier.is_active.is_(True)).order_by(TrainingTier.order_index))
+    ).scalars().all()
+    return list(rows)
+
+
+async def _active_levels(db: AsyncSession) -> list[ClassLevel]:
+    rows = (
+        await db.execute(select(ClassLevel).where(ClassLevel.is_active.is_(True)).order_by(ClassLevel.order_index))
+    ).scalars().all()
+    return list(rows)
+
+
+async def list_levels(db: AsyncSession) -> list[LevelOut]:
+    return [LevelOut(id=lv.id, name=lv.name, order=lv.order_index) for lv in await _active_levels(db)]
+
+
+async def _eligible_materials_map(
+    db: AsyncSession,
+) -> dict[uuid.UUID, tuple[CurriculumMaterial, TrainingTier, CurriculumCategory, str]]:
+    """material_id -> (material, tier, subcategory, top_code), active Teknik/Trik materials only."""
+    categories = (await db.execute(select(CurriculumCategory))).scalars().all()
+    cat_by_id = {c.id: c for c in categories}
+
+    def top_code_of(subcategory_id: uuid.UUID) -> str | None:
+        sub = cat_by_id.get(subcategory_id)
+        if sub is None or sub.parent_id is None:
+            return None
+        parent = cat_by_id.get(sub.parent_id)
+        return parent.code if parent else None
+
+    tiers = {t.id: t for t in await _active_tiers(db)}
+    materials = (
+        await db.execute(select(CurriculumMaterial).where(CurriculumMaterial.is_active.is_(True)))
+    ).scalars().all()
+
+    out: dict[uuid.UUID, tuple] = {}
+    for m in materials:
+        top = top_code_of(m.subcategory_id)
+        if top not in TOP_CODES:
+            continue
+        tier = tiers.get(m.tier_id)
+        if tier is None:
+            continue
+        sub = cat_by_id.get(m.subcategory_id)
+        if sub is None:
+            continue
+        out[m.id] = (m, tier, sub, top)
+    return out
+
+
+async def list_assessment_materials(db: AsyncSession) -> list[AssessmentMaterialOut]:
+    eligible = await _eligible_materials_map(db)
+    rows = sorted(
+        eligible.values(),
+        key=lambda row: (row[1].order_index, 0 if row[3] == "teknik" else 1, row[2].order_index, row[0].order_index),
+    )
+    out = []
+    for m, tier, sub, top in rows:
+        hint = (m.objective or "").strip()[:140] or None
+        disciplines = [DisciplineRef(id=d.id, name=d.name) for d in m.disciplines if d.is_active]
+        out.append(AssessmentMaterialOut(
+            id=m.id, name=m.name, hint=hint, tier=TierRef(id=tier.id, name=tier.name, order=tier.order_index),
+            subcategory=sub.name, top=top, disciplines=disciplines,
+        ))
+    return out
+
+
+def _tier_avg(scores: list["RegistrationAssessmentScore"], order: int) -> float:
+    vals = [s.score for s in scores if s.tier_order == order]
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def suggested_level_id(
+    scores: list["RegistrationAssessmentScore"], tiers: list[TrainingTier], levels: list[ClassLevel]
+) -> uuid.UUID | None:
+    """Tahap B §Suggested level — only defined for exactly 3 tiers and 5 levels."""
+    if len(tiers) != 3 or len(levels) != 5 or not scores:
+        return None
+    orders = sorted({t.order_index for t in tiers})
+    if len(orders) != 3:
+        return None
+    t0, t1, t2 = (_tier_avg(scores, o) for o in orders)
+    by_order = sorted(levels, key=lambda lv: lv.order_index)
+    if t2 >= 3:
+        return by_order[4].id
+    if t1 >= 4:
+        return by_order[3].id
+    if t1 >= 3:
+        return by_order[2].id
+    if t0 >= 3.4:
+        return by_order[1].id
+    return by_order[0].id
+
+
+def overall_avg(scores: list["RegistrationAssessmentScore"]) -> float | None:
+    if not scores:
+        return None
+    return round(sum(s.score for s in scores) / len(scores), 1)
+
+
+async def upsert_assessment(
+    db: AsyncSession, athlete_id: uuid.UUID, body: AssessmentIn, assessed_by: uuid.UUID | None
+) -> Athlete:
+    athlete = await _lock_admin_athlete(db, athlete_id)
+    if stage_of(athlete) not in ("asesmen", "keputusan"):
+        raise AppException(
+            "REGISTRATION_STAGE_INVALID", "Asesmen hanya bisa diisi pada tahap asesmen atau keputusan.", 409
+        )
+    eligible = await _eligible_materials_map(db)
+    requested = {s.material_id for s in body.scores}
+    if requested - set(eligible.keys()):
+        raise AppException(
+            "ASSESSMENT_MATERIAL_INVALID", "Ada trik yang tidak dikenal, tidak aktif, atau bukan Teknik/Trik.", 422
+        )
+
+    coach = athlete.trial_coach
+    assessment = athlete.assessment
+    is_new = assessment is None
+    if is_new:
+        assessment = RegistrationAssessment(id=uuid.uuid4(), athlete_id=athlete.id, note=body.note)
+        try:
+            async with db.begin_nested():
+                db.add(assessment)
+                await db.flush()
+        except IntegrityError as e:
+            if not is_unique_violation(e):
+                raise
+            # Another request won the unique(athlete_id) race first (both calls
+            # found no existing assessment under the same athlete lock window);
+            # fall back to the row it created instead of a second insert.
+            assessment = (
+                await db.execute(select(RegistrationAssessment).where(RegistrationAssessment.athlete_id == athlete.id))
+            ).scalar_one()
+            is_new = False
+
+    assessment.coach_id = coach.id if coach else None
+    assessment.coach_name = coach.user.name if coach and coach.user else None
+    assessment.gear_safe = body.gear_safe
+    assessment.note = body.note
+    assessment.assessed_by = assessed_by
+    assessment.assessed_at = _now()
+
+    if not is_new:
+        await db.execute(
+            delete(RegistrationAssessmentScore).where(RegistrationAssessmentScore.assessment_id == assessment.id)
+        )
+        await db.flush()
+    for i, s in enumerate(body.scores):
+        m, tier, _sub, _top = eligible[s.material_id]
+        db.add(RegistrationAssessmentScore(
+            id=uuid.uuid4(), assessment_id=assessment.id, material_id=m.id, material_name=m.name,
+            tier_name=tier.name, tier_order=tier.order_index, score=s.score, position=i,
+        ))
+    await db.commit()
+    return await _reload(db, athlete.id)
+
+
+def _next_weekday_on_or_after(start: date, weekday: int) -> date:
+    delta = (weekday - start.weekday()) % 7
+    return start + timedelta(days=delta)
+
+
+async def _first_session(
+    db: AsyncSession, program_id: uuid.UUID, level_id: uuid.UUID
+) -> tuple[ProgramSlot | None, date | None]:
+    """Tahap B §API decision: earliest date >= tomorrow of a slot of the program
+    whose class_level_id is `level_id` or NULL (venue any); (None, None) when none."""
+    slots = (
+        await db.execute(
+            select(ProgramSlot).where(
+                ProgramSlot.program_id == program_id,
+                or_(ProgramSlot.class_level_id == level_id, ProgramSlot.class_level_id.is_(None)),
+            )
+        )
+    ).scalars().all()
+    if not slots:
+        return None, None
+    tomorrow = club_today() + timedelta(days=1)
+    candidates = sorted(
+        ((_next_weekday_on_or_after(tomorrow, s.weekday), s.start_time, str(s.id), s) for s in slots),
+        key=lambda c: (c[0], c[1], c[2]),
+    )
+    best = candidates[0]
+    return best[3], best[0]
+
+
+async def save_decision(
+    db: AsyncSession, athlete_id: uuid.UUID, body: DecisionIn, decided_by: uuid.UUID | None
+) -> Athlete:
+    athlete = await _lock_admin_athlete(db, athlete_id)
+    if athlete.decision is not None:
+        raise AppException("ALREADY_DECIDED", "Keputusan untuk pendaftaran ini sudah disimpan.", 409)
+    if stage_of(athlete) != "keputusan":
+        raise AppException(
+            "REGISTRATION_STAGE_INVALID", "Keputusan hanya bisa disimpan pada tahap keputusan.", 409
+        )
+    athlete.decision = body.decision
+    athlete.decision_note = body.note
+    if body.decision == "terima":
+        level = await db.get(ClassLevel, body.level_id)
+        if level is None or not level.is_active:
+            raise AppException("REGISTRATION_LEVEL_INVALID", "Level tidak ditemukan atau tidak aktif.", 422)
+        athlete.decision_level_id = level.id
+        athlete.decision_reason = None
+        slot, d = await _first_session(db, athlete.program_id, level.id)
+        athlete.first_slot_id = slot.id if slot else None
+        athlete.first_session_date = d
+    else:
+        athlete.decision_level_id = None
+        athlete.decision_reason = body.reason
+        athlete.first_slot_id = None
+        athlete.first_session_date = None
+    athlete.decided_at = _now()
+    athlete.decided_by = decided_by
+    await db.commit()
+    return await _reload(db, athlete.id)
+
+
+async def publish_report(db: AsyncSession, athlete_id: uuid.UUID) -> Athlete:
+    athlete = await _lock_admin_athlete(db, athlete_id)
+    if athlete.report_published_at is not None:
+        raise AppException("REPORT_ALREADY_PUBLISHED", "Laporan sudah dikirim ke akun orang tua.", 409)
+    if athlete.decision is None:
+        raise AppException("REGISTRATION_STAGE_INVALID", "Keputusan belum disimpan.", 409)
+    athlete.report_published_at = _now()
+    if athlete.decision == "terima":
+        athlete.status = "accepted"
+        athlete.level_id = athlete.decision_level_id
+    else:
+        athlete.status = "declined"
+    await db.commit()
+    return await _reload(db, athlete.id)
+
+
+async def set_report_called(db: AsyncSession, athlete_id: uuid.UUID, body: ReportCalledIn) -> Athlete:
+    athlete = await _admin_athlete(db, athlete_id)
+    if athlete.report_published_at is None:
+        raise AppException("REGISTRATION_STAGE_INVALID", "Laporan belum dikirim.", 409)
+    athlete.report_called = body.called
+    await db.commit()
+    return await _reload(db, athlete.id)
+
+
+def class_schedule_text(program: Program, level_id: uuid.UUID, venues: dict[uuid.UUID, str]) -> str:
+    """Like schedule_text, but only slots for `level_id` or every-level (NULL) slots."""
+    groups: dict[tuple, list[int]] = defaultdict(list)
+    for slot in program.slots:
+        if slot.class_level_id not in (None, level_id):
+            continue
+        key = (slot.start_time, slot.end_time, venues.get(slot.venue_id) if slot.venue_id else None)
+        if slot.weekday not in groups[key]:
+            groups[key].append(slot.weekday)
+    if not groups:
+        return "Jadwal disepakati bersama coach" if program.kind == "private" else "Jadwal diumumkan"
+    parts = []
+    for (start, end, venue), days in sorted(groups.items(), key=lambda kv: (min(kv[1]), kv[0][0])):
+        names = [DAYS[d] for d in sorted(days)]
+        when = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " & " + names[-1]
+        parts.append(" · ".join(x for x in (when, f"{_hhmm(start)}–{_hhmm(end)}", venue) if x))
+    return "; ".join(parts)
+
+
+async def _assessment_out(db: AsyncSession, athlete: Athlete) -> AssessmentOut | None:
+    assessment = athlete.assessment
+    if assessment is None:
+        return None
+    tiers = await _active_tiers(db)
+    levels = await _active_levels(db)
+    suggested_id = suggested_level_id(assessment.scores, tiers, levels)
+    suggested = None
+    if suggested_id is not None:
+        lv = next((lv for lv in levels if lv.id == suggested_id), None)
+        suggested = LevelRef(id=lv.id, name=lv.name) if lv else None
+    return AssessmentOut(
+        coach_name=assessment.coach_name, gear_safe=assessment.gear_safe, note=assessment.note,
+        assessed_at=assessment.assessed_at, avg=overall_avg(assessment.scores), suggested_level=suggested,
+        scores=[
+            AssessmentScoreOut(material_id=s.material_id, name=s.material_name, tier_name=s.tier_name, score=s.score)
+            for s in assessment.scores
+        ],
+    )
+
+
+async def _placement_out(
+    db: AsyncSession, athlete: Athlete, stage: str, venues: dict[uuid.UUID, str]
+) -> PlacementOut | None:
+    """Present once an assessment exists (stage keputusan onward); fields fill in as decided/published."""
+    if athlete.assessment is None:
+        return None
+    decision = athlete.decision
+    level = None
+    if decision == "terima" and athlete.decision_level is not None:
+        level = LevelRef(id=athlete.decision_level.id, name=athlete.decision_level.name)
+    first_session = None
+    if athlete.first_session_date is not None and athlete.first_slot is not None:
+        slot = athlete.first_slot
+        first_session = FirstSessionOut(
+            date=athlete.first_session_date, start=slot.start_time, end=slot.end_time,
+            venue=venues.get(slot.venue_id) if slot.venue_id else None,
+        )
+    class_schedule = None
+    if decision == "terima" and athlete.decision_level_id is not None and athlete.program is not None:
+        class_schedule = class_schedule_text(athlete.program, athlete.decision_level_id, venues)
+    level_change = None
+    if level is not None and athlete.former_member and athlete.former_level is not None:
+        if athlete.decision_level.order_index == athlete.former_level.order_index:
+            level_change = "tetap"
+        elif athlete.decision_level.order_index > athlete.former_level.order_index:
+            level_change = "naik"
+        else:
+            level_change = "turun"
+    return PlacementOut(
+        decision=decision, level=level, reason=athlete.decision_reason if decision == "tolak" else None,
+        note=athlete.decision_note, first_session=first_session, class_schedule=class_schedule,
+        report_published_at=athlete.report_published_at, report_called=athlete.report_called,
+        level_change=level_change,
+    )
