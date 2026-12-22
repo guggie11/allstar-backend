@@ -299,6 +299,83 @@ async def test_assessment_resave_allows_already_scored_material_after_tier_deact
     assert str(m_saved.id) not in {str(k) for k in eligible}
 
 
+@pytest.mark.asyncio
+async def test_assessment_resave_still_rejects_material_now_inactive(async_client, test_db, actor, reviewer):  # noqa: F811
+    """(a) The re-save allowance only covers a deactivated TIER — a material
+    already in the saved assessment that became inactive ITSELF must still
+    be rejected, tier or no tier."""
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, slot, coach)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m_saved = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m_saved], [3]), headers=headers)
+    assert res.status_code == 200, res.text
+
+    m_saved.is_active = False
+    await test_db.commit()
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m_saved], [4]), headers=headers)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "ASSESSMENT_MATERIAL_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_assessment_resave_still_rejects_material_moved_out_of_teknik_trik(
+    async_client, test_db, actor, reviewer,  # noqa: F811
+):
+    """(b) A material already in the saved assessment whose subcategory moved
+    out of Teknik/Trik (e.g. into Fisik/Pemanasan) must still be rejected."""
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, slot, coach)
+    teknik_sub, _, other_sub, tiers = await _curriculum(test_db)
+    m_saved = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m_saved], [3]), headers=headers)
+    assert res.status_code == 200, res.text
+
+    m_saved.subcategory_id = other_sub.id  # moved under a non-Teknik/Trik top category
+    await test_db.commit()
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m_saved], [4]), headers=headers)
+    assert res.status_code == 422 and res.json()["error"]["code"] == "ASSESSMENT_MATERIAL_INVALID"
+
+
+@pytest.mark.asyncio
+async def test_assessment_resave_mixes_inactive_tier_resave_with_new_active_material(
+    async_client, test_db, actor, reviewer,  # noqa: F811
+):
+    """(c) One already-saved material under a now-inactive tier, plus one
+    brand-new material under an active tier, in the same PUT -> both stored."""
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    athlete = await _to_asesmen(async_client, test_db, headers, prog, slot, coach)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+
+    tier = TrainingTier(id=uuid.uuid4(), name=f"Tier Uji {uuid.uuid4().hex[:6]}", order_index=99, is_active=True)
+    test_db.add(tier)
+    await test_db.commit()
+    m_saved = await _material(test_db, teknik_sub.id, tier.id)
+    m_new = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+
+    res = await async_client.put(f"{API}/{athlete.id}/assessment", json=_scores_body([m_saved], [3]), headers=headers)
+    assert res.status_code == 200, res.text
+
+    tier.is_active = False
+    await test_db.commit()
+
+    res = await async_client.put(
+        f"{API}/{athlete.id}/assessment", json=_scores_body([m_saved, m_new], [5, 4]), headers=headers
+    )
+    assert res.status_code == 200, res.text
+    scores = {s["material_id"]: s["score"] for s in res.json()["data"]["assessment"]["scores"]}
+    assert scores == {str(m_saved.id): 5, str(m_new.id): 4}
+
+
 # ── Suggested level vectors (contract §Suggested level) ─────────────────────
 
 def _score_rows(pairs):
