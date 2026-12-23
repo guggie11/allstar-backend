@@ -6,6 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from sqlalchemy import func, or_, select
+from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,6 +21,22 @@ from app.models.user import User, UserInvitation
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _revoke_active_refresh_tokens(db: AsyncSession, user_ids) -> None:
+    """Kill every live session for these users (one or many).
+
+    Shared by update_status and bulk_update_status — the same action for one
+    account or a batch of them.
+    """
+    ids = list(user_ids)
+    if not ids:
+        return
+    await db.execute(
+        sa_update(RefreshToken)
+        .where(RefreshToken.user_id.in_(ids), RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=_now())
+    )
 
 
 async def _get_user_with_roles(db: AsyncSession, user_id: uuid.UUID) -> User:
@@ -164,7 +181,6 @@ async def delete_user(db: AsyncSession, user_id: uuid.UUID) -> dict:
     user.deleted_at = _now()
 
     # Revoke all refresh tokens
-    from sqlalchemy import update as sa_update
     await db.execute(
         sa_update(RefreshToken)
         .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
@@ -221,6 +237,12 @@ async def update_status(db: AsyncSession, user_id: uuid.UUID, status: str) -> Us
         raise AppException(code="VALIDATION_ERROR", message=f"Status tidak valid: {status}", status_code=400)
 
     user.status = status
+
+    if status in ("inactive", "suspended"):
+        # D6: a switched-off account keeps no session alive — same cleanup
+        # as deleting the user.
+        await _revoke_active_refresh_tokens(db, [user_id])
+
     await db.commit()
     return await _get_user_with_roles(db, user_id)
 

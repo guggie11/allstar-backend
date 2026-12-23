@@ -102,6 +102,14 @@ async def login_user(
                     )
         raise exc.auth_invalid_credentials()
 
+    # Check account disabled (inactive/suspended) — only after the password has
+    # been verified, so a wrong-password guess learns nothing about the
+    # account's status; pending accounts are gated by is_verified below, not here.
+    if user.status in ("inactive", "suspended"):
+        db.add(LoginAttempt(id=uuid.uuid4(), email=email, ip_address=ip_address, success=True))
+        await db.commit()
+        raise exc.auth_account_disabled()
+
     # Check email verified
     if not user.is_verified:
         db.add(LoginAttempt(id=uuid.uuid4(), email=email, ip_address=ip_address, success=True))
@@ -168,6 +176,19 @@ async def refresh_tokens(
 
     if not rt:
         raise exc.auth_token_invalid()
+
+    # The account may have been switched off after this token was issued:
+    # reject it and take the whole family down with it, same as a reuse.
+    user_result = await db.execute(select(User).where(User.id == rt.user_id))
+    owner = user_result.scalar_one_or_none()
+    if owner is None or owner.deleted_at is not None or owner.status in ("inactive", "suspended"):
+        await db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == rt.user_id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=_now())
+        )
+        await db.commit()
+        raise exc.auth_account_disabled()
 
     if rt.revoked_at is not None:
         # Token reuse detected — revoke all refresh tokens for this user

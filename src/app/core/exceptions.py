@@ -169,3 +169,9 @@ def auth_invitation_expired() -> AppException:
 
 def auth_rate_limited() -> AppException:
     return AppException("AUTH_RATE_LIMITED", "Terlalu banyak permintaan, coba lagi nanti", 429)
+
+
+def auth_account_disabled() -> AppException:
+    return AppException(
+        "ACCOUNT_DISABLED", "Akun ini sedang dinonaktifkan. Hubungi pengurus klub.", 403
+    )

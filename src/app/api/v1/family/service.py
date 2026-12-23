@@ -1101,6 +1101,10 @@ async def accept_login(db: AsyncSession, token: str, email: str, password: str) 
     if user is None or user.password_hash is None or not verify_password(password, user.password_hash):
         raise AppException("AUTH_INVALID_CREDENTIALS", "Email atau password salah", 401)
 
+    if user.status in ("inactive", "suspended"):
+        raise AppException(
+            "ACCOUNT_DISABLED", "Akun ini sedang dinonaktifkan. Hubungi pengurus klub.", 403
+        )
     if await _is_staff_account(db, user.id):
         # Defense in depth / role changed after the invitation was issued —
         # same rule/code as create_invitation's EMAIL_IS_STAFF (by role, not

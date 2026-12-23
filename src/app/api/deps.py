@@ -20,6 +20,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db),
 ) -> dict:
     if not credentials:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
@@ -42,6 +43,33 @@ async def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail={"code": "AUTH_TOKEN_REVOKED", "message": "Token telah dicabut", "details": [], "request_id": None},
             )
+
+    # D6: a switched-off (inactive/suspended) or deleted account's existing
+    # access token must stop working immediately, not just on its next
+    # refresh. This is the one extra query per request the status check
+    # needs — nothing here loaded the user row before.
+    user_id_str = payload.get("sub")
+    if user_id_str:
+        from app.models.user import User
+
+        try:
+            user_id = _uuid.UUID(user_id_str)
+        except (ValueError, AttributeError):
+            user_id = None
+        if user_id is not None:
+            row = (
+                await db.execute(select(User.status, User.deleted_at).where(User.id == user_id))
+            ).first()
+            if row is None or row.deleted_at is not None or row.status in ("inactive", "suspended"):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={
+                        "code": "ACCOUNT_DISABLED",
+                        "message": "Akun ini sedang dinonaktifkan. Hubungi pengurus klub.",
+                        "details": [],
+                        "request_id": None,
+                    },
+                )
 
     return payload
 

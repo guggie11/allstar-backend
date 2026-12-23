@@ -551,6 +551,25 @@ async def test_accept_login_wrong_password_is_401(async_client, test_db, create_
     assert res.status_code == 401
 
 
+async def test_accept_login_rejects_inactive_account(async_client, test_db, create_test_user, auth_headers):
+    """D6: a switched-off account must not be let in through the family door either."""
+    owner, _ = await _user(test_db, auth_headers, relation="Ayah")
+    second_email = "disabled-member@example.com"
+    second, _ = await _user(
+        test_db, auth_headers, relation=None, email=second_email, password="P@ssw0rd!123"
+    )
+    second.status = "suspended"
+    await test_db.commit()
+    inv, raw = await _raw_invitation(test_db, owner)
+    inv.email = second_email
+    await test_db.commit()
+    res = await _call(async_client, "post",
+        f"{FAM}/invitations/accept/login", json={"token": raw, "email": second_email, "password": "P@ssw0rd!123"},
+    )
+    assert res.status_code == 403
+    assert res.json()["error"]["code"] == "ACCOUNT_DISABLED"
+
+
 # ── Admin: family block + revoke ─────────────────────────────────────────────
 
 async def test_admin_detail_shows_family_block_and_revoke_works(
