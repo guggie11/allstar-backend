@@ -1,5 +1,6 @@
 """Application exception classes and handlers."""
 from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 
@@ -11,19 +12,91 @@ class AppException(Exception):
         super().__init__(message)
 
 
-async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
+def _error_envelope(request: Request, code: str, message: str, details: list, status_code: int) -> JSONResponse:
     request_id = getattr(request.state, "request_id", None)
     return JSONResponse(
-        status_code=exc.status_code,
+        status_code=status_code,
         content={
             "error": {
-                "code": exc.code,
-                "message": exc.message,
-                "details": [],
+                "code": code,
+                "message": message,
+                "details": details,
                 "request_id": str(request_id) if request_id else None,
             }
         },
     )
+
+
+async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
+    return _error_envelope(request, exc.code, exc.message, [], exc.status_code)
+
+
+# Pydantic v2 error "type" -> Indonesian message. Types not listed here fall
+# back to a generic message below (_translate_pydantic_error).
+_TYPE_TO_MESSAGE = {
+    "missing": lambda ctx: "Wajib diisi.",
+    "string_too_long": lambda ctx: f"Maksimal {ctx.get('max_length')} karakter.",
+    "string_too_short": lambda ctx: f"Minimal {ctx.get('min_length')} karakter.",
+    "greater_than_equal": lambda ctx: f"Harus lebih besar atau sama dengan {ctx.get('ge')}.",
+    "greater_than": lambda ctx: f"Harus lebih besar dari {ctx.get('gt')}.",
+    "less_than_equal": lambda ctx: f"Harus lebih kecil atau sama dengan {ctx.get('le')}.",
+    "less_than": lambda ctx: f"Harus lebih kecil dari {ctx.get('lt')}.",
+    "too_long": lambda ctx: f"Maksimal {ctx.get('max_length')} item.",
+    "too_short": lambda ctx: f"Minimal {ctx.get('min_length')} item.",
+}
+
+# Parsing/type errors where the field itself is simply malformed.
+_FORMAT_ERROR_TYPES = {
+    "uuid_parsing",
+    "uuid_type",
+    "date_parsing",
+    "date_type",
+    "date_from_datetime_parsing",
+    "time_parsing",
+    "time_type",
+    "datetime_parsing",
+    "datetime_type",
+    "int_parsing",
+    "int_type",
+    "float_parsing",
+    "float_type",
+    "bool_parsing",
+    "bool_type",
+    "json_invalid",
+    "json_type",
+    "string_type",
+    "enum",
+    "literal_error",
+}
+
+
+def _translate_pydantic_error(err: dict) -> str:
+    etype = err.get("type", "")
+    ctx = err.get("ctx") or {}
+
+    if etype == "value_error":
+        msg = err.get("msg", "")
+        prefix = "Value error, "
+        return msg[len(prefix):] if msg.startswith(prefix) else (msg or "Data tidak valid.")
+
+    builder = _TYPE_TO_MESSAGE.get(etype)
+    if builder is not None:
+        return builder(ctx)
+
+    if etype in _FORMAT_ERROR_TYPES:
+        return "Format tidak valid."
+
+    return "Data tidak valid."
+
+
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    details = []
+    for err in exc.errors():
+        loc = [str(part) for part in err.get("loc", ()) if part != "body"]
+        details.append({"field": ".".join(loc), "message": _translate_pydantic_error(err)})
+
+    message = details[0]["message"] if details else "Data tidak valid."
+    return _error_envelope(request, "VALIDATION_ERROR", message, details, 422)
 
 
 # Convenience factory functions
