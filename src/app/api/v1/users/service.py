@@ -23,6 +23,22 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+async def _revoke_active_refresh_tokens(db: AsyncSession, user_ids) -> None:
+    """Kill every live session for these users (one or many).
+
+    Shared by update_status and bulk_update_status — the same action for one
+    account or a batch of them.
+    """
+    ids = list(user_ids)
+    if not ids:
+        return
+    await db.execute(
+        sa_update(RefreshToken)
+        .where(RefreshToken.user_id.in_(ids), RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=_now())
+    )
+
+
 async def _get_user_with_roles(db: AsyncSession, user_id: uuid.UUID) -> User:
     result = await db.execute(
         select(User)
@@ -225,11 +241,7 @@ async def update_status(db: AsyncSession, user_id: uuid.UUID, status: str) -> Us
     if status in ("inactive", "suspended"):
         # D6: a switched-off account keeps no session alive — same cleanup
         # as deleting the user.
-        await db.execute(
-            sa_update(RefreshToken)
-            .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
-            .values(revoked_at=_now())
-        )
+        await _revoke_active_refresh_tokens(db, [user_id])
 
     await db.commit()
     return await _get_user_with_roles(db, user_id)

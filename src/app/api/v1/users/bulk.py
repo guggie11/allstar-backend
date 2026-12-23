@@ -9,6 +9,7 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.users.service import _revoke_active_refresh_tokens
 from app.core.exceptions import AppException
 from app.models.rbac import Role, UserRole
 from app.models.user import User
@@ -139,7 +140,7 @@ async def bulk_update_status(
     user_ids: list[uuid.UUID],
     status: str,
 ) -> dict:
-    if status not in ("active", "inactive", "pending"):
+    if status not in ("active", "inactive", "pending", "suspended"):
         raise AppException(
             code="USERS_INVALID_STATUS",
             message="Status tidak valid",
@@ -158,6 +159,11 @@ async def bulk_update_status(
     ).scalars().all()
     for user in rows:
         user.status = status
+
+    if status in ("inactive", "suspended"):
+        # D6: same cleanup as the single-user update_status — a switched-off
+        # account keeps no session alive, batch or not.
+        await _revoke_active_refresh_tokens(db, [user.id for user in rows])
 
     await db.commit()
     return {"updated": len(rows), "skipped": skipped}

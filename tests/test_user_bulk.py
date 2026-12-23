@@ -227,6 +227,84 @@ async def test_bulk_status_activates(
     assert user.status == "active"
 
 
+# ---------------------------------------------------------------------------
+# D6 — bulk status change must revoke sessions too (#19 + #4)
+# ---------------------------------------------------------------------------
+async def _live_refresh_token(test_db, user):
+    import os
+    from datetime import timedelta
+
+    from app.models.token import RefreshToken
+
+    rt = RefreshToken(
+        id=uuid.uuid4(), user_id=user.id, token_hash=os.urandom(32).hex(),
+        expires_at=_now_plus(timedelta(days=7)),
+    )
+    test_db.add(rt)
+    await test_db.commit()
+    return rt
+
+
+def _now_plus(delta):
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).replace(tzinfo=None) + delta
+
+
+@pytest.mark.asyncio
+async def test_bulk_suspend_revokes_refresh_tokens_for_every_target(
+    async_client, test_db, create_test_user, assign_role
+):
+    from sqlalchemy import select as sa_select
+
+    from app.models.token import RefreshToken
+
+    _, _, headers = await _admin(
+        async_client, test_db, create_test_user, assign_role, "bulk-suspend-admin@example.com"
+    )
+    a = await create_test_user(email="bulk-suspend-a@example.com")
+    b = await create_test_user(email="bulk-suspend-b@example.com")
+    await _live_refresh_token(test_db, a)
+    await _live_refresh_token(test_db, b)
+
+    res = await async_client.post(
+        "/api/v1/users/bulk/status",
+        json={"user_ids": [str(a.id), str(b.id)], "status": "suspended"},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+
+    active = (
+        await test_db.execute(
+            sa_select(RefreshToken).where(
+                RefreshToken.user_id.in_([a.id, b.id]), RefreshToken.revoked_at.is_(None)
+            )
+        )
+    ).scalars().all()
+    assert active == [], "both suspended users must lose every live refresh token"
+
+
+@pytest.mark.asyncio
+async def test_bulk_activate_does_not_touch_refresh_tokens(
+    async_client, test_db, create_test_user, assign_role
+):
+    _, _, headers = await _admin(
+        async_client, test_db, create_test_user, assign_role, "bulk-reactivate-admin@example.com"
+    )
+    user = await create_test_user(email="bulk-reactivate-user@example.com", status="inactive")
+    rt = await _live_refresh_token(test_db, user)
+
+    res = await async_client.post(
+        "/api/v1/users/bulk/status",
+        json={"user_ids": [str(user.id)], "status": "active"},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+
+    await test_db.refresh(rt)
+    assert rt.revoked_at is None, "activating must not revoke the user's sessions"
+
+
 @pytest.mark.asyncio
 async def test_unknown_user_id_does_not_abort_the_batch(
     async_client, test_db, create_test_user, create_role, assign_role
