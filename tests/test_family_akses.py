@@ -341,13 +341,31 @@ async def test_create_invitation_refuses_email_of_another_registrant_with_childr
     assert res.json()["error"]["code"] == "EMAIL_TAKEN_OTHER_FAMILY"
 
 
-async def test_create_invitation_refuses_a_staff_email(async_client, test_db, create_test_user, auth_headers):
+async def test_create_invitation_refuses_a_staff_email(
+    async_client, test_db, create_test_user, auth_headers, create_role, assign_role,
+):
     owner, owner_headers = await _user(test_db, auth_headers, relation="Ayah")
     owner_headers = _h(async_client, owner_headers)
-    staff = await create_test_user(email="fk-staff@example.com")  # no RegistrantProfile: staff/coach/admin
+    staff = await create_test_user(email="fk-staff@example.com")  # staff IS a role, not "no RegistrantProfile"
+    role = await create_role("coach")  # staff = role slug; seeded grants would collide
+    await assign_role(staff, role)
     res = await _call(async_client, "post", f"{FAM}/invitations", headers=owner_headers, json={"email": staff.email})
     assert res.status_code == 409
     assert res.json()["error"]["code"] == "EMAIL_IS_STAFF"
+
+
+async def test_create_invitation_accepts_a_bare_email_with_no_staff_role(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    """A bare account (no RegistrantProfile, no role at all — e.g. /auth/register
+    or a plain SSO sign-in, contract D3 fix) is NOT staff: create_invitation
+    must still allow it through to the accept step.
+    """
+    owner, owner_headers = await _user(test_db, auth_headers, relation="Ayah")
+    owner_headers = _h(async_client, owner_headers)
+    bare = await create_test_user(email="fk-bare@example.com")  # no profile, no role
+    res = await _call(async_client, "post", f"{FAM}/invitations", headers=owner_headers, json={"email": bare.email})
+    assert res.status_code == 201, res.text
 
 
 async def test_resend_mints_a_new_token_and_cancel_clears_pending(
@@ -467,6 +485,55 @@ async def test_accept_login_links_an_existing_bare_registrant(async_client, test
     )
     assert res.status_code == 200, res.text
     profile = await test_db.get(RegistrantProfile, second.id)
+    assert profile.family_owner_id == owner.id
+    assert profile.relation == "Ibu"
+
+
+async def test_accept_login_refuses_a_staff_account(
+    async_client, test_db, create_test_user, auth_headers, create_role, assign_role,
+):
+    """Defense in depth (contract D3 item 1): a role can change to staff AFTER
+    an invitation was already issued to that email — accept/login must reject
+    it with the same EMAIL_IS_STAFF code create_invitation uses. Staff is
+    decided by ROLE, not by "no RegistrantProfile" (that also matches bare
+    self-registered/SSO accounts, see test below).
+    """
+    owner, _ = await _user(test_db, auth_headers, relation="Ayah")
+    staff = await create_test_user(email="fk-staff-login@example.com")
+    role = await create_role("head-coach")
+    await assign_role(staff, role)
+    inv, raw = await _raw_invitation(test_db, owner, email=staff.email)
+    res = await _call(async_client, "post", 
+        f"{FAM}/invitations/accept/login", json={"token": raw, "email": staff.email, "password": "P@ssw0rd!123"},
+    )
+    assert res.status_code == 409, res.text
+    assert res.json()["error"]["code"] == "EMAIL_IS_STAFF"
+    # The invitation lock is released on the rejection — status stays pending,
+    # not silently consumed/half-applied.
+    await test_db.refresh(inv)
+    assert inv.status == "pending"
+    assert await test_db.get(RegistrantProfile, staff.id) is None
+
+
+async def test_accept_login_links_a_bare_account_with_no_profile_and_a_user_role(
+    async_client, test_db, create_test_user, auth_headers, create_role, assign_role,
+):
+    """A bare account WITHOUT a RegistrantProfile (plain /auth/register, or a
+    generic SSO sign-in with only the default 'user' role) is NOT staff: the
+    old behaviour — accept works and a RegistrantProfile is created — must
+    still hold (contract D3 fix review).
+    """
+    owner, _ = await _user(test_db, auth_headers, relation="Ayah")
+    bare = await create_test_user(email="fk-bare-login@example.com")
+    role = await create_role("user")
+    await assign_role(bare, role)
+    inv, raw = await _raw_invitation(test_db, owner, email=bare.email)
+    res = await _call(async_client, "post", 
+        f"{FAM}/invitations/accept/login", json={"token": raw, "email": bare.email, "password": "P@ssw0rd!123"},
+    )
+    assert res.status_code == 200, res.text
+    profile = await test_db.get(RegistrantProfile, bare.id)
+    assert profile is not None
     assert profile.family_owner_id == owner.id
     assert profile.relation == "Ibu"
 

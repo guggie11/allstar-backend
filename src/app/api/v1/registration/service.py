@@ -722,11 +722,29 @@ async def _family_admin_out(db: AsyncSession, owner_id: uuid.UUID) -> FamilyAdmi
     return FamilyAdminOut(members=members, invitation=invitation)
 
 
+async def _lock_family_profile(db: AsyncSession, user_id: uuid.UUID) -> RegistrantProfile | None:
+    """The row-level lock a concurrency test exercises: a named step (like
+
+    family/service.py's `_find_race` / `_get_document` / `_gallery_count`)
+    so a test can widen the race window around it specifically.
+    """
+    return (
+        await db.execute(select(RegistrantProfile).where(RegistrantProfile.user_id == user_id).with_for_update())
+    ).scalar_one_or_none()
+
+
 async def revoke_family_member(db: AsyncSession, owner_id: uuid.UUID, user_id: uuid.UUID) -> str | None:
-    """Admin cabut akses akun ayah/ibu kedua (contract §API, admin-only)."""
+    """Admin cabut akses akun ayah/ibu kedua (contract §API, admin-only).
+
+    The profile row is locked FOR UPDATE: two quick clicks on the same
+    member serialize here, so only the first commits the revoke (one
+    "akses dicabut" notification) and the second — re-reading the row
+    after the first's commit — finds family_owner_id already cleared and
+    gets the same FAMILY_MEMBER_NOT_FOUND an already-revoked click would.
+    """
     if user_id == owner_id:
         raise AppException("CANNOT_REVOKE_OWNER", "Akun pemilik tidak bisa dicabut aksesnya.", 409)
-    profile = await db.get(RegistrantProfile, user_id)
+    profile = await _lock_family_profile(db, user_id)
     if profile is None or profile.family_owner_id != owner_id:
         raise AppException("FAMILY_MEMBER_NOT_FOUND", "Akun keluarga tidak ditemukan.", 404)
     relation = profile.relation
