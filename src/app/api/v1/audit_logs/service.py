@@ -1,12 +1,15 @@
 """Audit log business logic service."""
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
 from app.models.user import User
+
+CLUB_TZ = ZoneInfo("Asia/Jakarta")
 
 
 def _now() -> datetime:
@@ -21,18 +24,45 @@ def _as_naive_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC).replace(tzinfo=None)
 
 
+def _wib_day_start_utc(d: date) -> datetime:
+    """00:00 WIB of day `d`, as naive UTC (the column's form)."""
+    local = datetime(d.year, d.month, d.day, tzinfo=CLUB_TZ)
+    return local.astimezone(UTC).replace(tzinfo=None)
+
+
+def _date_from_bound(value: date | datetime | None) -> datetime | None:
+    """A bare `date` means "from the start of that WIB day"; a full datetime
+    (optionally with a zone) is an exact instant, kept as before."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _as_naive_utc(value)
+    return _wib_day_start_utc(value)
+
+
+def _date_to_bound(value: date | datetime | None) -> tuple[datetime | None, bool]:
+    """Returns (bound, exclusive). A bare `date` is inclusive of the whole WIB
+    day, so the bound is the *next* WIB day's start, compared with `<`."""
+    if value is None:
+        return None, False
+    if isinstance(value, datetime):
+        return _as_naive_utc(value), False
+    return _wib_day_start_utc(value + timedelta(days=1)), True
+
+
 async def list_audit_logs(
     db: AsyncSession,
     user_id: uuid.UUID | None = None,
     module: str | None = None,
     action: str | None = None,
-    date_from: datetime | None = None,
-    date_to: datetime | None = None,
+    date_from: date | datetime | None = None,
+    date_to: date | datetime | None = None,
     page: int = 1,
     per_page: int = 20,
 ) -> tuple[list[dict], int]:
     """Return (list of row dicts with user_name, total)."""
-    date_from, date_to = _as_naive_utc(date_from), _as_naive_utc(date_to)
+    date_from = _date_from_bound(date_from)
+    date_to, date_to_exclusive = _date_to_bound(date_to)
     base_query = select(
         AuditLog,
         User.name.label("user_name"),
@@ -57,8 +87,12 @@ async def list_audit_logs(
         count_query = count_query.where(AuditLog.created_at >= date_from)
 
     if date_to:
-        base_query = base_query.where(AuditLog.created_at <= date_to)
-        count_query = count_query.where(AuditLog.created_at <= date_to)
+        if date_to_exclusive:
+            base_query = base_query.where(AuditLog.created_at < date_to)
+            count_query = count_query.where(AuditLog.created_at < date_to)
+        else:
+            base_query = base_query.where(AuditLog.created_at <= date_to)
+            count_query = count_query.where(AuditLog.created_at <= date_to)
 
     total_result = await db.execute(count_query)
     total = total_result.scalar_one()

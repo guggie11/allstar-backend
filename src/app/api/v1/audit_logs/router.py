@@ -1,6 +1,6 @@
 """Audit logs API router."""
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,8 +18,8 @@ async def list_audit_logs(
     user_id: uuid.UUID | None = Query(default=None),
     module: str | None = Query(default=None),
     action: str | None = Query(default=None),
-    date_from: datetime | None = Query(default=None),
-    date_to: datetime | None = Query(default=None),
+    date_from: date | datetime | None = Query(default=None),
+    date_to: date | datetime | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
