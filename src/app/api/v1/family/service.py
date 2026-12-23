@@ -1148,6 +1148,30 @@ def _name_key(name: str) -> str:
     return " ".join(name.split()).lower()
 
 
+def _collapse_spaces(value: str) -> str:
+    return " ".join(value.split())
+
+
+RACE_NAME_MAX = 150
+RACE_LOCATION_MAX = 150
+RACE_RESULT_TEXT_MAX = 50
+
+
+def _check_name_length(name: str) -> None:
+    if len(name) > RACE_NAME_MAX:
+        raise AppException("RACE_NAME_TOO_LONG", "Nama lomba terlalu panjang (maks. 150 huruf).", 422)
+
+
+def _check_location_length(location: str | None) -> None:
+    if location is not None and len(location) > RACE_LOCATION_MAX:
+        raise AppException("RACE_LOCATION_TOO_LONG", "Lokasi terlalu panjang (maks. 150 huruf).", 422)
+
+
+def _check_result_text_length(result_text: str | None) -> None:
+    if result_text is not None and len(result_text) > RACE_RESULT_TEXT_MAX:
+        raise AppException("RACE_RESULT_TOO_LONG", "Hasil lomba terlalu panjang (maks. 50 huruf).", 422)
+
+
 def _parse_race_date(raw: str | None) -> date:
     if raw is None or not raw.strip():
         raise AppException("RACE_DATE_INVALID", "Tanggal lomba tidak valid.", 422)
@@ -1221,6 +1245,7 @@ def _validate_result_fields(
     else:
         if not result_text:
             raise AppException("RACE_RESULT_REQUIRED", "Isi hasil lomba.", 422)
+        _check_result_text_length(result_text)
     if rank is not None and rank < 1:
         raise AppException("RACE_RANK_INVALID", "Peringkat tidak valid.", 422)
     if field_size is not None and (rank is None or field_size < rank):
@@ -1468,7 +1493,10 @@ async def add_race_result(
     name = (body.name or "").strip()
     if not name:
         raise AppException("RACE_NAME_REQUIRED", "Isi nama lomba dulu.", 422)
+    name = _collapse_spaces(name)
+    _check_name_length(name)
     race_date_ = _parse_race_date(body.date)
+    _check_location_length(body.location)
     time_ms, result_text = _validate_result_fields(
         body.event, body.time_seconds, body.result_text, body.rank, body.field_size, body.medal,
     )
@@ -1502,8 +1530,12 @@ async def update_race(
     new_name = race.name if body.name is None else body.name
     if body.name is not None and not new_name:
         raise AppException("RACE_NAME_REQUIRED", "Isi nama lomba dulu.", 422)
+    if body.name is not None:
+        new_name = _collapse_spaces(new_name)
+        _check_name_length(new_name)
     new_date = race.race_date if body.date is None else _parse_race_date(body.date)
     new_location = race.location if body.location is None else body.location
+    _check_location_length(new_location)
     new_name_key = _name_key(new_name)
 
     changed = [

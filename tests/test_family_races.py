@@ -255,6 +255,76 @@ async def test_medal_check_constraint(async_client, test_db, create_test_user, a
     assert res.json()["error"]["code"] == "RACE_MEDAL_INVALID"
 
 
+# ── Length limits (name/location/result_text): clean 422, not raw pydantic ──
+
+async def test_race_name_too_long_on_create(async_client, test_db, create_test_user, auth_headers):
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    res = await _report(async_client, headers, athlete.id, **_sprint(name="A" * 151))
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "RACE_NAME_TOO_LONG"
+    assert res.json()["error"]["message"] == "Nama lomba terlalu panjang (maks. 150 huruf)."
+
+
+async def test_race_name_exactly_150_is_ok(async_client, test_db, create_test_user, auth_headers):
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    res = await _report(async_client, headers, athlete.id, **_sprint(name="A" * 150))
+    assert res.status_code == 201, res.text
+
+
+async def test_race_name_too_long_on_update(async_client, test_db, create_test_user, auth_headers):
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    created = await _report(async_client, headers, athlete.id, **_sprint())
+    race_id = created.json()["data"]["id"]
+    res = await async_client.patch(f"{API}/athletes/{athlete.id}/races/{race_id}", headers=headers, json={"name": "B" * 151})
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "RACE_NAME_TOO_LONG"
+    assert res.json()["error"]["message"] == "Nama lomba terlalu panjang (maks. 150 huruf)."
+
+    res = await async_client.patch(f"{API}/athletes/{athlete.id}/races/{race_id}", headers=headers, json={"name": "B" * 150})
+    assert res.status_code == 200, res.text
+
+
+async def test_race_location_too_long(async_client, test_db, create_test_user, auth_headers):
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    res = await _report(async_client, headers, athlete.id, **_sprint(location="L" * 151))
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "RACE_LOCATION_TOO_LONG"
+    assert res.json()["error"]["message"] == "Lokasi terlalu panjang (maks. 150 huruf)."
+
+    created = await _report(async_client, headers, athlete.id, **_sprint(name="Lomba Lokasi OK"))
+    race_id = created.json()["data"]["id"]
+    res = await async_client.patch(
+        f"{API}/athletes/{athlete.id}/races/{race_id}", headers=headers, json={"location": "L" * 151},
+    )
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "RACE_LOCATION_TOO_LONG"
+
+
+async def test_race_result_text_too_long(async_client, test_db, create_test_user, auth_headers):
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    res = await _report(async_client, headers, athlete.id, **_slalom(result_text="R" * 51))
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "RACE_RESULT_TOO_LONG"
+    assert res.json()["error"]["message"] == "Hasil lomba terlalu panjang (maks. 50 huruf)."
+
+    ok = await _report(async_client, headers, athlete.id, **_slalom(name="Slalom OK", result_text="R" * 50))
+    assert ok.status_code == 201, ok.text
+
+    race_id = ok.json()["data"]["id"]
+    result_id = ok.json()["data"]["results"][0]["id"]
+    res = await async_client.patch(
+        f"{API}/athletes/{athlete.id}/races/{race_id}/results/{result_id}", headers=headers,
+        json={"result_text": "S" * 51},
+    )
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "RACE_RESULT_TOO_LONG"
+
+
 # ── Stats, PB, pb_chart ──────────────────────────────────────────────────────
 
 async def test_medal_counts_and_pb(async_client, test_db, create_test_user, auth_headers):
@@ -561,3 +631,30 @@ async def test_sabotage_counting_medals_with_no_medal_would_be_caught(
     monkeypatch.setattr(service, "get_races", orig)
     res = await async_client.get(f"{API}/athletes/{athlete.id}/races", headers=headers)
     assert res.json()["data"]["stats"]["medals"] == {"emas": 0, "perak": 1, "perunggu": 0}
+
+
+async def test_sabotage_remove_name_length_check_would_be_caught(
+    async_client, test_db, create_test_user, auth_headers, monkeypatch,
+):
+    """If `_check_name_length` were a no-op, a 300-char name would reach the
+    psycopg insert and the service's own 422 contract would be gone — either
+    a raw 500 (StringDataRightTruncation) or (on SQLite, no column limit) a
+    silently-stored over-length name. test_race_name_too_long_on_create is
+    where either of those regresses.
+    """
+    from app.api.v1.family import service
+
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+
+    orig = service._check_name_length
+    monkeypatch.setattr(service, "_check_name_length", lambda name: None)
+    res = await _report(async_client, headers, athlete.id, **_sprint(name="A" * 300))
+    assert res.status_code != 422 or res.json()["error"]["code"] != "RACE_NAME_TOO_LONG", (
+        "sabotage should have let a 300-char name through RACE_NAME_TOO_LONG"
+    )
+
+    monkeypatch.setattr(service, "_check_name_length", orig)
+    res = await _report(async_client, headers, athlete.id, **_sprint(name="B" * 300, race_date="2026-02-02"))
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "RACE_NAME_TOO_LONG"

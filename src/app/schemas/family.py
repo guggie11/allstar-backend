@@ -388,14 +388,21 @@ class AcceptLoginIn(BaseModel):
 # FastAPI's generic pydantic 422 body.
 
 class RaceResultIn(BaseModel):
-    """POST .../races/results: find-or-create the race, then add one result."""
+    """POST .../races/results: find-or-create the race, then add one result.
+
+    No `max_length` here on purpose: a pydantic Field(max_length=...)
+    violation comes back as FastAPI's generic `{"detail": [...]}` body, not
+    the house AppException JSON every other race error uses. Length is
+    checked in the service instead (RACE_NAME_TOO_LONG / _LOCATION_TOO_LONG
+    / _RESULT_TOO_LONG), after the same trim the validators below do.
+    """
 
     name: str | None = None
     date: str | None = None
-    location: str | None = Field(default=None, max_length=150)
+    location: str | None = None
     event: str | None = None
     time_seconds: float | None = None
-    result_text: str | None = Field(default=None, max_length=50)
+    result_text: str | None = None
     rank: int | None = None
     field_size: int | None = None
     medal: str | None = None
@@ -411,7 +418,7 @@ class RaceUpdateIn(BaseModel):
 
     name: str | None = None
     date: str | None = None
-    location: str | None = Field(default=None, max_length=150)
+    location: str | None = None
 
     @field_validator("name", "location", mode="before")
     @classmethod
@@ -424,7 +431,7 @@ class RaceResultUpdateIn(BaseModel):
 
     event: str | None = None
     time_seconds: float | None = None
-    result_text: str | None = Field(default=None, max_length=50)
+    result_text: str | None = None
     rank: int | None = None
     field_size: int | None = None
     medal: str | None = None
