@@ -224,10 +224,14 @@ async def delete_user(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_permission("users.delete")),
 ):
-    await service.delete_user(db, user_id)
+    cleanup = await service.delete_user(db, user_id)
     with contextlib.suppress(Exception):
         actor_id = current_user.get("sub")
-        await log_action(db, user_id=actor_id, action="delete", module="users", entity_id=str(user_id), request=request)
+        await log_action(
+            db, user_id=actor_id, action="delete", module="users", entity_id=str(user_id),
+            new_value={"coach_hidden": cleanup["coach_hidden"], "staff_unlinked": cleanup["staff_unlinked"]},
+            request=request,
+        )
         await db.commit()
     return SuccessResponse(data=None, message="User berhasil dihapus")
 

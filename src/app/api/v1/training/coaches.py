@@ -251,6 +251,12 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
         if key in fields and not (key in ("status", "is_public") and getattr(payload, key) is None):
             setattr(row, key, getattr(payload, key))
     if "is_public" in fields and payload.is_public is not None:
+        if payload.is_public and row.user.deleted_at is not None:
+            raise _error(
+                "COACH_ACCOUNT_DELETED",
+                "Akun coach ini sudah dihapus, tidak bisa ditampilkan di halaman publik.",
+                409,
+            )
         if not payload.is_public:
             row.public_order = 0
         elif row.public_order == 0:  # newly shown: goes to the end
@@ -324,6 +330,13 @@ async def set_public_order(db: AsyncSession, coach_ids: list[uuid.UUID]) -> None
     }
     if len(set(coach_ids)) != len(coach_ids) or set(coach_ids) != set(public):
         raise _error("VALIDATION_ERROR", "Urutan harus memuat setiap coach yang tampil, sekali", 422)
+    deleted = [r for r in public.values() if r.user.deleted_at is not None]
+    if deleted:
+        raise _error(
+            "COACH_ACCOUNT_DELETED",
+            "Akun coach ini sudah dihapus, tidak bisa ditampilkan di halaman publik.",
+            409,
+        )
     for i, cid in enumerate(coach_ids, start=1):
         public[cid].public_order = i
     await db.commit()
