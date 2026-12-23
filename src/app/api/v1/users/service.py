@@ -9,8 +9,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.v1.training.coaches import lock_public_coaches
 from app.core.exceptions import AppException
+from app.models.coach import CoachProfile
 from app.models.rbac import Role, UserRole
+from app.models.staff import StaffMember
 from app.models.token import RefreshToken
 from app.models.user import User, UserInvitation
 
@@ -138,7 +141,14 @@ async def update_user(
     return await _get_user_with_roles(db, user_id)
 
 
-async def delete_user(db: AsyncSession, user_id: uuid.UUID) -> None:
+async def delete_user(db: AsyncSession, user_id: uuid.UUID) -> dict:
+    """Soft delete a user, and clean up what their account was linked to.
+
+    A deleted account's coach profile must not keep showing on the public
+    landing page, and any pegawai (staff) row pointing at it must lose the
+    link rather than the whole record — the staff entry stays, now "tanpa
+    akun". Returns the cleanup facts for the caller's audit entry.
+    """
     user = await _get_user_with_roles(db, user_id)
 
     # Check if super-admin
@@ -161,7 +171,37 @@ async def delete_user(db: AsyncSession, user_id: uuid.UUID) -> None:
         .values(revoked_at=_now())
     )
 
+    # Hide the coach profile (if any) from the public landing page and
+    # renumber whoever else was public, keeping their relative order.
+    coach_hidden = False
+    coach = (
+        await db.execute(select(CoachProfile).where(CoachProfile.user_id == user_id))
+    ).scalar_one_or_none()
+    if coach is not None:
+        coach_hidden = coach.is_public
+        if coach_hidden:
+            # Lock the whole public set (including this row) in the same
+            # `FOR UPDATE ORDER BY id` as set_public_order/update_coach,
+            # before anything is written, so a concurrent reorder serializes
+            # against this delete instead of racing it.
+            locked = await lock_public_coaches(db)
+        coach.is_public = False
+        coach.public_order = 0
+        if coach_hidden:
+            remaining = sorted(
+                (r for r in locked if r.id != coach.id), key=lambda r: r.public_order
+            )
+            for order, row in enumerate(remaining, start=1):
+                row.public_order = order
+
+    # Unlink staff rows that pointed at this account; the pegawai stays.
+    unlink_result = await db.execute(
+        sa_update(StaffMember).where(StaffMember.user_id == user_id).values(user_id=None)
+    )
+    staff_unlinked = unlink_result.rowcount or 0
+
     await db.commit()
+    return {"coach_hidden": coach_hidden, "staff_unlinked": staff_unlinked}
 
 
 async def update_status(db: AsyncSession, user_id: uuid.UUID, status: str) -> User:
