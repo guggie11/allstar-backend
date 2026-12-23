@@ -150,7 +150,11 @@ _ISSUE_KINDS = (*_ISSUE_STATUS, "any")
 
 
 def _over_capacity_level_ids_subquery():
-    """Active-member count per level, correlated against class_levels.capacity."""
+    """Active-member count per level, correlated against class_levels.capacity.
+
+    Strictly over (>), not at (>=): a level exactly at capacity is full,
+    not "melebihi kapasitas" — it does not belong on Perlu tindakan.
+    """
     member_count_subq = (
         select(func.count())
         .select_from(Athlete)
@@ -158,7 +162,7 @@ def _over_capacity_level_ids_subquery():
         .correlate(ClassLevel)
         .scalar_subquery()
     )
-    return select(ClassLevel.id).where(ClassLevel.capacity.is_not(None), member_count_subq >= ClassLevel.capacity)
+    return select(ClassLevel.id).where(ClassLevel.capacity.is_not(None), member_count_subq > ClassLevel.capacity)
 
 
 def _issue_predicate(issue: str):
@@ -322,7 +326,7 @@ async def summary(db: AsyncSession) -> dict:
         )
     ).scalar_one()
     over_capacity = sum(
-        1 for lv in per_level if lv["capacity"] is not None and lv["member_count"] >= lv["capacity"]
+        1 for lv in per_level if lv["capacity"] is not None and lv["member_count"] > lv["capacity"]
     )
     issues = [
         {"kind": "no_level", "label": "Anggota tanpa level", "count": no_level},

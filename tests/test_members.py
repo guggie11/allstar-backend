@@ -547,6 +547,67 @@ async def test_over_capacity_issue_counts_levels_in_summary_members_in_list(asyn
     assert all(i["level"]["id"] == str(full_level.id) for i in data["items"])
 
 
+@pytest.mark.asyncio
+async def test_a_level_exactly_at_capacity_is_not_over_capacity(async_client, test_db, actor):
+    """Bug fix: >= flagged a level exactly full (2/2) as over capacity;
+    must be strictly > to count as 'melebihi kapasitas'."""
+    headers, _ = await actor()
+    program = await _program(test_db)
+    exact_level = await _level(test_db, capacity=2)
+    over_level = await _level(test_db, capacity=2)
+    for _ in range(2):
+        await _member(test_db, level=exact_level, program=program, status="active")
+    for _ in range(3):
+        await _member(test_db, level=over_level, program=program, status="active")
+
+    res = await async_client.get(f"{API}/summary", headers=headers)
+    data = res.json()["data"]
+    issue = next(i for i in data["issues"] if i["kind"] == "over_capacity")
+    assert issue["count"] == 1  # only over_level, not exact_level
+    assert data["needs_action_members"] == 3  # only over_level's 3 members
+
+    res = await async_client.get(f"{API}?issue=over_capacity", headers=headers)
+    data = res.json()["data"]
+    assert data["total"] == 3
+    assert all(i["level"]["id"] == str(over_level.id) for i in data["items"])
+
+    res = await async_client.get(f"{API}?issue=any", headers=headers)
+    assert all(i["level"]["id"] != str(exact_level.id) for i in res.json()["data"]["items"])
+
+
+@pytest.mark.asyncio
+async def test_status_audit_always_has_reason_length_never_raw_reason_key(async_client, test_db, actor):
+    """Bug fix: activating (no reason) used to store "reason": null while
+    cuti/nonaktif (with a reason) stored "reason_length" — must always be
+    reason_length, never a "reason" key, in either direction."""
+    from app.models.audit import AuditLog
+
+    headers, _ = await actor()
+    level, program = await _level(test_db), await _program(test_db)
+    m = await _member(test_db, level=level, program=program, status="active")
+
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "cuti", "reason": "Cedera lutut"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    res = await async_client.post(f"{API}/{m.id}/status", json={"status": "active"}, headers=headers)
+    assert res.status_code == 200, res.text
+
+    logs = (
+        await test_db.execute(
+            select(AuditLog)
+            .where(AuditLog.entity_id == str(m.id), AuditLog.action == "status")
+            .order_by(AuditLog.created_at)
+        )
+    ).scalars().all()
+    assert len(logs) == 2
+    cuti_log, activate_log = logs
+    assert "reason" not in cuti_log.new_value
+    assert cuti_log.new_value["reason_length"] == len("Cedera lutut")
+    assert "reason" not in activate_log.new_value
+    assert activate_log.new_value["reason_length"] is None
+
+
 # ── Bulk move ─────────────────────────────────────────────────────────────────
 
 

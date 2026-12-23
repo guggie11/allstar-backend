@@ -39,10 +39,14 @@ async def _audit(db, request, user, action, entity_id, **values):
 
 
 def _redact_reason(values: dict) -> dict:
-    """Audit without free text (contract): only the reason's length."""
+    """Audit without free text (contract): only the reason's length, never
+    the raw "reason" key — present or absent, always normalized the same
+    way (e.g. activating without a reason used to leave "reason": null
+    instead of a reason_length, inconsistent with cuti/nonaktif)."""
     out = dict(values)
-    if "reason" in out and out["reason"] is not None:
-        out["reason_length"] = len(out.pop("reason"))
+    if "reason" in out:
+        reason = out.pop("reason")
+        out["reason_length"] = len(reason) if reason else None
     return out
 
 
