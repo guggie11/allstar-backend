@@ -347,7 +347,7 @@ async def test_create_invitation_refuses_a_staff_email(
     owner, owner_headers = await _user(test_db, auth_headers, relation="Ayah")
     owner_headers = _h(async_client, owner_headers)
     staff = await create_test_user(email="fk-staff@example.com")  # staff IS a role, not "no RegistrantProfile"
-    role = await create_role("coach", permissions=["curriculum.read"])
+    role = await create_role("coach")  # staff = role slug; seeded grants would collide
     await assign_role(staff, role)
     res = await _call(async_client, "post", f"{FAM}/invitations", headers=owner_headers, json={"email": staff.email})
     assert res.status_code == 409
@@ -500,7 +500,7 @@ async def test_accept_login_refuses_a_staff_account(
     """
     owner, _ = await _user(test_db, auth_headers, relation="Ayah")
     staff = await create_test_user(email="fk-staff-login@example.com")
-    role = await create_role("head-coach", permissions=["curriculum.update"])
+    role = await create_role("head-coach")
     await assign_role(staff, role)
     inv, raw = await _raw_invitation(test_db, owner, email=staff.email)
     res = await _call(async_client, "post", 
@@ -525,7 +525,7 @@ async def test_accept_login_links_a_bare_account_with_no_profile_and_a_user_role
     """
     owner, _ = await _user(test_db, auth_headers, relation="Ayah")
     bare = await create_test_user(email="fk-bare-login@example.com")
-    role = await create_role("user", permissions=["dashboard.read"])
+    role = await create_role("user")
     await assign_role(bare, role)
     inv, raw = await _raw_invitation(test_db, owner, email=bare.email)
     res = await _call(async_client, "post", 
