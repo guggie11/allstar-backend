@@ -39,7 +39,17 @@ INVITATION_STATUSES = ("pending", "accepted", "cancelled")
 #: Profil anak Tahap 3 (Dokumen & Galeri foto): athlete_files.kind values.
 #: "gallery" may repeat per athlete; every other kind is at most one row.
 DOCUMENT_KINDS = ("birth_cert", "school_card", "health_letter", "pas_photo")
-FILE_KINDS = ("gallery", *DOCUMENT_KINDS)
+#: Riwayat lomba: "race" also repeats per athlete (up to 3 per race, service-enforced).
+FILE_KINDS = ("gallery", *DOCUMENT_KINDS, "race")
+
+#: Riwayat lomba (papan 3.6): the six fixed events (contract §Owner decisions 7).
+#: Timed events report time_ms; the rest report free-text result_text.
+TIMED_RACE_EVENTS = ("sprint_200", "m500", "m1000")
+TEXT_RACE_EVENTS = ("classic_slalom", "speed_slalom", "battle_slide")
+RACE_EVENTS = (*TIMED_RACE_EVENTS, *TEXT_RACE_EVENTS)
+RACE_MEDALS = ("emas", "perak", "perunggu")
+#: timed events: time_ms must stay under this (contract: "< 10 min").
+MAX_RACE_TIME_MS = 10 * 60 * 1000
 
 
 class AthleteProfile(Base):
@@ -195,11 +205,11 @@ class AthleteFile(Base):
     __tablename__ = "athlete_files"
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('gallery','birth_cert','school_card','health_letter','pas_photo')",
+            "kind IN ('gallery','birth_cert','school_card','health_letter','pas_photo','race')",
             name="ck_athlete_files_kind",
         ),
-        # One row per (athlete, kind) for every kind except gallery, which
-        # may repeat — enforced here, not only in the app. The real
+        # One row per (athlete, kind) for every kind except gallery and race,
+        # which may repeat — enforced here, not only in the app. The real
         # concurrency control for "two concurrent first uploads of the same
         # document key" is the athlete FOR UPDATE lock in
         # service._own_athlete_for_update (serializes the whole
@@ -208,8 +218,8 @@ class AthleteFile(Base):
         Index(
             "uq_athlete_files_doc_kind", "athlete_id", "kind",
             unique=True,
-            postgresql_where=text("kind != 'gallery'"),
-            sqlite_where=text("kind != 'gallery'"),
+            postgresql_where=text("kind NOT IN ('gallery', 'race')"),
+            sqlite_where=text("kind NOT IN ('gallery', 'race')"),
         ),
         # At most one cover photo per athlete.
         Index(
@@ -223,6 +233,10 @@ class AthleteFile(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     athlete_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("athletes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    #: Riwayat lomba: which race this attachment belongs to (kind='race' only).
+    race_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("athlete_races.id", ondelete="CASCADE"), nullable=True, index=True
     )
     kind: Mapped[str] = mapped_column(String(20), nullable=False)
     content_type: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -241,3 +255,73 @@ class AthleteFile(Base):
         DateTime(timezone=False), default=lambda: datetime.now(UTC).replace(tzinfo=None),
         server_default="now()", nullable=False,
     )
+
+
+class AthleteRace(Base, TimestampMixin):
+    """One race a child took part in (Riwayat lomba, papan 3.6).
+
+    Owner decision 1: results reported by parents count immediately — no
+    verification state. Owner decision 8: a report with the same race name
+    (case/space-insensitive, via `name_key`) + same date for the same child
+    is folded into the SAME race instead of creating a duplicate — the
+    service's find-or-create goes through `name_key` + `race_date`, backed
+    by the unique constraint below (not just an app-level check).
+    """
+
+    __tablename__ = "athlete_races"
+    __table_args__ = (
+        UniqueConstraint("athlete_id", "name_key", "race_date", name="uq_athlete_races_name_date"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    athlete_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("athletes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    #: lower-cased, collapsed-whitespace `name` — the find-or-create / dedupe key.
+    name_key: Mapped[str] = mapped_column(String(150), nullable=False)
+    race_date: Mapped[date] = mapped_column(Date, nullable=False)
+    location: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    #: Owner decision 4: hidden in the UI while empty; no write path yet.
+    coach_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+
+class AthleteRaceResult(Base, TimestampMixin):
+    """One event's result within a race (Riwayat lomba, papan 3.6).
+
+    `time_ms` (timed events) and `result_text` (free-text events) are
+    mutually exclusive by `event` — the service enforces which one is
+    required for a given event; the CHECK below just keeps the six event
+    keys themselves honest at the database level.
+    """
+
+    __tablename__ = "athlete_race_results"
+    __table_args__ = (
+        UniqueConstraint("race_id", "event", name="uq_athlete_race_results_race_event"),
+        CheckConstraint(
+            "event IN ('sprint_200','m500','m1000','classic_slalom','speed_slalom','battle_slide')",
+            name="ck_athlete_race_results_event",
+        ),
+        CheckConstraint("medal IS NULL OR medal IN ('emas','perak','perunggu')", name="ck_athlete_race_results_medal"),
+        CheckConstraint("time_ms IS NULL OR time_ms > 0", name="ck_athlete_race_results_time_ms_positive"),
+        CheckConstraint("rank IS NULL OR rank >= 1", name="ck_athlete_race_results_rank"),
+        CheckConstraint(
+            "field_size IS NULL OR rank IS NULL OR field_size >= rank", name="ck_athlete_race_results_field_size"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    race_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("athlete_races.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    event: Mapped[str] = mapped_column(String(30), nullable=False)
+    #: timed events (sprint_200/m500/m1000): required, milliseconds, >0, < 10 min.
+    time_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: non-timed events (classic_slalom/speed_slalom/battle_slide): required free text.
+    result_text: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    rank: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    field_size: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    medal: Mapped[str | None] = mapped_column(String(10), nullable=True)
