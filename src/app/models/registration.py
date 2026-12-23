@@ -42,7 +42,7 @@ RELATIONS = ("Ayah", "Ibu")
 SEXES = ("L", "P")
 EXPERIENCE = ("none", "self_taught", "club")
 GEAR = ("complete", "skates_only", "advice")
-STATUSES = ("draft", "pending", "trial", "accepted", "active", "declined")
+STATUSES = ("draft", "pending", "trial", "active", "declined", "cuti", "nonaktif")
 CONSENTS = ("rules", "risk", "data", "media")
 #: Consents the account must give before anything is sent.
 REQUIRED_CONSENTS = ("rules", "risk", "data")
@@ -59,6 +59,15 @@ REJECT_REASONS = (
 )
 #: Tahap B §Data model: athletes.decision.
 DECISIONS = ("terima", "tolak")
+#: Kelas + Anggota Tahap 1 (kontrak): member status changes an admin may make
+#: directly (cuti/nonaktif/reactivate), as opposed to active, which is only
+#: ever reached through a Tahap B decision.
+MEMBER_STATUSES = ("active", "cuti", "nonaktif")
+#: athlete_member_events.kind — one row per status change or level/program/
+#: coach move, shown as the member's history (contract decision 3).
+MEMBER_EVENT_KINDS = ("status", "level", "program", "coach")
+#: Reasons required for these status changes (contract decision 3); free text.
+REASON_REQUIRED_STATUSES = ("cuti", "nonaktif")
 
 
 class TrialSession(Base, TimestampMixin):
@@ -223,6 +232,13 @@ class Athlete(Base, TimestampMixin):
     level_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("class_levels.id", ondelete="RESTRICT"), nullable=True, index=True,
     )
+    # SET NULL: removing the coach profile must not erase the athlete; the
+    # member page just shows no coach until one is chosen again. Cleared
+    # whenever the level changes (Anggota, contract §Detail panel) since a
+    # coach only makes sense for the level they are validated against.
+    coach_profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("coach_profiles.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
     decision: Mapped[str | None] = mapped_column(String(10), nullable=True)
     decision_level_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("class_levels.id", ondelete="SET NULL"), nullable=True, index=True,
@@ -243,6 +259,7 @@ class Athlete(Base, TimestampMixin):
     decided_by_user = relationship("User", lazy="selectin", foreign_keys=[decided_by])
     former_level = relationship("ClassLevel", lazy="selectin", foreign_keys=[former_level_id])
     level = relationship("ClassLevel", lazy="selectin", foreign_keys=[level_id])
+    coach_profile = relationship("CoachProfile", lazy="selectin", foreign_keys=[coach_profile_id])
     decision_level = relationship("ClassLevel", lazy="selectin", foreign_keys=[decision_level_id])
     first_slot = relationship("ProgramSlot", lazy="selectin", foreign_keys=[first_slot_id])
     assessment: Mapped["RegistrationAssessment | None"] = relationship(
@@ -342,3 +359,34 @@ class RegistrationAssessmentScore(Base):
     position: Mapped[int] = mapped_column(Integer, nullable=False)
 
     assessment: Mapped[RegistrationAssessment] = relationship(back_populates="scores")
+
+
+class AthleteMemberEvent(Base):
+    """One row of a member's history (Anggota, contract decision 3).
+
+    Written for every status change (active<->cuti<->nonaktif) and every
+    level/program/coach move; never edited or deleted, so it is a plain
+    Base model with no updated_at. `reason` is required for cuti/nonaktif
+    (MEMBER_EVENT_KINDS, REASON_REQUIRED_STATUSES) and free for the rest;
+    the audit log for these endpoints stores only its length, never its
+    text (contract §Anggota, "audit without free text").
+    """
+
+    __tablename__ = "athlete_member_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # CASCADE: an athlete's own history is part of the athlete's data (UU PDP).
+    athlete_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("athletes.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    from_value: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    to_value: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # SET NULL: removing the admin who made the change must not erase the event itself.
+    by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)
+
+    by_user = relationship("User", lazy="selectin")
