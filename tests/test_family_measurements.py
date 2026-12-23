@@ -288,6 +288,23 @@ async def test_fat_kg_derivation(async_client, test_db, create_test_user, auth_h
 
 # ── Deltas (TETAP, up/down, null when no previous) ───────────────────────────
 
+async def test_delta_skips_a_middle_point_missing_that_value(async_client, test_db, create_test_user, auth_headers):
+    """contract §API: delta is THIS minus the previous measurement that HAS
+
+    that value — not just the row right before it. A middle record with no
+    fat_pct must be skipped, not treated as "no previous value at all".
+    """
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    await _post(async_client, headers, athlete.id, date="2026-07-12", weight_kg=26.0, fat_pct=20.0)
+    await _post(async_client, headers, athlete.id, date="2026-08-09", weight_kg=26.2)  # no fat_pct this time
+    await _post(async_client, headers, athlete.id, date="2026-09-13", weight_kg=26.4, fat_pct=19.0)
+    res = await _get(async_client, headers, athlete.id)
+    assert res.status_code == 200, res.text
+    # 19.0 - 20.0 = -1.0, skipping the middle (null) record, not just TETAP/None.
+    assert res.json()["data"]["latest"]["deltas"]["fat_pct"] == "↓ 1,0"
+
+
 async def test_deltas_tetap_up_down_and_null(async_client, test_db, create_test_user, auth_headers):
     prog = await _program(test_db)
     _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
