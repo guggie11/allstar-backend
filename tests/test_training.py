@@ -211,7 +211,14 @@ async def test_negative_order_is_rejected(async_client, test_db, actor):
     res = await async_client.patch(
         f"{API}/tiers/{d['tier']['Pemula'].id}", json={"order_index": -1}, headers=headers
     )
-    assert res.status_code == 422
+    assert res.status_code == 422, res.text
+    body = res.json()
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert body["error"]["message"] == "Harus lebih besar atau sama dengan 0."
+    assert body["error"]["details"] == [
+        {"field": "order_index", "message": "Harus lebih besar atau sama dengan 0."}
+    ]
+    assert "request_id" in body["error"]
 
 
 @pytest.mark.asyncio
