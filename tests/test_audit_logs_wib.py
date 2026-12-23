@@ -92,6 +92,55 @@ async def test_full_datetime_filters_still_work_as_exact_instants(test_db):
 
 
 @pytest.mark.asyncio
+async def test_naive_datetime_without_a_zone_is_still_treated_as_utc(test_db):
+    """Unchanged behaviour: a full datetime with no zone (e.g. what a client
+    could send as `date_from=2026-12-14T00:00`) is NOT reinterpreted as WIB --
+    only a bare `date` gets the WIB-day treatment. The naive value is taken
+    as-is, matching the naive-UTC `created_at` column directly."""
+    # UTC 2026-12-13 20:00 is WIB 2026-12-14 03:00 -- inside WIB day 14, but
+    # before the naive UTC bound below, so it must be excluded.
+    before_utc_bound = AuditLog(
+        action="create", module="wib-test", entity_id="before-utc-bound",
+        created_at=datetime(2026, 12, 13, 20, 0, 0),
+    )
+    # Exactly at the naive UTC bound: included (inclusive >=).
+    at_utc_bound = AuditLog(
+        action="create", module="wib-test", entity_id="at-utc-bound",
+        created_at=datetime(2026, 12, 14, 0, 0, 0),
+    )
+    test_db.add_all([before_utc_bound, at_utc_bound])
+    await test_db.commit()
+
+    rows, total = await list_audit_logs(
+        test_db, module="wib-test", date_from=datetime(2026, 12, 14, 0, 0),
+    )
+    assert total == 1 and rows[0]["entity_id"] == "at-utc-bound", rows
+
+
+@pytest.mark.asyncio
+async def test_bare_date_to_crosses_the_year_boundary_in_wib(test_db):
+    """date_to=2026-12-31 (WIB) must still exclude 1 Jan 00:30 WIB, proving
+    the 'next WIB day' rollover handles the year/month change correctly."""
+    new_years_eve_wib = AuditLog(
+        action="create", module="wib-test", entity_id="dec-31-wib",
+        created_at=datetime(2026, 12, 31, 23, 30, 0, tzinfo=WIB)
+        .astimezone(UTC).replace(tzinfo=None),
+    )
+    new_years_day_wib = AuditLog(
+        action="create", module="wib-test", entity_id="jan-1-wib",
+        created_at=datetime(2027, 1, 1, 0, 30, 0, tzinfo=WIB)
+        .astimezone(UTC).replace(tzinfo=None),
+    )
+    test_db.add_all([new_years_eve_wib, new_years_day_wib])
+    await test_db.commit()
+
+    rows, total = await list_audit_logs(
+        test_db, module="wib-test", date_to=date(2026, 12, 31),
+    )
+    assert total == 1 and rows[0]["entity_id"] == "dec-31-wib", rows
+
+
+@pytest.mark.asyncio
 async def test_endpoint_accepts_a_bare_date_query_param(
     async_client, test_db, create_test_user, create_role, assign_role, auth_headers,
 ):
