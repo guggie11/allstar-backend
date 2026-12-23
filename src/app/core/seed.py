@@ -127,6 +127,12 @@ SEED_PERMISSIONS = [
     {"slug": "registration.review", "name": "Review pendaftaran", "module": "registration",
      "action": "review", "group": "Registration",
      "description": "Lihat daftar & detail pendaftar, cek data, jadwalkan sesi coba, kehadiran, tolak, ubah kapasitas."},
+    # ── Anggota (Kelas + Anggota Tahap 1) ──
+    {"slug": "members.read", "name": "Lihat anggota", "module": "members", "action": "read",
+     "group": "Members", "description": "Lihat daftar & detail anggota, ringkasan, dan riwayat."},
+    {"slug": "members.update", "name": "Kelola anggota", "module": "members", "action": "update",
+     "group": "Members",
+     "description": "Pindah level/program/coach, ubah status (cuti/nonaktif/aktif lagi)."},
 ]
 
 
@@ -149,12 +155,14 @@ MODULE_LABELS = {
     "audit": "Audit Log",
     "dashboard": "Dashboard",
     "profile": "Profile",
+    "members": "Anggota",
 }
 
 # Order the rows so the resources an admin touches most sit at the top.
 MODULE_ORDER = [
     "users", "roles", "permissions", "menu",
-    "settings", "notifications", "category", "curriculum", "training", "registration", "audit", "dashboard", "profile",
+    "settings", "notifications", "category", "curriculum", "training", "registration", "members",
+    "audit", "dashboard", "profile",
 ]
 
 
@@ -247,6 +255,10 @@ HEAD_COACH_ROLE_PERMISSIONS = COACH_ROLE_PERMISSIONS + [
     "training.update",
     "training.delete",
     "registration.review",
+    # Kelas + Anggota Tahap 1 (kontrak): granted to the same roles that
+    # already hold registration.review today.
+    "members.read",
+    "members.update",
 ]
 
 SEED_SETTINGS = [
@@ -328,7 +340,7 @@ async def seed_role_permissions(db: AsyncSession) -> None:
         # "admin" bila ada (contract pendaftaran-a-api.md): no such role is
         # seeded by this app yet, so this is a no-op until one exists —
         # the loop below skips any role_slug missing from `roles`.
-        "admin": ["registration.review"],
+        "admin": ["registration.review", "members.read", "members.update"],
     }
 
     for role_slug, slugs in wanted.items():
@@ -393,6 +405,8 @@ SEED_MENUS = [
      "parent": None, "order_index": 7, "required_permission": "training.read"},
     {"label": "Pendaftaran", "path": "/pendaftaran", "icon": "Inbox",
      "parent": None, "order_index": 8, "required_permission": "registration.review"},
+    {"label": "Anggota", "path": "/anggota", "icon": "Users",
+     "parent": None, "order_index": 3, "required_permission": "members.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",

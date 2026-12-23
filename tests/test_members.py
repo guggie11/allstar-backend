@@ -1,0 +1,419 @@
+"""Anggota (Kelas + Anggota Tahap 1, kontrak kelas-anggota.md).
+
+The shared test_db is not rolled back between tests in this suite (several
+other test files rely on the same pattern), so every level/program/athlete
+here is made with a unique name — nothing is read back from global seed
+data that another test could have polluted.
+"""
+import uuid
+from datetime import date
+
+import pytest
+from sqlalchemy import delete, select
+
+from app.core.training_seed import seed_training
+from app.models.coach import CoachProfile
+from app.models.registration import Athlete, AthleteMemberEvent, RegistrantProfile
+from app.models.training import ClassLevel, ClassLevelCoach, Program, TrainingTier
+from app.models.user import User
+
+API = "/api/v1/members"
+PASSWORD = "Str0ng@Pass1"
+
+
+def _name(prefix="X"):
+    return f"{prefix} {uuid.uuid4().hex[:8]}"
+
+
+async def _actor(async_client, test_db, create_test_user, create_role, assign_role, perms=("members.read", "members.update")):
+    role = await create_role(f"mt-{uuid.uuid4().hex[:8]}", permissions=list(perms))
+    email = f"mt-{uuid.uuid4().hex[:8]}@example.com"
+    user = await create_test_user(email=email, password=PASSWORD)
+    await assign_role(user, role)
+    res = await async_client.post("/api/v1/auth/login", json={"email": email, "password": PASSWORD})
+    assert res.status_code == 200, res.text
+    headers = {
+        "Authorization": f"Bearer {res.json()['data']['access_token']}",
+        "X-CSRF-Token": res.cookies.get("csrf_token", ""),
+    }
+    return headers, user
+
+
+@pytest.fixture
+def actor(async_client, test_db, create_test_user, create_role, assign_role):
+    async def _make(perms=("members.read", "members.update")):
+        return await _actor(async_client, test_db, create_test_user, create_role, assign_role, perms)
+    return _make
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup(test_db):
+    """Every level/program/athlete/coach this file makes is named with a
+    distinctive prefix (Lvl/Prog, membcoach-/membparent- emails); delete them
+    after each test so later test files' exact-count assertions over the
+    shared, never-rolled-back test_db are not polluted."""
+    yield
+    await test_db.rollback()
+    level_ids = [
+        r for r, in (await test_db.execute(select(ClassLevel.id).where(ClassLevel.name.like("Lvl %"))))
+    ]
+    program_ids = [
+        r for r, in (await test_db.execute(select(Program.id).where(Program.name.like("Prog %"))))
+    ]
+    athlete_ids = [
+        r for r, in (
+            await test_db.execute(
+                select(Athlete.id).where(Athlete.level_id.in_(level_ids) | Athlete.program_id.in_(program_ids))
+            )
+        )
+    ]
+    coach_user_ids = [
+        r for r, in (await test_db.execute(select(User.id).where(User.email.like("membcoach-%"))))
+    ]
+    parent_user_ids = [
+        r for r, in (await test_db.execute(select(User.id).where(User.email.like("membparent-%"))))
+    ]
+    from app.models.audit import AuditLog
+
+    await test_db.execute(delete(AuditLog).where(AuditLog.entity_id.in_([str(a) for a in athlete_ids])))
+    await test_db.execute(delete(Athlete).where(Athlete.id.in_(athlete_ids)))
+    await test_db.execute(delete(RegistrantProfile).where(RegistrantProfile.user_id.in_(parent_user_ids)))
+    await test_db.execute(delete(CoachProfile).where(CoachProfile.user_id.in_(coach_user_ids)))
+    await test_db.execute(delete(ClassLevel).where(ClassLevel.id.in_(level_ids)))
+    await test_db.execute(delete(Program).where(Program.id.in_(program_ids)))
+    await test_db.execute(delete(User).where(User.id.in_(coach_user_ids + parent_user_ids)))
+    await test_db.commit()
+
+
+async def _tier(test_db) -> TrainingTier:
+    await seed_training(test_db)
+    return (await test_db.execute(select(TrainingTier).limit(1))).scalars().one()
+
+
+async def _level(test_db, *, capacity=None, name=None) -> ClassLevel:
+    tier = await _tier(test_db)
+    lv = ClassLevel(id=uuid.uuid4(), name=name or _name("Lvl"), tier_id=tier.id, capacity=capacity, order_index=0)
+    test_db.add(lv)
+    await test_db.commit()
+    await test_db.refresh(lv)
+    return lv
+
+
+async def _program(test_db, *, name=None) -> Program:
+    p = Program(id=uuid.uuid4(), name=name or _name("Prog"), kind="regular", order_index=0)
+    test_db.add(p)
+    await test_db.commit()
+    await test_db.refresh(p)
+    return p
+
+
+async def _coach_profile(test_db, *, name="Coach Uji") -> CoachProfile:
+    user = User(
+        id=uuid.uuid4(), name=name, email=f"membcoach-{uuid.uuid4().hex[:8]}@example.com",
+        status="active", is_verified=True, password_hash=None,
+    )
+    test_db.add(user)
+    await test_db.flush()
+    profile = CoachProfile(id=uuid.uuid4(), user_id=user.id, position="coach", status="active")
+    test_db.add(profile)
+    await test_db.commit()
+    return profile
+
+
+async def _parent(test_db, name="Ortu Uji") -> User:
+    user = User(
+        id=uuid.uuid4(), name=name, email=f"membparent-{uuid.uuid4().hex[:8]}@example.com",
+        status="active", is_verified=True, password_hash=None,
+    )
+    test_db.add(user)
+    await test_db.flush()
+    test_db.add(RegistrantProfile(user_id=user.id, kind="parent", phone="0812", relation="Ayah"))
+    await test_db.commit()
+    return user
+
+
+async def _member(test_db, *, level, program, status="active", name=None) -> Athlete:
+    parent = await _parent(test_db)
+    a = Athlete(
+        id=uuid.uuid4(), account_id=parent.id, is_self=False, name=name or _name("Anak"),
+        birth_date=date(2015, 1, 1), sex="L", experience="none", gear="complete",
+        program_id=program.id, status=status, level_id=level.id if level else None, decided_at=None,
+    )
+    test_db.add(a)
+    await test_db.commit()
+    await test_db.refresh(a)
+    return a
+
+
+# ── Permissions ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_parent_and_coach_without_permission_get_403(async_client, test_db, create_test_user, auth_headers):
+    user = await create_test_user(email=f"nop-{uuid.uuid4().hex[:8]}@example.com")
+    headers = auth_headers(user)
+    assert (await async_client.get(API, headers=headers)).status_code == 403
+    assert (await async_client.get(f"{API}/summary", headers=headers)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_read_only_role_cannot_mutate(async_client, test_db, actor):
+    headers, _ = await actor(perms=("members.read",))
+    level, program = await _level(test_db), await _program(test_db)
+    m = await _member(test_db, level=level, program=program)
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "cuti", "reason": "x"}, headers=headers
+    )
+    assert res.status_code == 403
+
+
+# ── member_count excludes cuti/nonaktif ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_member_count_excludes_cuti_and_nonaktif(async_client, test_db, actor):
+    from app.api.v1.training import service as training_service
+
+    headers, _ = await actor()
+    level, program = await _level(test_db), await _program(test_db)
+    await _member(test_db, level=level, program=program, status="active")
+    await _member(test_db, level=level, program=program, status="cuti")
+    await _member(test_db, level=level, program=program, status="nonaktif")
+
+    counts = await training_service.member_counts(test_db, [level.id])
+    assert counts.get(level.id, 0) == 1
+
+    res = await async_client.get(f"{API}/summary", headers=headers)
+    data = res.json()["data"]
+    lv = next(lv for lv in data["per_level"] if lv["id"] == str(level.id))
+    assert lv["member_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sabotage_member_count_would_count_cuti(test_db):
+    """Sabotage check: member_count must filter status == 'active', not just != 'nonaktif'."""
+    from app.api.v1.training import service as training_service
+
+    level, program = await _level(test_db), await _program(test_db)
+    await _member(test_db, level=level, program=program, status="active")
+    await _member(test_db, level=level, program=program, status="cuti")
+    counts = await training_service.member_counts(test_db, [level.id])
+    assert counts.get(level.id, 0) == 1, "cuti must not be counted in member_count"
+
+
+# ── Status machine ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_status_transitions_and_reason_required(async_client, test_db, actor):
+    headers, _ = await actor()
+    level, program = await _level(test_db), await _program(test_db)
+    m = await _member(test_db, level=level, program=program)
+
+    res = await async_client.post(f"{API}/{m.id}/status", json={"status": "cuti"}, headers=headers)
+    assert res.status_code == 422, res.text
+
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "cuti", "reason": "Cedera lutut"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["status"] == "cuti"
+
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "cuti", "reason": "lagi"}, headers=headers
+    )
+    assert res.status_code == 409
+
+    res = await async_client.post(f"{API}/{m.id}/status", json={"status": "active"}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["status"] == "active"
+
+    events = (
+        await test_db.execute(
+            select(AthleteMemberEvent).where(AthleteMemberEvent.athlete_id == m.id).order_by(AthleteMemberEvent.at)
+        )
+    ).scalars().all()
+    assert [e.kind for e in events] == ["status", "status"]
+    assert events[0].reason == "Cedera lutut" and events[0].to_value == "cuti"
+    assert events[1].to_value == "active"
+
+
+@pytest.mark.asyncio
+async def test_nonaktif_requires_reason_and_history_shown(async_client, test_db, actor):
+    headers, _ = await actor()
+    level, program = await _level(test_db), await _program(test_db)
+    m = await _member(test_db, level=level, program=program)
+
+    res = await async_client.post(f"{API}/{m.id}/status", json={"status": "nonaktif"}, headers=headers)
+    assert res.status_code == 422
+
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "nonaktif", "reason": "Pindah kota"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+
+    detail = (await async_client.get(f"{API}/{m.id}", headers=headers)).json()["data"]
+    assert detail["status"] == "nonaktif"
+    assert detail["nonaktif_reason"] == "Pindah kota"
+    assert len(detail["history"]) == 1
+    assert detail["history"][0]["reason"] == "Pindah kota"
+
+
+# ── Level move: capacity + coach-in-level ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_level_move_blocks_when_full(async_client, test_db, actor):
+    headers, _ = await actor()
+    program = await _program(test_db)
+    small = await _level(test_db, capacity=1)
+    other = await _level(test_db)
+    await _member(test_db, level=small, program=program, status="active")
+    moving = await _member(test_db, level=other, program=program, status="active")
+
+    res = await async_client.patch(
+        f"{API}/{moving.id}/move",
+        json={"level_id": str(small.id), "reason": "hasil asesmen ulang"},
+        headers=headers,
+    )
+    assert res.status_code == 409, res.text
+    assert res.json()["error"]["code"] == "LEVEL_FULL"
+
+
+@pytest.mark.asyncio
+async def test_level_move_requires_reason(async_client, test_db, actor):
+    headers, _ = await actor()
+    program = await _program(test_db)
+    level, other = await _level(test_db), await _level(test_db)
+    m = await _member(test_db, level=level, program=program)
+    res = await async_client.patch(f"{API}/{m.id}/move", json={"level_id": str(other.id)}, headers=headers)
+    assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_coach_must_belong_to_target_level(async_client, test_db, actor):
+    headers, _ = await actor()
+    level, program = await _level(test_db), await _program(test_db)
+    m = await _member(test_db, level=level, program=program)
+    outsider = await _coach_profile(test_db, name="Coach Lain")
+
+    res = await async_client.patch(
+        f"{API}/{m.id}/move", json={"coach_profile_id": str(outsider.id)}, headers=headers
+    )
+    assert res.status_code == 409, res.text
+    assert res.json()["error"]["code"] == "COACH_NOT_IN_LEVEL"
+
+    test_db.add(ClassLevelCoach(class_level_id=level.id, coach_profile_id=outsider.id, position=1))
+    await test_db.commit()
+    res = await async_client.patch(
+        f"{API}/{m.id}/move", json={"coach_profile_id": str(outsider.id)}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["coach"]["id"] == str(outsider.id)
+
+
+@pytest.mark.asyncio
+async def test_sabotage_coach_in_level_check_is_not_skippable(async_client, test_db, actor):
+    """Sabotage check: a coach from a different level must be rejected, not silently accepted."""
+    headers, _ = await actor()
+    program = await _program(test_db)
+    level, other_level = await _level(test_db), await _level(test_db)
+    m = await _member(test_db, level=level, program=program)
+    other_level_coach = await _coach_profile(test_db, name="Coach Lain Level")
+    test_db.add(ClassLevelCoach(class_level_id=other_level.id, coach_profile_id=other_level_coach.id, position=1))
+    await test_db.commit()
+
+    res = await async_client.patch(
+        f"{API}/{m.id}/move", json={"coach_profile_id": str(other_level_coach.id)}, headers=headers
+    )
+    assert res.status_code == 409
+    assert res.json()["error"]["code"] == "COACH_NOT_IN_LEVEL"
+
+
+@pytest.mark.asyncio
+async def test_level_change_clears_coach(async_client, test_db, actor):
+    headers, _ = await actor()
+    program = await _program(test_db)
+    level, other = await _level(test_db), await _level(test_db)
+    coach = await _coach_profile(test_db)
+    test_db.add(ClassLevelCoach(class_level_id=level.id, coach_profile_id=coach.id, position=1))
+    await test_db.commit()
+    m = await _member(test_db, level=level, program=program)
+    m.coach_profile_id = coach.id
+    await test_db.commit()
+
+    res = await async_client.patch(
+        f"{API}/{m.id}/move", json={"level_id": str(other.id), "reason": "naik level"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["coach"] is None
+
+
+# ── Filters / search ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_filters_and_search(async_client, test_db, actor):
+    headers, _ = await actor()
+    program = await _program(test_db)
+    swift, sirius = await _level(test_db), await _level(test_db)
+    unique = _name("Findme")
+    await _member(test_db, level=swift, program=program, status="active", name=unique)
+    await _member(test_db, level=sirius, program=program, status="active", name=_name("Lainnya"))
+    await _member(test_db, level=swift, program=program, status="cuti", name=_name("Cuti"))
+
+    res = await async_client.get(f"{API}?level_id={swift.id}&status=active&search={unique[:6]}", headers=headers)
+    data = res.json()["data"]
+    assert data["total"] == 1 and data["items"][0]["name"] == unique
+
+    res = await async_client.get(f"{API}?search={unique[:6]}", headers=headers)
+    data = res.json()["data"]
+    assert data["total"] == 1 and data["items"][0]["name"] == unique
+
+
+# ── Bulk move ─────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_bulk_move_program(async_client, test_db, actor):
+    headers, _ = await actor()
+    level = await _level(test_db)
+    program, target = await _program(test_db), await _program(test_db)
+    a = await _member(test_db, level=level, program=program)
+    b = await _member(test_db, level=level, program=program)
+
+    res = await async_client.post(
+        f"{API}/bulk-move", json={"athlete_ids": [str(a.id), str(b.id)], "program_id": str(target.id)},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["moved"] == 2
+    await test_db.refresh(a)
+    await test_db.refresh(b)
+    assert a.program_id == target.id and b.program_id == target.id
+
+
+# ── Audit content ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_audit_never_stores_reason_text(async_client, test_db, actor):
+    from app.models.audit import AuditLog
+
+    headers, _ = await actor()
+    level, program = await _level(test_db), await _program(test_db)
+    m = await _member(test_db, level=level, program=program)
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "nonaktif", "reason": "Rahasia pribadi 12345"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+
+    log = (
+        await test_db.execute(
+            select(AuditLog).where(AuditLog.entity_id == str(m.id)).order_by(AuditLog.created_at.desc())
+        )
+    ).scalars().first()
+    assert log is not None
+    blob = str(log.new_value)
+    assert "Rahasia pribadi 12345" not in blob
+    assert log.new_value.get("reason_length") == len("Rahasia pribadi 12345")
