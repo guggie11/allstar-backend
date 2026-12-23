@@ -419,6 +419,25 @@ async def test_update_race_to_existing_name_date_is_409(async_client, test_db, c
     assert race_a  # keep lint happy / documents intent
 
 
+# ── Time formatting: ONE formatter, m:ss,d at/above 60 s ────────────────────
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (24.6, "24,6 dtk"),
+        (64.2, "1:04,2"),
+        (59.95, "1:00,0"),
+        (112.3, "1:52,3"),
+    ],
+)
+async def test_result_label_time_formatting(async_client, test_db, create_test_user, auth_headers, seconds, expected):
+    prog = await _program(test_db)
+    _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)
+    res = await _report(async_client, headers, athlete.id, **_sprint(seconds=seconds))
+    assert res.status_code == 201, res.text
+    assert res.json()["data"]["results"][0]["result_label"] == expected
+
+
 async def test_update_result_fields(async_client, test_db, create_test_user, auth_headers):
     prog = await _program(test_db)
     _, athlete, headers = await _parent_with_athlete(async_client, test_db, create_test_user, auth_headers, prog)

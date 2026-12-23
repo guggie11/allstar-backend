@@ -1168,9 +1168,26 @@ def _fmt_sec_num(ms: int) -> str:
     return f"{ms / 1000:.1f}".replace(".", ",")
 
 
+def _fmt_time(ms: int) -> str:
+    """The ONE place that turns a timed result into display text.
+
+    Owner decision: under 60 s stays "24,6 dtk"; 60 s and over switches to
+    "m:ss,d" (design's 500 m example: "1:04,2") — never "64,2 dtk". Works in
+    tenths of a second (integers) instead of float seconds so 59.95 s
+    rounds to "1:00,0", not "60,0 dtk" or "0:60,0" (round-half-to-even on
+    the float would be fragile here; integer divmod is exact).
+    """
+    deci = round(ms / 100)  # nearest tenth of a second
+    minutes, rem = divmod(deci, 600)
+    secs, tenths = divmod(rem, 10)
+    if minutes > 0:
+        return f"{minutes}:{secs:02d},{tenths}"
+    return f"{secs},{tenths} dtk"
+
+
 def _result_label(event: str, time_ms: int | None, result_text: str | None) -> str:
     if event in TIMED_RACE_EVENTS:
-        return f"{_fmt_sec_num(time_ms)} dtk" if time_ms is not None else "—"
+        return _fmt_time(time_ms) if time_ms is not None else "—"
     return result_text or "—"
 
 
