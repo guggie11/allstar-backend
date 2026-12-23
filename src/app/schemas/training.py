@@ -82,12 +82,18 @@ class CoachRef(BaseModel):
 class ClassLevelResponse(ReferenceResponse):
     tier_id: uuid.UUID
     capacity: int | None = None
-    head_coach: CoachRef | None = None
+    alias: str | None = None
+    sessions_per_month: int | None = Field(default=None, ge=1, le=31)
+    #: Every coach this level has, in the order they were given it
+    #: (class_levels.head_coach_id no longer exists — decision 2).
+    coaches: list[CoachRef] = []
     discipline_ids: list[uuid.UUID] = []
     promo_attendance_pct: int = 80
     promo_material_pct: int = 100
     promo_min_months: int = 4
     promo_exam: bool = True
+    #: Athletes with status active and this level_id (contract §Kelas).
+    member_count: int = 0
 
 
 class _Promotion(BaseModel):
@@ -102,14 +108,20 @@ class _Promotion(BaseModel):
 class ClassLevelCreate(_Create, _Promotion):
     tier_id: uuid.UUID
     capacity: int | None = Field(default=None, ge=1, le=500)
-    head_coach_id: uuid.UUID | None = None
+    alias: str | None = Field(default=None, max_length=40)
+    sessions_per_month: int | None = Field(default=None, ge=1, le=31)
+    #: Coach profile ids, in the order they should be given to this level.
+    coach_ids: list[uuid.UUID] = []
     discipline_ids: list[uuid.UUID] = []
 
 
 class ClassLevelUpdate(_Write, _Promotion):
     tier_id: uuid.UUID | None = None
     capacity: int | None = Field(default=None, ge=1, le=500)
-    head_coach_id: uuid.UUID | None = None
+    alias: str | None = Field(default=None, max_length=40)
+    sessions_per_month: int | None = Field(default=None, ge=1, le=31)
+    #: Omitted = untouched; a list replaces the full set, in the given order.
+    coach_ids: list[uuid.UUID] | None = None
     discipline_ids: list[uuid.UUID] | None = None
 
 
@@ -197,7 +209,7 @@ class CoachProfileResponse(BaseModel):
     public_order: int
     discipline_ids: list[uuid.UUID]
     program_ids: list[uuid.UUID]
-    #: Class levels this coach leads (class_levels.head_coach_id).
+    #: Class levels this coach has (class_level_coaches, decision 2).
     level_ids: list[uuid.UUID]
     certifications: list[CertificationResponse]
     note: str | None = None

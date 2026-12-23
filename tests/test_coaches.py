@@ -116,7 +116,9 @@ async def test_changing_position_swaps_the_role_but_not_for_yourself(async_clien
 
 
 @pytest.mark.asyncio
-async def test_one_level_one_lead_coach(async_client, test_db, actor):  # noqa: F811
+async def test_multiple_coaches_per_level(async_client, test_db, actor):  # noqa: F811
+    """Decision 2: more than one coach per level; giving a level to a second
+    coach no longer takes it from the first (replaces the old one-lead-coach rule)."""
     headers, _ = await actor()
     d = await _seeded(test_db)
     swift, sirius = d["level"]["Swift"].id, d["level"]["Sirius"].id
@@ -126,18 +128,22 @@ async def test_one_level_one_lead_coach(async_client, test_db, actor):  # noqa: 
     res = await async_client.patch(f"{API}/{a['id']}", json={"level_ids": [str(swift), str(sirius)]}, headers=headers)
     assert sorted(res.json()["data"]["level_ids"]) == sorted([str(swift), str(sirius)])
 
-    # Giving Swift to B takes it from A.
+    # Giving Swift to B keeps A on it too.
     res = await async_client.patch(f"{API}/{b['id']}", json={"level_ids": [str(swift)]}, headers=headers)
     assert res.json()["data"]["level_ids"] == [str(swift)]
     listed = {c["id"]: c for c in (await async_client.get(API, headers=headers)).json()["data"]}
-    assert listed[a["id"]]["level_ids"] == [str(sirius)]
+    assert sorted(listed[a["id"]]["level_ids"]) == sorted([str(swift), str(sirius)])
 
-    # Dropping a level leaves it without a lead coach.
+    level_res = await async_client.get("/api/v1/training/class-levels", headers=headers)
+    swift_row = next(lv for lv in level_res.json()["data"] if lv["id"] == str(swift))
+    assert {c["id"] for c in swift_row["coaches"]} == {a["id"], b["id"]}
+
+    # Dropping a level leaves it with no coaches, not an error.
     await async_client.patch(f"{API}/{a['id']}", json={"level_ids": []}, headers=headers)
-    test_db.expire_all()
-    assert (await test_db.get(ClassLevel, sirius)).head_coach_id is None
-    # Put the shared seed back for other tests.
     await async_client.patch(f"{API}/{b['id']}", json={"level_ids": []}, headers=headers)
+    test_db.expire_all()
+    row = await test_db.get(ClassLevel, sirius)
+    assert row.coaches == []
 
 
 @pytest.mark.asyncio

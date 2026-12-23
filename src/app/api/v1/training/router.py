@@ -144,7 +144,8 @@ async def list_coaches(db: AsyncSession = Depends(get_db), _: dict = Depends(REA
 @router.get("/class-levels", response_model=SuccessResponse[list[ClassLevelResponse]])
 async def list_levels(db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
     rows = await service.list_rows(db, ClassLevel)
-    return SuccessResponse(data=[service.level_out(r) for r in rows])
+    counts = await service.member_counts(db)
+    return SuccessResponse(data=[service.level_out(r, counts.get(r.id, 0)) for r in rows])
 
 
 @router.post(
@@ -171,7 +172,8 @@ async def update_level(
 ):
     row = await service.update_level(db, row_id, payload)
     await _audit(db, request, user, "update", "class-levels", row_id, (row,))
-    return SuccessResponse(data=service.level_out(row))
+    counts = await service.member_counts(db, [row_id])
+    return SuccessResponse(data=service.level_out(row, counts.get(row_id, 0)))
 
 
 @router.delete("/class-levels/{row_id}", response_model=SuccessResponse[dict])

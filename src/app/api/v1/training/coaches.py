@@ -19,14 +19,14 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppException
 from app.models.coach import CoachCertification, CoachProfile
 from app.models.notification import Notification
 from app.models.rbac import Role, UserRole
-from app.models.training import ClassLevel, Program, TrainingDiscipline
+from app.models.training import ClassLevel, ClassLevelCoach, Program, TrainingDiscipline
 from app.models.user import User, UserInvitation
 
 ROLE_FOR = {"head_coach": "head-coach", "coach": "coach", "assistant": "coach"}
@@ -47,15 +47,22 @@ def _error(code: str, message: str, status: int) -> AppException:
     return AppException(code=code, message=message, status_code=status)
 
 
-async def _levels_led(db: AsyncSession, user_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[uuid.UUID]]:
+async def _levels_led(db: AsyncSession, coach_profile_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[uuid.UUID]]:
+    """Class levels each coach profile has (class_level_coaches, decision 2).
+
+    Keyed by coach_profile_id, not user_id: a level's coach list is now a
+    many-to-many on CoachProfile, so there is no single "head coach" left to
+    key by user.
+    """
     rows = await db.execute(
-        select(ClassLevel.head_coach_id, ClassLevel.id)
-        .where(ClassLevel.head_coach_id.in_(user_ids))
+        select(ClassLevelCoach.coach_profile_id, ClassLevelCoach.class_level_id)
+        .join(ClassLevel, ClassLevel.id == ClassLevelCoach.class_level_id)
+        .where(ClassLevelCoach.coach_profile_id.in_(coach_profile_ids))
         .order_by(ClassLevel.order_index)
     )
     out: dict[uuid.UUID, list[uuid.UUID]] = {}
-    for coach_id, level_id in rows:
-        out.setdefault(coach_id, []).append(level_id)
+    for coach_profile_id, level_id in rows:
+        out.setdefault(coach_profile_id, []).append(level_id)
     return out
 
 
@@ -123,7 +130,7 @@ async def lock_public_coaches(db: AsyncSession) -> list[CoachProfile]:
 async def read(db: AsyncSession, coach_id: uuid.UUID) -> dict:
     db.expire_all()  # pick up level and role changes made in this request
     row = await _get(db, coach_id)
-    return _response(row, (await _levels_led(db, [row.user_id])).get(row.user_id, []))
+    return _response(row, (await _levels_led(db, [row.id])).get(row.id, []))
 
 
 async def list_coaches(db: AsyncSession) -> list[dict]:
@@ -137,8 +144,8 @@ async def list_coaches(db: AsyncSession) -> list[dict]:
     )
     # Head Coach first, then by name.
     rows.sort(key=lambda r: (r.position != "head_coach", r.user.name.lower()))
-    led = await _levels_led(db, [r.user_id for r in rows])
-    return [_response(r, led.get(r.user_id, [])) for r in rows]
+    led = await _levels_led(db, [r.id for r in rows])
+    return [_response(r, led.get(r.id, [])) for r in rows]
 
 
 async def _set_role(db: AsyncSession, user_id: uuid.UUID, position: str | None) -> None:
@@ -244,7 +251,7 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
     row = await _get(db, coach_id)
     fields = payload.model_fields_set
     before = {"position": row.position, "status": row.status, "is_public": row.is_public,
-              "level_ids": [str(i) for i in (await _levels_led(db, [row.user_id])).get(row.user_id, [])]}
+              "level_ids": [str(i) for i in (await _levels_led(db, [row.id])).get(row.id, [])]}
 
     if "position" in fields and payload.position and payload.position != row.position:
         if actor_id == row.user_id:
@@ -256,7 +263,7 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
             final_led = (
                 payload.level_ids
                 if payload.level_ids is not None
-                else (await _levels_led(db, [row.user_id])).get(row.user_id, [])
+                else (await _levels_led(db, [row.id])).get(row.id, [])
             )
             if final_led:
                 raise _error(
@@ -294,17 +301,42 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
     if payload.level_ids is not None:
         levels = await _refs(db, ClassLevel, payload.level_ids, "level")
         wanted = {lv.id for lv in levels}
-        # Levels dropped from this coach lose their lead coach ...
+        # This coach's own set of levels is replaced; other coaches already
+        # on those levels are untouched (decision 2: more than one coach per
+        # level, so giving a level to this coach no longer takes it from
+        # anyone else).
         await db.execute(
-            update(ClassLevel)
-            .where(ClassLevel.head_coach_id == row.user_id, ClassLevel.id.not_in(wanted or [uuid.uuid4()]))
-            .values(head_coach_id=None)
-        )
-        # ... and levels given to this coach move away from whoever led them.
-        if wanted:
-            await db.execute(
-                update(ClassLevel).where(ClassLevel.id.in_(wanted)).values(head_coach_id=row.user_id)
+            delete(ClassLevelCoach).where(
+                ClassLevelCoach.coach_profile_id == row.id, ClassLevelCoach.class_level_id.not_in(wanted or [uuid.uuid4()])
             )
+        )
+        if wanted:
+            existing = set(
+                (
+                    await db.execute(
+                        select(ClassLevelCoach.class_level_id).where(
+                            ClassLevelCoach.coach_profile_id == row.id,
+                            ClassLevelCoach.class_level_id.in_(wanted),
+                        )
+                    )
+                ).scalars()
+            )
+            new_levels = wanted - existing
+            if new_levels:
+                tops = dict(
+                    (
+                        await db.execute(
+                            select(ClassLevelCoach.class_level_id, func.max(ClassLevelCoach.position))
+                            .where(ClassLevelCoach.class_level_id.in_(new_levels))
+                            .group_by(ClassLevelCoach.class_level_id)
+                        )
+                    ).all()
+                )
+                for level_id in new_levels:
+                    db.add(ClassLevelCoach(
+                        class_level_id=level_id, coach_profile_id=row.id,
+                        position=tops.get(level_id, 0) + 1,
+                    ))
     if payload.assisted_level_ids is not None:
         effective_position = payload.position if ("position" in fields and payload.position) else row.position
         if effective_position != "assistant":
@@ -318,7 +350,7 @@ async def delete_coach(db: AsyncSession, coach_id: uuid.UUID, actor_id: uuid.UUI
     row = await _get(db, coach_id)
     if actor_id == row.user_id:
         raise _error("CONFLICT", "Profil coach sendiri tidak bisa dihapus.", 409)
-    led = (await _levels_led(db, [row.user_id])).get(row.user_id, [])
+    led = (await _levels_led(db, [row.id])).get(row.id, [])
     if led:
         raise _error(
             "CONFLICT",

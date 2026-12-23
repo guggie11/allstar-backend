@@ -9,16 +9,19 @@ and a flush that breaks an index leaves the session unusable).
 import logging
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
+from app.models.coach import CoachProfile
 from app.models.curriculum import CurriculumMaterial, MaterialDiscipline
 from app.models.rbac import Role, UserRole
+from app.models.registration import Athlete
 from app.models.training import (
     ClassLevel,
+    ClassLevelCoach,
     ClassLevelDiscipline,
     Program,
     ProgramLevel,
@@ -43,7 +46,7 @@ LABELS = {
 }
 
 # Nullable text columns: an explicit null in a PATCH clears them.
-CLEARABLE = ("description", "color", "address", "capacity", "head_coach_id")
+CLEARABLE = ("description", "color", "address", "capacity", "alias", "sessions_per_month")
 
 
 def _conflict(message: str) -> AppException:
@@ -218,33 +221,63 @@ async def list_coaches(db: AsyncSession) -> list[User]:
     return list((await db.execute(stmt)).scalars().all())
 
 
-async def _check_level_refs(db, tier_id, coach_id, discipline_ids) -> list[TrainingDiscipline]:
+async def _check_level_refs(db, tier_id, coach_ids, discipline_ids) -> tuple[list[TrainingDiscipline], list[CoachProfile]]:
     if tier_id is not None and await db.get(TrainingTier, tier_id) is None:
         raise _invalid("Tingkat tidak ditemukan")
-    if coach_id is not None and coach_id not in {u.id for u in await list_coaches(db)}:
-        raise _invalid("Coach utama harus pengguna berperan Pelatih atau Head Coach")
-    if discipline_ids is None:
-        return []
-    unique = list(dict.fromkeys(discipline_ids))
-    found = (
-        await db.execute(select(TrainingDiscipline).where(TrainingDiscipline.id.in_(unique)))
-    ).scalars().all()
-    if len(found) != len(unique):
-        raise _invalid("Ada disiplin yang tidak ditemukan")
-    by_id = {d.id: d for d in found}
-    return [by_id[i] for i in unique]
+    coaches: list[CoachProfile] = []
+    if coach_ids is not None:
+        unique = list(dict.fromkeys(coach_ids))
+        found = {
+            c.id: c
+            for c in (await db.execute(select(CoachProfile).where(CoachProfile.id.in_(unique)))).scalars()
+        }
+        if len(found) != len(unique):
+            raise _invalid("Ada coach yang tidak ditemukan")
+        coaches = [found[i] for i in unique]
+    disciplines: list[TrainingDiscipline] = []
+    if discipline_ids is not None:
+        unique = list(dict.fromkeys(discipline_ids))
+        found_d = (
+            await db.execute(select(TrainingDiscipline).where(TrainingDiscipline.id.in_(unique)))
+        ).scalars().all()
+        if len(found_d) != len(unique):
+            raise _invalid("Ada disiplin yang tidak ditemukan")
+        by_id = {d.id: d for d in found_d}
+        disciplines = [by_id[i] for i in unique]
+    return disciplines, coaches
+
+
+async def member_counts(db: AsyncSession, level_ids: list[uuid.UUID] | None = None) -> dict[uuid.UUID, int]:
+    """Members (status active, excludes cuti/nonaktif) per level (contract §Kelas)."""
+    stmt = (
+        select(Athlete.level_id, func.count())
+        .where(Athlete.status == "active", Athlete.level_id.is_not(None))
+        .group_by(Athlete.level_id)
+    )
+    if level_ids is not None:
+        stmt = stmt.where(Athlete.level_id.in_(level_ids))
+    return dict((await db.execute(stmt)).all())
+
+
+async def _set_level_coaches(db: AsyncSession, level_id: uuid.UUID, coaches: list[CoachProfile]) -> None:
+    """Replace a level's whole coach list, in the given order (decision 2)."""
+    await db.execute(delete(ClassLevelCoach).where(ClassLevelCoach.class_level_id == level_id))
+    for i, c in enumerate(coaches, start=1):
+        db.add(ClassLevelCoach(class_level_id=level_id, coach_profile_id=c.id, position=i))
 
 
 async def create_level(db: AsyncSession, payload) -> ClassLevel:
     name = payload.name.strip()
     await _assert_name_free(db, ClassLevel, name)
-    disciplines = await _check_level_refs(
-        db, payload.tier_id, payload.head_coach_id, payload.discipline_ids
+    disciplines, coaches = await _check_level_refs(
+        db, payload.tier_id, payload.coach_ids, payload.discipline_ids
     )
     row = ClassLevel(order_index=await _next_order(db, ClassLevel))
-    _apply(row, payload, set(payload.model_fields_set) | {"name", "tier_id"}, skip=("discipline_ids",))
+    _apply(row, payload, set(payload.model_fields_set) | {"name", "tier_id"}, skip=("discipline_ids", "coach_ids"))
     row.disciplines = disciplines
     db.add(row)
+    await db.flush()
+    await _set_level_coaches(db, row.id, coaches)
     await _commit(db, ClassLevel, name)
     return await _reload(db, ClassLevel, row.id)
 
@@ -254,15 +287,14 @@ async def update_level(db: AsyncSession, row_id: uuid.UUID, payload) -> ClassLev
     fields = set(payload.model_fields_set)
     if payload.name is not None and payload.name.strip().lower() != row.name.lower():
         await _assert_name_free(db, ClassLevel, payload.name.strip(), exclude=row.id)
-    disciplines = await _check_level_refs(
-        db,
-        payload.tier_id,
-        payload.head_coach_id if "head_coach_id" in fields else None,
-        payload.discipline_ids,
+    disciplines, coaches = await _check_level_refs(
+        db, payload.tier_id, payload.coach_ids, payload.discipline_ids
     )
-    _apply(row, payload, fields, skip=("discipline_ids",))
+    _apply(row, payload, fields, skip=("discipline_ids", "coach_ids"))
     if payload.discipline_ids is not None:
         row.disciplines = disciplines
+    if payload.coach_ids is not None:
+        await _set_level_coaches(db, row.id, coaches)
     await _commit(db, ClassLevel, row.name)
     return await _reload(db, ClassLevel, row_id)
 
@@ -361,9 +393,10 @@ async def update_program(db: AsyncSession, row_id: uuid.UUID, payload) -> Progra
     return await _reload(db, Program, row_id)
 
 
-def level_out(row: ClassLevel) -> dict:
+def level_out(row: ClassLevel, member_count: int = 0) -> dict:
     data = {c.key: getattr(row, c.key) for c in ClassLevel.__table__.columns}
     data["used"] = getattr(row, "used", 0)
     data["discipline_ids"] = [d.id for d in row.disciplines]
-    data["head_coach"] = row.head_coach
+    data["coaches"] = [{"id": c.id, "name": c.user.name} for c in row.coaches]
+    data["member_count"] = member_count
     return data

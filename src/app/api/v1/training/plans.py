@@ -116,12 +116,12 @@ async def create_plan(db: AsyncSession, payload, actor_id: uuid.UUID) -> uuid.UU
     await _discipline(db, payload.discipline_id)
     month = _first_of(payload.month)
     label = f"{level.name} · {program.name}"  # read now: a rollback expires them
-    coaches = [await db.get(User, level.head_coach_id)] if level.head_coach_id else []
+    coaches = [c.user for c in level.coaches]
     plan = TrainingPlan(
         id=uuid.uuid4(), class_level_id=level.id, program_id=program.id, month=month,
         discipline_id=payload.discipline_id, status="draft", updated_by=actor_id,
         sessions=[
-            PlanSession(id=uuid.uuid4(), coaches=[c for c in coaches if c is not None], **s)
+            PlanSession(id=uuid.uuid4(), coaches=list(coaches), **s)
             for s in slot_sessions(program, level, month)
         ],
     )
