@@ -252,7 +252,27 @@ def _now_plus(delta):
 
 
 @pytest.mark.asyncio
-async def test_bulk_suspend_revokes_refresh_tokens_for_every_target(
+async def test_bulk_suspend_is_rejected_not_a_valid_bulk_status(
+    async_client, test_db, create_test_user, assign_role
+):
+    """Bulk keeps exactly the statuses it accepted before D6 — no 'suspended'."""
+    _, _, headers = await _admin(
+        async_client, test_db, create_test_user, assign_role, "bulk-suspend-admin@example.com"
+    )
+    a = await create_test_user(email="bulk-suspend-a@example.com")
+    b = await create_test_user(email="bulk-suspend-b@example.com")
+
+    res = await async_client.post(
+        "/api/v1/users/bulk/status",
+        json={"user_ids": [str(a.id), str(b.id)], "status": "suspended"},
+        headers=headers,
+    )
+    assert res.status_code == 400, res.text
+    assert res.json()["error"]["code"] == "USERS_INVALID_STATUS"
+
+
+@pytest.mark.asyncio
+async def test_bulk_deactivate_revokes_refresh_tokens_for_every_target(
     async_client, test_db, create_test_user, assign_role
 ):
     from sqlalchemy import select as sa_select
@@ -260,16 +280,16 @@ async def test_bulk_suspend_revokes_refresh_tokens_for_every_target(
     from app.models.token import RefreshToken
 
     _, _, headers = await _admin(
-        async_client, test_db, create_test_user, assign_role, "bulk-suspend-admin@example.com"
+        async_client, test_db, create_test_user, assign_role, "bulk-deactivate-admin@example.com"
     )
-    a = await create_test_user(email="bulk-suspend-a@example.com")
-    b = await create_test_user(email="bulk-suspend-b@example.com")
+    a = await create_test_user(email="bulk-deactivate-a@example.com")
+    b = await create_test_user(email="bulk-deactivate-b@example.com")
     await _live_refresh_token(test_db, a)
     await _live_refresh_token(test_db, b)
 
     res = await async_client.post(
         "/api/v1/users/bulk/status",
-        json={"user_ids": [str(a.id), str(b.id)], "status": "suspended"},
+        json={"user_ids": [str(a.id), str(b.id)], "status": "inactive"},
         headers=headers,
     )
     assert res.status_code == 200, res.text
@@ -281,7 +301,7 @@ async def test_bulk_suspend_revokes_refresh_tokens_for_every_target(
             )
         )
     ).scalars().all()
-    assert active == [], "both suspended users must lose every live refresh token"
+    assert active == [], "both deactivated users must lose every live refresh token"
 
 
 @pytest.mark.asyncio

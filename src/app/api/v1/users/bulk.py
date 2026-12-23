@@ -140,7 +140,7 @@ async def bulk_update_status(
     user_ids: list[uuid.UUID],
     status: str,
 ) -> dict:
-    if status not in ("active", "inactive", "pending", "suspended"):
+    if status not in ("active", "inactive", "pending"):
         raise AppException(
             code="USERS_INVALID_STATUS",
             message="Status tidak valid",
@@ -160,7 +160,7 @@ async def bulk_update_status(
     for user in rows:
         user.status = status
 
-    if status in ("inactive", "suspended"):
+    if status == "inactive":
         # D6: same cleanup as the single-user update_status — a switched-off
         # account keeps no session alive, batch or not.
         await _revoke_active_refresh_tokens(db, [user.id for user in rows])
