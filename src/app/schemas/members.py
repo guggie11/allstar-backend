@@ -94,13 +94,25 @@ class MemberSummaryOut(BaseModel):
     per_level: list[MemberLevelSummary]
     per_program: list[MemberProgramSummary]
     issues: list[MemberIssue]
+    #: KPI number: distinct members matched by GET /members?issue=any —
+    #: NOT the sum of issues[].count (over_capacity there counts levels,
+    #: and a member can match more than one issue at once).
+    needs_action_members: int
 
 
 class MemberEventOut(BaseModel):
+    """One row of the member's history (contract fix A): `from_value`/
+    `to_value` are the raw ids/status kept for anyone who needs them;
+    `from_label`/`to_label` are the human text the Anggota detail panel
+    actually shows (level/program/coach name, or the Indonesian status
+    word), resolved server-side so the FE never has to."""
+
     id: uuid.UUID
     kind: MemberEventKind
     from_value: str | None
     to_value: str | None
+    from_label: str | None
+    to_label: str | None
     reason: str | None
     by_user_name: str | None
     at: UTCDateTime

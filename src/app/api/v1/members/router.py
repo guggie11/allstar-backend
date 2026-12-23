@@ -91,9 +91,13 @@ async def move_member(
 ):
     before = await service.move(db, athlete_id, payload, _actor(user))
     sent = payload.model_dump(exclude_unset=True, mode="json")
+    # `before` holds raw uuid.UUID values; old_value must be JSON-serializable
+    # too, or audit_after_commit's INSERT fails and is silently swallowed —
+    # that is why only status changes used to reach audit_logs (bug B).
+    before_json = {k: (str(v) if isinstance(v, uuid.UUID) else v) for k, v in before.items()}
     await _audit(
         db, request, user, "move", athlete_id,
-        old_value=_redact_reason({k: v for k, v in before.items() if k in sent}),
+        old_value=_redact_reason({k: v for k, v in before_json.items() if k in sent}),
         new_value=_redact_reason(sent),
     )
     return SuccessResponse(data=await service.get_detail(db, athlete_id))

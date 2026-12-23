@@ -6,7 +6,7 @@ here is made with a unique name — nothing is read back from global seed
 data that another test could have polluted.
 """
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 from sqlalchemy import delete, select
@@ -537,3 +537,146 @@ async def test_audit_never_stores_reason_text(async_client, test_db, actor):
     blob = str(log.new_value)
     assert "Rahasia pribadi 12345" not in blob
     assert log.new_value.get("reason_length") == len("Rahasia pribadi 12345")
+
+
+# ── Owner integration-test fixes (A/B/C) ─────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_history_shows_human_labels_not_raw_uuids(async_client, test_db, actor):
+    """Fix A: history items carry from_label/to_label alongside the raw ids."""
+    headers, _ = await actor()
+    level, other_level = await _level(test_db), await _level(test_db)
+    program, other_program = await _program(test_db), await _program(test_db)
+    coach = await _coach_profile(test_db, name="Coach Label")
+    test_db.add(ClassLevelCoach(class_level_id=other_level.id, coach_profile_id=coach.id, position=1))
+    await test_db.commit()
+    m = await _member(test_db, level=level, program=program)
+
+    res = await async_client.patch(
+        f"{API}/{m.id}/move",
+        json={
+            "level_id": str(other_level.id), "program_id": str(other_program.id),
+            "coach_profile_id": str(coach.id), "reason": "tes label riwayat",
+        },
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "cuti", "reason": "tes label status"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+
+    history = (await async_client.get(f"{API}/{m.id}", headers=headers)).json()["data"]["history"]
+    by_kind = {e["kind"]: e for e in history}
+
+    assert by_kind["level"]["from_label"] == level.name
+    assert by_kind["level"]["to_label"] == other_level.name
+    assert by_kind["program"]["from_label"] == program.name
+    assert by_kind["program"]["to_label"] == other_program.name
+    assert by_kind["coach"]["from_label"] is None  # no coach before
+    assert by_kind["coach"]["to_label"] == "Coach Label"
+    assert by_kind["status"]["from_label"] == "Aktif"
+    assert by_kind["status"]["to_label"] == "Cuti"
+    # Raw values are still there too.
+    assert by_kind["level"]["to_value"] == str(other_level.id)
+
+
+@pytest.mark.asyncio
+async def test_history_labels_are_batched_not_n_plus_1(test_db):
+    """Fix A: label lookup is one query per kind (level/program/coach),
+    not one per event — SQL statement count must not grow with history size."""
+    from sqlalchemy import event
+
+    from app.api.v1.members import service as members_service
+    from tests.conftest import test_engine
+
+    level_a, level_b, level_c = await _level(test_db), await _level(test_db), await _level(test_db)
+    program = await _program(test_db)
+    m = await _member(test_db, level=level_a, program=program)
+
+    for target in (level_b, level_c, level_a, level_b):
+        test_db.add(AthleteMemberEvent(
+            id=uuid.uuid4(), athlete_id=m.id, kind="level", from_value=str(level_a.id),
+            to_value=str(target.id), reason=None, by_user_id=None, at=datetime.now(UTC).replace(tzinfo=None),
+        ))
+    await test_db.commit()
+
+    statements = []
+
+    def _count(conn, cursor, statement, parameters, context, executemany, _acc=statements):
+        _acc.append(statement)
+
+    event.listen(test_engine.sync_engine, "before_cursor_execute", _count)
+    try:
+        await members_service._events_out(test_db, m.id)
+    finally:
+        event.remove(test_engine.sync_engine, "before_cursor_execute", _count)
+
+    # 1 to fetch events + 1 to look up level names, regardless of how many
+    # level events there are.
+    assert len(statements) <= 2, f"expected a flat, batched query count, got {len(statements)}"
+
+
+@pytest.mark.asyncio
+async def test_move_and_bulk_move_are_audited(async_client, test_db, actor):
+    """Fix B: level/program/coach moves reach audit_logs, not just status
+    (the bug was old_value holding raw uuid.UUID objects, which made the
+    audit INSERT fail and get silently swallowed by audit_after_commit)."""
+    from app.models.audit import AuditLog
+
+    headers, _ = await actor()
+    level, other_level = await _level(test_db), await _level(test_db)
+    program, other_program = await _program(test_db), await _program(test_db)
+    m = await _member(test_db, level=level, program=program)
+    a = await _member(test_db, level=level, program=program)
+    b = await _member(test_db, level=level, program=program)
+
+    res = await async_client.patch(
+        f"{API}/{m.id}/move",
+        json={"level_id": str(other_level.id), "reason": "tes audit pindah"},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+
+    move_logs = (
+        await test_db.execute(
+            select(AuditLog).where(AuditLog.entity_id == str(m.id), AuditLog.action == "move")
+        )
+    ).scalars().all()
+    assert len(move_logs) == 1, "move must be audited"
+    assert move_logs[0].new_value.get("level_id") == str(other_level.id)
+    assert "reason" not in move_logs[0].new_value
+    assert move_logs[0].new_value.get("reason_length") == len("tes audit pindah")
+
+    res = await async_client.post(
+        f"{API}/bulk-move",
+        json={"athlete_ids": [str(a.id), str(b.id)], "program_id": str(other_program.id)},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    bulk_logs = (
+        await test_db.execute(select(AuditLog).where(AuditLog.action == "bulk-move"))
+    ).scalars().all()
+    assert len(bulk_logs) >= 1, "bulk-move must be audited"
+
+
+@pytest.mark.asyncio
+async def test_needs_action_members_is_distinct_member_count(async_client, test_db, actor):
+    """Fix C: needs_action_members is the KPI — distinct members matched by
+    issue=any, not a sum of the per-issue counts (which double counts and
+    mixes levels with members)."""
+    headers, _ = await actor()
+    program = await _program(test_db)
+    full_level = await _level(test_db, capacity=1)
+    await _member(test_db, level=None, program=program, status="active")
+    await _member(test_db, level=full_level, program=program, status="active")
+    await _member(test_db, level=full_level, program=program, status="active")
+
+    res = await async_client.get(f"{API}/summary", headers=headers)
+    data = res.json()["data"]
+    assert data["needs_action_members"] == 3
+
+    res = await async_client.get(f"{API}?issue=any&page_size=100", headers=headers)
+    assert res.json()["data"]["total"] == 3

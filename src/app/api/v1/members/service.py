@@ -175,6 +175,27 @@ def _issue_predicate(issue: str):
     return Athlete.status == "cuti"  # issue == "cuti"
 
 
+def _any_issue_predicate():
+    """The union all four "Perlu tindakan" kinds share (issue=any)."""
+    return or_(*(_issue_predicate(k) for k in _ISSUE_STATUS))
+
+
+async def _needs_action_members_count(db: AsyncSession) -> int:
+    """Distinct MEMBERS matched by issue=any — the KPI number (contract
+    fix C): summing summary()'s per-issue counts double-counts (a member
+    without a level AND in an over-capacity level would count twice) and
+    the over_capacity row itself counts LEVELS, not members, so it cannot
+    be summed with the others at all. This is the same predicate as
+    issue=any, just select(count()) instead of select(Athlete)."""
+    return (
+        await db.execute(
+            select(func.count()).select_from(Athlete).where(
+                Athlete.status.in_(MEMBER_STATUSES), _any_issue_predicate()
+            )
+        )
+    ).scalar_one()
+
+
 async def list_members(
     db: AsyncSession,
     *,
@@ -196,7 +217,7 @@ async def list_members(
         # "any", their union) picks its own status(es), not a filter on top
         # of one (contract §Anggota "Perlu tindakan").
         if issue == "any":
-            stmt = stmt.where(or_(*(_issue_predicate(k) for k in _ISSUE_STATUS)))
+            stmt = stmt.where(_any_issue_predicate())
         else:
             stmt = stmt.where(_issue_predicate(issue))
     elif status is not None:
@@ -317,7 +338,25 @@ async def summary(db: AsyncSession) -> dict:
         "active": active, "cuti": cuti, "nonaktif": nonaktif, "total": total,
         "new_this_month": new_this_month, "per_level": per_level, "per_program": per_program,
         "issues": issues,
+        # The KPI number for "Perlu tindakan" — distinct members matched by
+        # issue=any, NOT a sum of the per-issue counts above (contract fix
+        # C): those can double-count a member and over_capacity counts
+        # levels, not members, so summing them gives the wrong total.
+        "needs_action_members": await _needs_action_members_count(db),
     }
+
+
+#: Status values shown in the history list in Indonesian (contract fix A).
+_STATUS_LABELS = {"active": "Aktif", "cuti": "Cuti", "nonaktif": "Nonaktif"}
+
+
+def _as_uuid(value: str | None) -> uuid.UUID | None:
+    if value is None:
+        return None
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        return None
 
 
 async def _events_out(db: AsyncSession, athlete_id: uuid.UUID) -> list[dict]:
@@ -329,9 +368,51 @@ async def _events_out(db: AsyncSession, athlete_id: uuid.UUID) -> list[dict]:
             .order_by(AthleteMemberEvent.at.desc())
         )
     ).scalars().all()
+
+    # Batched label lookups (contract fix A): one query per referenced kind
+    # for the whole history, never one per event.
+    level_ids, program_ids, coach_ids = set(), set(), set()
+    for e in rows:
+        target = {"level": level_ids, "program": program_ids, "coach": coach_ids}.get(e.kind)
+        if target is None:
+            continue
+        for raw in (e.from_value, e.to_value):
+            uid = _as_uuid(raw)
+            if uid is not None:
+                target.add(uid)
+
+    level_names: dict[uuid.UUID, str] = {}
+    if level_ids:
+        level_names = dict(
+            (await db.execute(select(ClassLevel.id, ClassLevel.name).where(ClassLevel.id.in_(level_ids)))).all()
+        )
+    program_names: dict[uuid.UUID, str] = {}
+    if program_ids:
+        program_names = dict(
+            (await db.execute(select(Program.id, Program.name).where(Program.id.in_(program_ids)))).all()
+        )
+    coach_names: dict[uuid.UUID, str] = {}
+    if coach_ids:
+        coach_profiles = (
+            await db.execute(select(CoachProfile).where(CoachProfile.id.in_(coach_ids)))
+        ).scalars().all()
+        coach_names = {c.id: c.user.name for c in coach_profiles}
+
+    def _label(kind: str, raw: str | None) -> str | None:
+        if raw is None:
+            return None
+        if kind == "status":
+            return _STATUS_LABELS.get(raw, raw)
+        uid = _as_uuid(raw)
+        if uid is None:
+            return raw
+        names = {"level": level_names, "program": program_names, "coach": coach_names}.get(kind, {})
+        return names.get(uid, raw)
+
     return [
         {
             "id": e.id, "kind": e.kind, "from_value": e.from_value, "to_value": e.to_value,
+            "from_label": _label(e.kind, e.from_value), "to_label": _label(e.kind, e.to_value),
             "reason": e.reason, "by_user_name": e.by_user.name if e.by_user else None, "at": e.at,
         }
         for e in rows
