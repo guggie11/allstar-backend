@@ -43,7 +43,11 @@ from app.schemas.family import (
     InvitationCreateIn,
     InvitationCreateOut,
     InvitationLookupOut,
+    MeasurementIn,
+    MeasurementsPageOut,
+    MeasurementUpdateIn,
     PhotoOut,
+    PointOut,
     RaceFileOut,
     RaceOut,
     RaceResultIn,
@@ -412,6 +416,58 @@ async def race_file(
     file_row, path = await service.get_race_file(db, user, athlete_id, race_id, file_id)
     ext = "jpg" if file_row.has_thumb else file_row.ext
     return _serve_file(path, file_row.content_type, f"lampiran-lomba.{ext}")
+
+
+# ── Komposisi tubuh (desain v6, papan 3.5) ──────────────────────────────────
+
+def _measurement_audit(db, request, user, action, entity_id, new_value):
+    """Audit a measurement write: field names / has_* flags only — never the
+
+    recorded numbers or 'diukur oleh' free text (contract §API).
+    """
+    return _audit(db, request, user, action, entity_id, new_value)
+
+
+@router.get("/athletes/{athlete_id}/measurements", response_model=SuccessResponse[MeasurementsPageOut])
+async def list_measurements(athlete_id: uuid.UUID, user: User = Depends(_me), db: AsyncSession = Depends(get_db)):
+    return SuccessResponse(data=await service.get_measurements(db, user, athlete_id), message="OK")
+
+
+@router.post("/athletes/{athlete_id}/measurements", response_model=SuccessResponse[PointOut], status_code=201)
+async def add_measurement(
+    athlete_id: uuid.UUID, body: MeasurementIn, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    point = await service.add_measurement(db, user, athlete_id, body)
+    await _measurement_audit(
+        db, request, user, "add_measurement", point.id,
+        {
+            "has_height": body.height_cm is not None, "has_fat": body.fat_pct is not None,
+            "has_muscle": body.muscle_kg is not None, "has_skeletal": body.skeletal_kg is not None,
+            "has_measured_by": body.measured_by is not None,
+        },
+    )
+    return SuccessResponse(data=point, message="Pengukuran disimpan")
+
+
+@router.patch("/athletes/{athlete_id}/measurements/{measurement_id}", response_model=SuccessResponse[PointOut])
+async def update_measurement(
+    athlete_id: uuid.UUID, measurement_id: uuid.UUID, body: MeasurementUpdateIn, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    point, changed = await service.update_measurement(db, user, athlete_id, measurement_id, body)
+    await _measurement_audit(db, request, user, "update_measurement", point.id, {"fields": changed})
+    return SuccessResponse(data=point, message="Pengukuran diperbarui")
+
+
+@router.delete("/athletes/{athlete_id}/measurements/{measurement_id}", response_model=SuccessResponse[None])
+async def delete_measurement(
+    athlete_id: uuid.UUID, measurement_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    await service.delete_measurement(db, user, athlete_id, measurement_id)
+    await _measurement_audit(db, request, user, "delete_measurement", measurement_id, {})
+    return SuccessResponse(data=None, message="Pengukuran dihapus")
 
 
 # ── Keluarga & akses, Tahap 2: anggota & undangan (papan 3.8/3.8b) ──────────

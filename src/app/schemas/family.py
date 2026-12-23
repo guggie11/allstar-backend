@@ -502,3 +502,86 @@ class RacesPageOut(BaseModel):
     pb_chart: list[PbChartPointOut]
     years: list[int]
     races: list[RaceOut]
+
+
+# ── Komposisi tubuh (desain v6, papan 3.5) ──────────────────────────────────
+# Same reasoning as RaceResultIn: fields arrive loose (plain str/float, not
+# typed date/Decimal) so every validation failure can carry the contract's
+# own error code (MEASUREMENT_DATE_INVALID, WEIGHT_OUT_OF_RANGE, ...) in the
+# house AppException JSON shape instead of FastAPI's generic pydantic 422.
+
+class MeasurementIn(BaseModel):
+    date: str | None = None
+    weight_kg: float | None = None
+    height_cm: float | None = None
+    fat_pct: float | None = None
+    muscle_kg: float | None = None
+    skeletal_kg: float | None = None
+    measured_by: str | None = None
+
+    @field_validator("measured_by", mode="before")
+    @classmethod
+    def _trim(cls, v: str | None) -> str | None:
+        return _clean(v)
+
+
+class MeasurementUpdateIn(BaseModel):
+    """PATCH .../measurements/{id}: partial — a field absent from the JSON
+
+    body leaves that column untouched; a field present with value `null`
+    clears it (contract §API). `model_fields_set` (not plain `is None`) is
+    what tells those two cases apart — see service.update_measurement.
+    """
+
+    date: str | None = None
+    weight_kg: float | None = None
+    height_cm: float | None = None
+    fat_pct: float | None = None
+    muscle_kg: float | None = None
+    skeletal_kg: float | None = None
+    measured_by: str | None = None
+
+    @field_validator("measured_by", mode="before")
+    @classmethod
+    def _trim(cls, v: str | None) -> str | None:
+        return _clean(v)
+
+
+class DeltasOut(BaseModel):
+    weight: str | None
+    bmi: str | None
+    fat_pct: str | None
+    fat_kg: str | None
+    muscle: str | None
+    skeletal: str | None
+
+
+class PointOut(BaseModel):
+    id: uuid.UUID
+    date: date
+    height_cm: float | None
+    height_used_cm: float | None
+    height_carried: bool
+    weight_kg: float
+    bmi: float | None
+    fat_pct: float | None
+    fat_kg: float | None
+    muscle_kg: float | None
+    skeletal_kg: float | None
+    measured_by: str | None
+
+
+class CardsOut(BaseModel):
+    date: date
+    measured_by: str | None
+    height_cm: float | None
+    height_last_cm: float | None
+    height_last_date: date | None
+    deltas: DeltasOut
+    coach_note: str | None
+
+
+class MeasurementsPageOut(BaseModel):
+    latest: CardsOut | None
+    series: list[PointOut]
+    history: list[PointOut]
