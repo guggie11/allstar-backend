@@ -301,7 +301,7 @@ def parent_report_out(a: Athlete, venues: dict[uuid.UUID, str] | None = None) ->
     if a.report_published_at is None:
         return None
     venues = venues or {}
-    if a.decision == "terima" or (a.status == "accepted"):
+    if a.decision == "terima" or (a.status in ("active", "cuti", "nonaktif")):
         scores = _score_dicts(a.assessment) if a.assessment else []
         return ParentReportOut(
             result="diterima", level=a.level.name if a.level else None,
@@ -543,7 +543,7 @@ _STAGE_RANK = {"baru": 0, "jadwal": 1, "asesmen": 2, "keputusan": 3, "selesai": 
 
 def stage_of(a: Athlete) -> str:
     """Derived, never stored (contract §Tahap, extended for Tahap B)."""
-    if a.status in ("declined", "accepted"):
+    if a.status in ("declined", "active", "cuti", "nonaktif"):
         return "selesai"
     if a.status != "trial":
         return "baru"  # pending, including right after a "tidak hadir"
@@ -558,7 +558,7 @@ def stage_of(a: Athlete) -> str:
 
 def is_report_published(a: Athlete) -> bool:
     """Tahap B §Stage: Tahap-A reject counts as published — unchanged behaviour."""
-    return a.report_published_at is not None or a.status in ("declined", "accepted")
+    return a.report_published_at is not None or a.status in ("declined", "active", "cuti", "nonaktif")
 
 
 def _wib_date(value: datetime) -> date:
@@ -1500,7 +1500,9 @@ async def publish_report(db: AsyncSession, athlete_id: uuid.UUID) -> Athlete:
         raise AppException("REGISTRATION_STAGE_INVALID", "Keputusan belum disimpan.", 409)
     athlete.report_published_at = _now()
     if athlete.decision == "terima":
-        athlete.status = "accepted"
+        # Kelas + Anggota Tahap 1 (contract decision 1): a member is active
+        # the moment Tahap B accepts them — no separate "accepted" status.
+        athlete.status = "active"
         athlete.level_id = athlete.decision_level_id
     else:
         athlete.status = "declined"

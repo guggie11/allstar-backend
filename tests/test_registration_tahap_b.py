@@ -646,7 +646,7 @@ async def test_publish_sets_status_level_and_is_idempotent(async_client, test_db
     res = await async_client.post(f"{API}/{athlete.id}/report", headers=headers)
     assert res.status_code == 200, res.text
     data = res.json()["data"]
-    assert data["status"] == "accepted"
+    assert data["status"] == "active"
     assert data["placement"]["report_published_at"] is not None
 
     await test_db.refresh(athlete)

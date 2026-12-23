@@ -165,7 +165,7 @@ def test_stage_is_derived_never_stored():
     # saved but not yet published keeps status "trial" and is also "selesai".
     assert service.stage_of(_ns("trial", True, assessment=object())) == "keputusan"
     assert service.stage_of(_ns("trial", True, decision="terima", assessment=object())) == "selesai"
-    assert service.stage_of(_ns("accepted", True, decision="terima", assessment=object())) == "selesai"
+    assert service.stage_of(_ns("active", True, decision="terima", assessment=object())) == "selesai"
 
 
 def test_waiting_days_counts_wib_calendar_days_and_zero_once_selesai():
