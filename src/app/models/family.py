@@ -325,3 +325,63 @@ class AthleteRaceResult(Base, TimestampMixin):
     rank: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     field_size: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     medal: Mapped[str | None] = mapped_column(String(10), nullable=True)
+
+
+class AthleteMeasurement(Base, TimestampMixin):
+    """One body-composition measurement (Komposisi tubuh, papan 3.5).
+
+    Owner decision 1: both parents (via `family_root_id`) record these
+    themselves; one row per (athlete, measured_on) date (contract §Owner
+    decisions 5). Every numeric field is stored as an integer tenths value —
+    never a float (contract §Pitfalls) — so repeated edits/deltas never
+    drift: `height_mm` = cm×10 (numerically millimeters), `weight_hg` = kg×10
+    (hg = hectogram = 0.1 kg), `fat_pct_x10` = %×10, `muscle_hg` /
+    `skeletal_hg` = kg×10. `fat_kg` and `bmi` are derived in the service,
+    never stored (contract §Owner decisions 2).
+
+    The CHECKs mirror contract §Owner decisions 6 exactly (height 50–220 cm,
+    weight 5–150 kg, fat 2–60 %, 0 < muscle < weight, 0 < skeletal < weight
+    and skeletal ≤ muscle when muscle is given) — the service validates the
+    same ranges first for a house AppException error code; these are the
+    database-level backstop.
+    """
+
+    __tablename__ = "athlete_measurements"
+    __table_args__ = (
+        UniqueConstraint("athlete_id", "measured_on", name="uq_athlete_measurements_date"),
+        CheckConstraint(
+            "height_mm IS NULL OR (height_mm >= 500 AND height_mm <= 2200)",
+            name="ck_athlete_measurements_height",
+        ),
+        CheckConstraint("weight_hg >= 50 AND weight_hg <= 1500", name="ck_athlete_measurements_weight"),
+        CheckConstraint(
+            "fat_pct_x10 IS NULL OR (fat_pct_x10 >= 20 AND fat_pct_x10 <= 600)",
+            name="ck_athlete_measurements_fat",
+        ),
+        CheckConstraint(
+            "muscle_hg IS NULL OR (muscle_hg > 0 AND muscle_hg < weight_hg)",
+            name="ck_athlete_measurements_muscle",
+        ),
+        CheckConstraint(
+            "skeletal_hg IS NULL OR (skeletal_hg > 0 AND skeletal_hg < weight_hg "
+            "AND (muscle_hg IS NULL OR skeletal_hg <= muscle_hg))",
+            name="ck_athlete_measurements_skeletal",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    athlete_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("athletes.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    measured_on: Mapped[date] = mapped_column(Date, nullable=False)
+    height_mm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    weight_hg: Mapped[int] = mapped_column(Integer, nullable=False)
+    fat_pct_x10: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    muscle_hg: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    skeletal_hg: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    measured_by: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    #: Owner decision 3: hidden in the UI while empty; no write path yet.
+    coach_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
