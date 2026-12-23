@@ -260,6 +260,62 @@ async def test_nonaktif_requires_reason_and_history_shown(async_client, test_db,
     assert detail["history"][0]["reason"] == "Pindah kota"
 
 
+@pytest.mark.asyncio
+async def test_reactivate_into_a_full_level_is_blocked(async_client, test_db, actor):
+    """Owner decision: cuti frees the seat (member_count excludes it); the
+    seat can fill up while they're away, so reactivating back into their
+    own (now full) level must be blocked just like move()."""
+    headers, _ = await actor()
+    program = await _program(test_db)
+    full_level = await _level(test_db, capacity=1)
+    m = await _member(test_db, level=full_level, program=program, status="active")
+
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "cuti", "reason": "Cedera"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+
+    # Someone else takes the now-free seat while m is on cuti.
+    await _member(test_db, level=full_level, program=program, status="active")
+
+    res = await async_client.post(f"{API}/{m.id}/status", json={"status": "active"}, headers=headers)
+    assert res.status_code == 409, res.text
+    assert res.json()["error"]["code"] == "LEVEL_FULL"
+    assert "Pindahkan ke level lain dulu" in res.json()["error"]["message"]
+
+    await test_db.refresh(m)
+    assert m.status == "cuti"  # the failed reactivation must not have changed anything
+
+
+@pytest.mark.asyncio
+async def test_move_a_cuti_child_then_reactivate_into_the_new_level(async_client, test_db, actor):
+    """Admin's way out of test_reactivate_into_a_full_level_is_blocked:
+    move the cuti/nonaktif child to a level with room, then reactivate."""
+    headers, _ = await actor()
+    program = await _program(test_db)
+    full_level = await _level(test_db, capacity=1)
+    open_level = await _level(test_db)
+    m = await _member(test_db, level=full_level, program=program, status="active")
+
+    res = await async_client.post(
+        f"{API}/{m.id}/status", json={"status": "cuti", "reason": "Cedera"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    await _member(test_db, level=full_level, program=program, status="active")  # fills the seat
+
+    # Moving is allowed even while on cuti.
+    res = await async_client.patch(
+        f"{API}/{m.id}/move", json={"level_id": str(open_level.id), "reason": "pindah saat cuti"}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["level"]["id"] == str(open_level.id)
+
+    res = await async_client.post(f"{API}/{m.id}/status", json={"status": "active"}, headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["status"] == "active"
+    assert res.json()["data"]["level"]["id"] == str(open_level.id)
+
+
 # ── Level move: capacity + coach-in-level ────────────────────────────────────
 
 

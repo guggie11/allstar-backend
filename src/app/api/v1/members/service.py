@@ -556,6 +556,21 @@ async def change_status(
     if payload.status in REASON_REQUIRED_STATUSES and not (payload.reason and payload.reason.strip()):
         raise _error("VALIDATION_ERROR", "Alasan wajib diisi untuk cuti atau nonaktif.", 422)
 
+    if payload.status == "active" and athlete.level_id is not None:
+        # Owner decision: cuti/nonaktif frees the seat (member_count already
+        # excludes them); reactivating puts them back in it, so it needs
+        # the same capacity check and lock as move() (athlete already
+        # locked above, level locked next — same order everywhere).
+        level = await _lock_level(db, athlete.level_id)
+        if level is not None and level.capacity is not None:
+            occupied = await _member_count(db, level.id, athlete.id)
+            if occupied >= level.capacity:
+                raise _error(
+                    "LEVEL_FULL",
+                    f"Level {level.name} sudah penuh. Pindahkan ke level lain dulu.",
+                    409,
+                )
+
     before = athlete.status
     _record_event(db, athlete.id, "status", before, payload.status, payload.reason, actor_id)
     athlete.status = payload.status
