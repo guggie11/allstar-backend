@@ -9,6 +9,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.v1.training.coaches import lock_public_coaches
 from app.core.exceptions import AppException
 from app.models.coach import CoachProfile
 from app.models.rbac import Role, UserRole
@@ -178,16 +179,18 @@ async def delete_user(db: AsyncSession, user_id: uuid.UUID) -> dict:
     ).scalar_one_or_none()
     if coach is not None:
         coach_hidden = coach.is_public
+        if coach_hidden:
+            # Lock the whole public set (including this row) in the same
+            # `FOR UPDATE ORDER BY id` as set_public_order/update_coach,
+            # before anything is written, so a concurrent reorder serializes
+            # against this delete instead of racing it.
+            locked = await lock_public_coaches(db)
         coach.is_public = False
         coach.public_order = 0
         if coach_hidden:
-            remaining = (
-                await db.execute(
-                    select(CoachProfile)
-                    .where(CoachProfile.is_public.is_(True), CoachProfile.id != coach.id)
-                    .order_by(CoachProfile.public_order)
-                )
-            ).scalars().all()
+            remaining = sorted(
+                (r for r in locked if r.id != coach.id), key=lambda r: r.public_order
+            )
             for order, row in enumerate(remaining, start=1):
                 row.public_order = order
 

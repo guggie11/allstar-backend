@@ -96,6 +96,30 @@ async def _get(db: AsyncSession, coach_id: uuid.UUID) -> CoachProfile:
     return row
 
 
+async def lock_public_coaches(db: AsyncSession) -> list[CoachProfile]:
+    """Lock every publicly-shown coach row before computing public_order.
+
+    Three call sites touch the public set and its ordering: set_public_order,
+    update_coach (turning a coach public), and delete_user's cleanup. All of
+    them lock this same `WHERE is_public FOR UPDATE ORDER BY id` first and
+    write second, so two of them running at once serialize through identical
+    row locks taken in identical (id) order instead of deadlocking or
+    computing public_order from a set the other is about to change.
+    """
+    return (
+        (
+            await db.execute(
+                select(CoachProfile)
+                .where(CoachProfile.is_public.is_(True))
+                .order_by(CoachProfile.id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
 async def read(db: AsyncSession, coach_id: uuid.UUID) -> dict:
     db.expire_all()  # pick up level and role changes made in this request
     row = await _get(db, coach_id)
@@ -260,8 +284,8 @@ async def update_coach(db: AsyncSession, coach_id: uuid.UUID, payload, actor_id:
         if not payload.is_public:
             row.public_order = 0
         elif row.public_order == 0:  # newly shown: goes to the end
-            top = (await db.execute(select(CoachProfile.public_order).order_by(
-                CoachProfile.public_order.desc()).limit(1))).scalar() or 0
+            locked = await lock_public_coaches(db)
+            top = max((r.public_order for r in locked), default=0)
             row.public_order = top + 1
     if payload.discipline_ids is not None:
         row.disciplines = await _refs(db, TrainingDiscipline, payload.discipline_ids, "disiplin")
@@ -324,10 +348,8 @@ async def delete_certification(db: AsyncSession, coach_id: uuid.UUID, cert_id: u
 
 async def set_public_order(db: AsyncSession, coach_ids: list[uuid.UUID]) -> None:
     """Number the public coaches 1..n in the order given, in one transaction."""
-    public = {
-        r.id: r
-        for r in (await db.execute(select(CoachProfile).where(CoachProfile.is_public.is_(True)))).scalars()
-    }
+    locked = await lock_public_coaches(db)
+    public = {r.id: r for r in locked}
     if len(set(coach_ids)) != len(coach_ids) or set(coach_ids) != set(public):
         raise _error("VALIDATION_ERROR", "Urutan harus memuat setiap coach yang tampil, sekali", 422)
     deleted = [r for r in public.values() if r.user.deleted_at is not None]
