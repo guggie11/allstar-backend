@@ -70,13 +70,22 @@ _FORMAT_ERROR_TYPES = {
 }
 
 
+# pydantic error types whose "msg" is "<Prefix>, <the raiser's own message>" —
+# strip the prefix and keep the message as-is (it is already Indonesian: it
+# came straight from our own @field_validator / @model_validator code).
+_PREFIXED_MESSAGE_TYPES = {
+    "value_error": "Value error, ",
+    "assertion_error": "Assertion failed, ",
+}
+
+
 def _translate_pydantic_error(err: dict) -> str:
     etype = err.get("type", "")
     ctx = err.get("ctx") or {}
 
-    if etype == "value_error":
+    prefix = _PREFIXED_MESSAGE_TYPES.get(etype)
+    if prefix is not None:
         msg = err.get("msg", "")
-        prefix = "Value error, "
         return msg[len(prefix):] if msg.startswith(prefix) else (msg or "Data tidak valid.")
 
     builder = _TYPE_TO_MESSAGE.get(etype)
@@ -92,8 +101,14 @@ def _translate_pydantic_error(err: dict) -> str:
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     details = []
     for err in exc.errors():
-        loc = [str(part) for part in err.get("loc", ()) if part != "body"]
-        details.append({"field": ".".join(loc), "message": _translate_pydantic_error(err)})
+        if err.get("type") == "json_invalid":
+            # loc is ("body", <char offset>) — a character index is useless
+            # to the FE/caller, so we report the field as "body" instead.
+            field = "body"
+        else:
+            loc = [str(part) for part in err.get("loc", ()) if part != "body"]
+            field = ".".join(loc)
+        details.append({"field": field, "message": _translate_pydantic_error(err)})
 
     message = details[0]["message"] if details else "Data tidak valid."
     return _error_envelope(request, "VALIDATION_ERROR", message, details, 422)

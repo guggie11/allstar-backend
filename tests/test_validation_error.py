@@ -38,6 +38,40 @@ async def test_custom_validator_message_without_value_error_prefix(async_client)
 
 
 @pytest.mark.asyncio
+async def test_bare_assert_validator_message_without_assertion_failed_prefix():
+    """`assertion_error` (bare `assert` inside a validator) strips pydantic's
+    "Assertion failed, " prefix the same way `value_error` strips its own.
+    The model lives in tests/_assertion_probe_model.py (not test_*.py) so
+    pytest's assertion-rewrite hook doesn't instrument its bare `assert` —
+    rewritten asserts add "where ..." introspection text pydantic doesn't
+    produce, which would make this test lie about the real prefix."""
+    from fastapi import FastAPI
+    from fastapi.exceptions import RequestValidationError
+    from httpx import ASGITransport, AsyncClient
+
+    from app.core.exceptions import validation_exception_handler
+    from tests._assertion_probe_model import AssertionProbeBody
+
+    probe = FastAPI()
+    probe.add_exception_handler(RequestValidationError, validation_exception_handler)
+
+    @probe.post("/probe")
+    async def _endpoint(body: AssertionProbeBody):
+        return {"ok": True}
+
+    async with AsyncClient(transport=ASGITransport(app=probe), base_url="http://test") as client:
+        res = await client.post("/probe", json={"kode": "abc"})
+
+    assert res.status_code == 422, res.text
+    body = res.json()
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert body["error"]["message"] == "Kode harus huruf besar"
+    assert body["error"]["details"] == [
+        {"field": "kode", "message": "Kode harus huruf besar"}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_malformed_uuid_path_param_translates_to_format_invalid(
     async_client, create_test_user, create_role, assign_role, auth_headers
 ):
@@ -55,8 +89,30 @@ async def test_malformed_uuid_path_param_translates_to_format_invalid(
     body = res.json()
     assert body["error"]["code"] == "VALIDATION_ERROR"
     assert body["error"]["message"] == "Format tidak valid."
-    assert body["error"]["details"][0]["message"] == "Format tidak valid."
-    assert "row_id" in body["error"]["details"][0]["field"]
+    # loc is ("path", "row_id") -> "body" never appears, so the dotted path
+    # keeps its "path." segment.
+    assert body["error"]["details"] == [
+        {"field": "path.row_id", "message": "Format tidak valid."}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_malformed_json_body_reports_field_body_not_char_index(async_client):
+    """Invalid JSON syntax gives pydantic a loc of ("body", <char offset>);
+    a raw character index is meaningless to a caller, so we report "body"
+    instead (documented here, not the offset)."""
+    res = await async_client.post(
+        "/api/v1/auth/register",
+        content=b"{bad json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert res.status_code == 422, res.text
+    body = res.json()
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert body["error"]["message"] == "Format tidak valid."
+    assert body["error"]["details"] == [
+        {"field": "body", "message": "Format tidak valid."}
+    ]
 
 
 @pytest.mark.asyncio
