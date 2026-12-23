@@ -839,6 +839,24 @@ def _invitation_not_found() -> AppException:
     return AppException("INVITATION_NOT_FOUND", "Undangan tidak ditemukan", 404)
 
 
+# Registrant/basic roles (seed.py SEED_ROLES): self-service registration and
+# generic SSO legitimately create accounts with one of these — or no role at
+# all — and no RegistrantProfile yet (contract D3 fix: lacking a profile is
+# NOT by itself a staff signal). Anything else (super-admin, head-coach,
+# coach, ...) is staff.
+_REGISTRANT_ROLE_SLUGS = {"user", "parent", "athlete"}
+
+
+async def _is_staff_account(db: AsyncSession, user_id: uuid.UUID) -> bool:
+    """True if the account holds any role outside the registrant/basic set."""
+    slugs = (
+        await db.execute(
+            select(Role.slug).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user_id)
+        )
+    ).scalars().all()
+    return any(slug not in _REGISTRANT_ROLE_SLUGS for slug in slugs)
+
+
 async def _linked_profiles(db: AsyncSession, root: uuid.UUID) -> list[RegistrantProfile]:
     return list(
         (
@@ -934,14 +952,13 @@ async def create_invitation(db: AsyncSession, user: User, email: str) -> tuple[F
 
     target = (await db.execute(select(User).where(func.lower(User.email) == email))).scalar_one_or_none()
     if target is not None:
-        target_profile = await db.get(RegistrantProfile, target.id)
-        if target_profile is None:
-            # No registrant profile at all: a staff/coach/admin account.
+        if await _is_staff_account(db, target.id):
             raise AppException("EMAIL_IS_STAFF", _GENERIC_EMAIL_CONFLICT, 409)
+        target_profile = await db.get(RegistrantProfile, target.id)
         has_children = (
             await db.execute(select(Athlete.id).where(Athlete.account_id == target.id))
         ).first() is not None
-        if target_profile.family_owner_id is not None or has_children:
+        if (target_profile is not None and target_profile.family_owner_id is not None) or has_children:
             raise AppException("EMAIL_TAKEN_OTHER_FAMILY", _GENERIC_EMAIL_CONFLICT, 409)
 
     relation = _OPPOSITE_RELATION[caller_profile.relation]
@@ -1084,23 +1101,30 @@ async def accept_login(db: AsyncSession, token: str, email: str, password: str) 
     if user is None or user.password_hash is None or not verify_password(password, user.password_hash):
         raise AppException("AUTH_INVALID_CREDENTIALS", "Email atau password salah", 401)
 
+    if await _is_staff_account(db, user.id):
+        # Defense in depth / role changed after the invitation was issued —
+        # same rule/code as create_invitation's EMAIL_IS_STAFF (by role, not
+        # by "no RegistrantProfile": that also matches legitimate bare
+        # self-registered or SSO accounts).
+        raise AppException("EMAIL_IS_STAFF", _GENERIC_EMAIL_CONFLICT, 409)
+
     profile = await db.get(RegistrantProfile, user.id)
     if profile is None:
-        # No registrant profile at all: a staff/coach/admin account — same
-        # rule/code as create_invitation's EMAIL_IS_STAFF, defense in depth
-        # for a role that changed after the invitation was already issued.
-        raise AppException("EMAIL_IS_STAFF", _GENERIC_EMAIL_CONFLICT, 409)
-    has_children = (
-        await db.execute(select(Athlete.id).where(Athlete.account_id == user.id))
-    ).first() is not None
-    if has_children or profile.family_owner_id is not None:
-        raise AppException(
-            "FAMILY_LINK_NOT_ALLOWED",
-            "Akun ini sudah mendaftarkan anak sendiri atau tertaut ke keluarga lain. Hubungi admin.",
-            409,
-        )
-    profile.relation = inv.relation
-    profile.family_owner_id = inv.owner_id
+        db.add(RegistrantProfile(
+            user_id=user.id, kind="parent", phone="", relation=inv.relation, family_owner_id=inv.owner_id,
+        ))
+    else:
+        has_children = (
+            await db.execute(select(Athlete.id).where(Athlete.account_id == user.id))
+        ).first() is not None
+        if has_children or profile.family_owner_id is not None:
+            raise AppException(
+                "FAMILY_LINK_NOT_ALLOWED",
+                "Akun ini sudah mendaftarkan anak sendiri atau tertaut ke keluarga lain. Hubungi admin.",
+                409,
+            )
+        profile.relation = inv.relation
+        profile.family_owner_id = inv.owner_id
 
     inv.status = "accepted"
     inv.accepted_user_id = user.id
