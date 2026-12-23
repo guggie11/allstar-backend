@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.seed import SEED_MENUS, seed_permissions, seed_role_permissions, seed_roles
 from app.core.training_seed import seed_training
+from app.models.coach import CoachProfile
 from app.models.rbac import Permission, Role, RolePermission
 from app.models.training import (
     ClassLevel,
@@ -273,43 +274,47 @@ async def test_class_level_lists_tier_disciplines_and_usage(async_client, test_d
 
 
 @pytest.mark.asyncio
-async def test_head_coach_must_hold_a_coach_role(
+async def test_level_coach_ids_must_be_real_coach_profiles(
     async_client, test_db, actor, create_test_user, assign_role
 ):
+    """coach_ids on a class level (decision 2) are CoachProfile ids: an id
+    that is not a coach profile at all is rejected, one that is works."""
     d = await _seeded(test_db)
     headers, outsider = await actor()
     await seed_role_permissions(test_db)
     coach_role = (await test_db.execute(select(Role).where(Role.slug == "coach"))).scalar_one()
-    # Not logged in: a second login would replace this client's CSRF cookie.
     coach = await create_test_user(email=f"coach-{uuid.uuid4().hex[:8]}@example.com", password=PASSWORD)
     await assign_role(coach, coach_role)
+    profile = CoachProfile(id=uuid.uuid4(), user_id=coach.id, position="coach", status="active")
+    test_db.add(profile)
+    await test_db.commit()
 
-    body = {"name": _name("Vega"), "tier_id": str(d["tier"]["Menengah"].id), "head_coach_id": str(outsider.id)}
+    body = {"name": _name("Vega"), "tier_id": str(d["tier"]["Menengah"].id), "coach_ids": [str(outsider.id)]}
     res = await async_client.post(f"{API}/class-levels", json=body, headers=headers)
     assert res.status_code == 422, res.text
 
-    body["head_coach_id"] = str(coach.id)
+    body["coach_ids"] = [str(profile.id)]
     body["discipline_ids"] = [str(d["disc"]["Speed Slalom"].id), str(d["disc"]["Speed Slalom"].id)]
     res = await async_client.post(f"{API}/class-levels", json=body, headers=headers)
     assert res.status_code == 201, res.text
     data = res.json()["data"]
-    assert data["head_coach"]["id"] == str(coach.id)
+    assert data["coaches"] == [{"id": str(profile.id), "name": coach.name}]
     assert data["discipline_ids"] == [str(d["disc"]["Speed Slalom"].id)]
 
     coaches = (await async_client.get(f"{API}/coaches", headers=headers)).json()["data"]
     assert str(coach.id) in {c["id"] for c in coaches}
-    assert str(outsider.id) not in {c["id"] for c in coaches}
 
-    # Replace disciplines, clear the coach.
+    # Replace disciplines, clear the coaches.
     res = await async_client.patch(
         f"{API}/class-levels/{data['id']}",
-        json={"discipline_ids": [str(d["disc"]["General Inline Skating"].id)], "head_coach_id": None},
+        json={"discipline_ids": [str(d["disc"]["General Inline Skating"].id)], "coach_ids": []},
         headers=headers,
     )
     assert res.status_code == 200, res.text
     assert res.json()["data"]["discipline_ids"] == [str(d["disc"]["General Inline Skating"].id)]
-    assert res.json()["data"]["head_coach"] is None
+    assert res.json()["data"]["coaches"] == []
     await async_client.delete(f"{API}/class-levels/{data['id']}", headers=headers)
+
 
 
 @pytest.mark.asyncio

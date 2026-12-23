@@ -5,8 +5,9 @@ and the role (Pelatih or Head Coach); the profile carries what the club
 shows and plans with: position, specialisation, disciplines, programs,
 certificates and whether the coach appears on the public site.
 
-Which class levels a coach leads is not stored here: it is
-class_levels.head_coach_id, so a level always has at most one lead coach.
+Which class levels a coach has is not stored here: it is the
+class_level_coaches join table (contract decision 2, kelas-anggota.md), so a
+level can have more than one coach.
 """
 import uuid
 from datetime import date
@@ -36,8 +37,10 @@ class CoachProfile(Base, TimestampMixin):
     __tablename__ = "coach_profiles"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    # CASCADE: removing the account removes the profile, never the classes
-    # (class_levels.head_coach_id is SET NULL).
+    # CASCADE: removing the account removes the profile; its class_level_coaches
+    # rows cascade with it too (a profile can't be deleted while it still
+    # holds a level — see training/coaches.py's delete guard — so this only
+    # ever fires once that guard has already allowed the deletion).
     user_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -82,7 +85,8 @@ class CoachProfile(Base, TimestampMixin):
         lazy="selectin",
         order_by="CoachCertification.valid_until",
     )
-    #: Levels an assistant stands in on, without taking the lead (class_levels.head_coach_id).
+    #: Levels an assistant stands in on, without taking a lead spot (the
+    #: class_level_coaches rows that make them a coach of that level).
     assisted_levels = relationship(
         "ClassLevel",
         secondary="coach_assisted_levels",
@@ -138,8 +142,8 @@ class CoachCertification(Base, TimestampMixin):
 class CoachAssistedLevel(Base):
     """Levels an assistant coach is noted as helping with (design v6).
 
-    Does not take the level's lead: that stays class_levels.head_coach_id,
-    one lead coach per level.
+    Separate from being one of the level's coaches (class_level_coaches):
+    this is purely an informational "mendampingi" note, not a coach slot.
     """
 
     __tablename__ = "coach_assisted_levels"

@@ -12,6 +12,7 @@ foreign keys are RESTRICT, so the database refuses the delete.
 """
 import uuid
 from datetime import time
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
@@ -28,6 +29,9 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin
+
+if TYPE_CHECKING:
+    from app.models.coach import CoachProfile
 
 PROGRAM_KINDS = ("regular", "private", "seasonal", "event")
 
@@ -107,10 +111,10 @@ class ClassLevel(_Reference, Base, TimestampMixin):
         index=True,
     )
     capacity: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # SET NULL: removing a user must not take their classes with them.
-    head_coach_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
-    )
+    #: Short name shown instead of/alongside the full name (design v6), e.g. "Elite 4".
+    alias: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    #: Sessions the class trains per month (design v6); null = not set.
+    sessions_per_month: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     # What an athlete needs to move up from this class (design v3, board 09).
     # The top class ignores them: there is nowhere to move up to.
     promo_attendance_pct: Mapped[int] = mapped_column(
@@ -129,7 +133,44 @@ class ClassLevel(_Reference, Base, TimestampMixin):
     disciplines: Mapped[list["TrainingDiscipline"]] = relationship(
         secondary="class_level_disciplines", lazy="selectin", order_by="TrainingDiscipline.order_index"
     )
-    head_coach = relationship("User", lazy="selectin")
+    #: Rows of class_level_coaches, in the order they were given (position).
+    #: Written explicitly by the service layer (each row needs a position,
+    #: which a plain `secondary=` relationship cannot assign) — read through
+    #: the `coaches` property below. Replaces the old single head_coach_id:
+    #: a level may now have more than one coach (contract decision 2).
+    level_coaches: Mapped[list["ClassLevelCoach"]] = relationship(
+        lazy="selectin", order_by="ClassLevelCoach.position", viewonly=True,
+    )
+
+    @property
+    def coaches(self) -> list["CoachProfile"]:
+        return [lc.coach_profile for lc in self.level_coaches]
+
+
+class ClassLevelCoach(Base):
+    """Which coaches a class level has (contract decision 2, replaces the
+    single class_levels.head_coach_id with a list).
+
+    `position` is 1 for the coach that used to be the sole head coach
+    (preserved by the migration) and increases for coaches added after; it
+    is only an order, not a distinct role — Tahap 1 does not rank coaches
+    on a level beyond "who was given it first".
+    """
+
+    __tablename__ = "class_level_coaches"
+
+    class_level_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("class_levels.id", ondelete="CASCADE"), primary_key=True
+    )
+    # CASCADE: a coach profile cannot be deleted while it leads a level (the
+    # guard in training/coaches.py checks this first), so this only ever
+    # fires once that guard has already allowed the deletion.
+    coach_profile_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("coach_profiles.id", ondelete="CASCADE"), primary_key=True, index=True,
+    )
+    position: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+
+    coach_profile = relationship("CoachProfile", lazy="selectin")
 
 
 class Program(_Reference, Base, TimestampMixin):
