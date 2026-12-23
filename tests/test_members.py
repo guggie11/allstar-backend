@@ -371,6 +371,71 @@ async def test_filters_and_search(async_client, test_db, actor):
     assert data["total"] == 1 and data["items"][0]["name"] == unique
 
 
+# ── N+1 regression (issue 2) ─────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_list_members_does_not_n_plus_1_on_parent_lookup(test_db, actor):
+    """list_members must batch the parent name/phone lookup: the SQL
+    statement count for a page must not grow with the number of items."""
+    from sqlalchemy import event
+
+    from app.api.v1.members import service as members_service
+    from tests.conftest import test_engine
+
+    headers, _ = await actor()
+    level, program = await _level(test_db), await _program(test_db)
+    for _ in range(20):
+        await _member(test_db, level=level, program=program, status="active")
+
+    counts = {}
+    for n in (5, 20):
+        statements = []
+
+        def _count(conn, cursor, statement, parameters, context, executemany, _acc=statements):
+            _acc.append(statement)
+
+        event.listen(test_engine.sync_engine, "before_cursor_execute", _count)
+        try:
+            await members_service.list_members(
+                test_db, status="active", level_id=level.id, program_id=None, coach_id=None,
+                search=None, issue=None, sort="name", page=1, page_size=n,
+            )
+        finally:
+            event.remove(test_engine.sync_engine, "before_cursor_execute", _count)
+        counts[n] = len(statements)
+
+    assert counts[5] == counts[20], f"query count grew with page size: {counts}"
+
+
+# ── "Perlu tindakan" server-side filter (issue 5) ────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_issue_filter_matches_summary_issue_counts(async_client, test_db, actor):
+    headers, _ = await actor()
+    level, program = await _level(test_db, capacity=1), await _program(test_db)
+    other_level = await _level(test_db)
+    no_level_member = await _member(test_db, level=None, program=program, status="active")
+    await _member(test_db, level=level, program=program, status="active")
+    cuti_member = await _member(test_db, level=other_level, program=program, status="cuti")
+
+    res = await async_client.get(f"{API}?issue=no_level", headers=headers)
+    data = res.json()["data"]
+    assert data["total"] == 1 and data["items"][0]["id"] == str(no_level_member.id)
+
+    res = await async_client.get(f"{API}?issue=cuti", headers=headers)
+    data = res.json()["data"]
+    assert data["total"] == 1 and data["items"][0]["id"] == str(cuti_member.id)
+
+    res = await async_client.get(f"{API}?issue=over_capacity", headers=headers)
+    data = res.json()["data"]
+    assert data["total"] == 1 and data["items"][0]["level"]["id"] == str(level.id)
+
+    res = await async_client.get(f"{API}?issue=ngaco", headers=headers)
+    assert res.status_code == 422
+
+
 # ── Bulk move ─────────────────────────────────────────────────────────────────
 
 

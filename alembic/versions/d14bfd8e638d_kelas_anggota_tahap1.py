@@ -31,6 +31,29 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
+    # Guard: a head_coach_id with no matching coach_profiles row would be
+    # silently dropped by the INSERT...JOIN below. Dev has none of these;
+    # prod must not lose a coach assignment without anyone noticing, so
+    # this fails loudly and names exactly which levels need a fix first.
+    bind = op.get_bind()
+    missing = bind.execute(
+        sa.text(
+            "SELECT cl.id, cl.name FROM class_levels cl "
+            "WHERE cl.head_coach_id IS NOT NULL AND NOT EXISTS ("
+            "  SELECT 1 FROM coach_profiles cp WHERE cp.user_id = cl.head_coach_id)"
+        )
+    ).fetchall()
+    if missing:
+        listed = ", ".join(f"{name!r} ({level_id})" for level_id, name in missing)
+        raise RuntimeError(
+            "Kelas + Anggota Tahap 1 migration refused: these class_levels "
+            f"have a head_coach_id whose user has no coach_profiles row, so "
+            f"the coach would be dropped instead of copied into "
+            f"class_level_coaches: {listed}. Give that user a coach profile, "
+            "or clear head_coach_id on these levels, then run this migration "
+            "again."
+        )
+
     # ── Kelas: alias, sesi/bulan, multi-coach ───────────────────────────────
     op.add_column("class_levels", sa.Column("alias", sa.String(40), nullable=True))
     op.add_column("class_levels", sa.Column("sessions_per_month", sa.SmallInteger(), nullable=True))

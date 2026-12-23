@@ -53,6 +53,7 @@ async def list_members(
     program_id: uuid.UUID | None = None,
     coach_id: uuid.UUID | None = None,
     search: str | None = None,
+    issue: str | None = None,
     sort: str = "name",
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -61,7 +62,7 @@ async def list_members(
 ):
     data = await service.list_members(
         db, status=status, level_id=level_id, program_id=program_id, coach_id=coach_id,
-        search=search, sort=sort, page=page, page_size=page_size,
+        search=search, issue=issue, sort=sort, page=page, page_size=page_size,
     )
     return SuccessResponse(data=data)
 

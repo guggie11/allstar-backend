@@ -66,12 +66,49 @@ async def _level_coach_ids(db: AsyncSession, level_id: uuid.UUID) -> set[uuid.UU
     return set(rows.scalars())
 
 
+async def _lock_level(db: AsyncSession, level_id: uuid.UUID) -> ClassLevel | None:
+    """Row lock (FOR UPDATE) on the TARGET level, held until commit.
+
+    Without this, two different athletes moved into the same level at once
+    both read "capacity not reached yet" and both commit — the level ends
+    up over capacity even though move() checked LEVEL_FULL on both. Locking
+    the level (after the athlete, per the fixed lock order athlete(s)-then-
+    level — no other path locks a level before an athlete, so this cannot
+    deadlock) makes the second call wait, then recount against the first
+    call's already-committed seat.
+    """
+    return (
+        await db.execute(select(ClassLevel).where(ClassLevel.id == level_id).with_for_update())
+    ).scalar_one_or_none()
+
+
 async def _parent_info(db: AsyncSession, athlete: Athlete) -> tuple[str | None, str | None]:
     if athlete.is_self:
         return None, None
     account = await db.get(User, athlete.account_id)
     profile = await db.get(RegistrantProfile, athlete.account_id)
     return (account.name if account else None), (profile.phone if profile else None)
+
+
+async def _parent_map(
+    db: AsyncSession, athletes: list[Athlete],
+) -> tuple[dict[uuid.UUID, User], dict[uuid.UUID, RegistrantProfile]]:
+    """Batch the parent name/phone lookup for a whole page at once (one
+    query each, not one db.get() pair per row — that was 2N queries for an
+    N-item page)."""
+    account_ids = {a.account_id for a in athletes if not a.is_self}
+    if not account_ids:
+        return {}, {}
+    users = {
+        u.id: u for u in (await db.execute(select(User).where(User.id.in_(account_ids)))).scalars()
+    }
+    profiles = {
+        p.user_id: p
+        for p in (
+            await db.execute(select(RegistrantProfile).where(RegistrantProfile.user_id.in_(account_ids)))
+        ).scalars()
+    }
+    return users, profiles
 
 
 def _level_ref(level: ClassLevel | None) -> dict | None:
@@ -92,14 +129,34 @@ def _coach_ref(coach: CoachProfile | None) -> dict | None:
     return {"id": coach.id, "name": coach.user.name}
 
 
-async def _list_item(db: AsyncSession, a: Athlete, today) -> dict:
-    parent_name, phone = await _parent_info(db, a)
+def _list_item(
+    a: Athlete, today, users_by_id: dict[uuid.UUID, User], profiles_by_id: dict[uuid.UUID, RegistrantProfile],
+) -> dict:
+    parent_name = None if a.is_self else (users_by_id.get(a.account_id).name if users_by_id.get(a.account_id) else None)
+    phone = None if a.is_self else (profiles_by_id.get(a.account_id).phone if profiles_by_id.get(a.account_id) else None)
     return {
         "id": a.id, "reg_no": a.reg_no, "name": a.name, "age": age_on(a.birth_date, today), "sex": a.sex,
         "is_self": a.is_self, "parent_name": parent_name, "phone": phone,
         "level": _level_ref(a.level), "program": _program_ref(a.program), "coach": _coach_ref(a.coach_profile),
         "status": a.status, "since": a.decided_at or a.created_at,
     }
+
+
+#: contract §Anggota "Perlu tindakan": which MEMBER status an issue tab
+#: implicitly filters to (same keys as summary()'s issues[].kind).
+_ISSUE_STATUS = {"no_level": "active", "no_program": "active", "over_capacity": "active", "cuti": "cuti"}
+
+
+def _over_capacity_level_ids_subquery():
+    """Active-member count per level, correlated against class_levels.capacity."""
+    member_count_subq = (
+        select(func.count())
+        .select_from(Athlete)
+        .where(Athlete.status == "active", Athlete.level_id == ClassLevel.id)
+        .correlate(ClassLevel)
+        .scalar_subquery()
+    )
+    return select(ClassLevel.id).where(ClassLevel.capacity.is_not(None), member_count_subq >= ClassLevel.capacity)
 
 
 async def list_members(
@@ -110,12 +167,26 @@ async def list_members(
     program_id: uuid.UUID | None,
     coach_id: uuid.UUID | None,
     search: str | None,
+    issue: str | None,
     sort: str,
     page: int,
     page_size: int,
 ) -> dict:
     stmt = select(Athlete).where(Athlete.status.in_(MEMBER_STATUSES))
-    if status is not None:
+    if issue is not None:
+        if issue not in _ISSUE_STATUS:
+            raise _error("VALIDATION_ERROR", "Perlu tindakan tidak dikenal", 422)
+        # issue picks its own status (contract §Anggota "Perlu tindakan" is
+        # computed per status, e.g. "cuti" is the whole cuti list) — it
+        # overrides any status= the caller also sent.
+        stmt = stmt.where(Athlete.status == _ISSUE_STATUS[issue])
+        if issue == "no_level":
+            stmt = stmt.where(Athlete.level_id.is_(None))
+        elif issue == "no_program":
+            stmt = stmt.where(Athlete.program_id.is_(None))
+        elif issue == "over_capacity":
+            stmt = stmt.where(Athlete.level_id.in_(_over_capacity_level_ids_subquery()))
+    elif status is not None:
         if status not in MEMBER_STATUSES:
             raise _error("VALIDATION_ERROR", "Status tidak dikenal", 422)
         stmt = stmt.where(Athlete.status == status)
@@ -143,7 +214,8 @@ async def list_members(
 
     rows = (await db.execute(stmt)).scalars().all()
     today = club_today()
-    items = [await _list_item(db, a, today) for a in rows]
+    users_by_id, profiles_by_id = await _parent_map(db, rows)
+    items = [_list_item(a, today, users_by_id, profiles_by_id) for a in rows]
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
@@ -329,7 +401,7 @@ async def move(
         if not (payload.reason and payload.reason.strip()):
             raise _error("VALIDATION_ERROR", "Alasan ubah level wajib diisi.", 422)
         if payload.level_id is not None:
-            new_level = await db.get(ClassLevel, payload.level_id)
+            new_level = await _lock_level(db, payload.level_id)
             if new_level is None or not new_level.is_active:
                 raise _error("VALIDATION_ERROR", "Level tidak ditemukan atau tidak aktif.", 422)
             if new_level.capacity is not None:
@@ -410,7 +482,9 @@ async def bulk_move(db: AsyncSession, payload, actor_id: uuid.UUID | None) -> di
 
     moved = 0
     skipped: list[dict] = []
-    for athlete_id in dict.fromkeys(payload.athlete_ids):
+    # Sorted so two concurrent bulk-moves that share some athletes lock them
+    # in the same order and wait instead of deadlocking.
+    for athlete_id in sorted(dict.fromkeys(payload.athlete_ids)):
         athlete = (
             await db.execute(select(Athlete).where(Athlete.id == athlete_id).with_for_update())
         ).scalar_one_or_none()

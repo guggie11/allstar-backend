@@ -19,9 +19,10 @@ import asyncio
 import os
 import uuid
 from datetime import date
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.api.v1.members import service
@@ -87,6 +88,105 @@ async def _setup_member(Session, made):
         made["user_ids"].append(parent.id)
         made["athlete_ids"].append(athlete.id)
         return athlete.id, level_a.id, level_b.id, level_start.id
+
+
+@pytest.fixture
+def widen_the_capacity_race_window():
+    """Force a move() to sleep right after it counts the target level's
+    members (before it commits), so a concurrent second move() really does
+    read the same "capacity not reached yet" state instead of the race
+    window closing before it gets there on a fast local Postgres.
+    """
+    orig = service._member_count
+
+    async def _slow(db, level_id, exclude_athlete_id):
+        out = await orig(db, level_id, exclude_athlete_id)
+        await asyncio.sleep(0.2)
+        return out
+
+    with patch.object(service, "_member_count", new=_slow):
+        yield
+
+
+async def _setup_two_members_one_seat(Session, made, capacity: int = 1):
+    """Two distinct athletes, both eligible to move into a level with a
+    single free seat (reviewer-requested race: different athletes, not the
+    same one twice)."""
+    async with Session() as s:
+        tier = TrainingTier(id=uuid.uuid4(), name=f"MembConc tier {uuid.uuid4().hex[:6]}", order_index=0)
+        s.add(tier)
+        await s.flush()
+        target = ClassLevel(
+            id=uuid.uuid4(), name=f"MembConc Target {uuid.uuid4().hex[:6]}", tier_id=tier.id,
+            order_index=0, capacity=capacity,
+        )
+        start_a = ClassLevel(id=uuid.uuid4(), name=f"MembConc SA {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=1)
+        start_b = ClassLevel(id=uuid.uuid4(), name=f"MembConc SB {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=2)
+        prog = Program(id=uuid.uuid4(), name=f"MembConc prog {uuid.uuid4().hex[:6]}", kind="regular", is_active=True)
+        s.add_all([target, start_a, start_b, prog])
+        await s.flush()
+
+        athlete_ids = []
+        for start_level, label in ((start_a, "A"), (start_b, "B")):
+            parent = User(
+                id=uuid.uuid4(), name=f"Ortu Konkuren {label}", email=f"membconc-{uuid.uuid4().hex[:10]}@example.com",
+                status="active", is_verified=True, password_hash=None,
+            )
+            s.add(parent)
+            await s.flush()
+            s.add(RegistrantProfile(user_id=parent.id, kind="parent", phone="0812", relation="Ayah"))
+            athlete = Athlete(
+                id=uuid.uuid4(), account_id=parent.id, is_self=False,
+                name=f"Anak Konkuren {label} {uuid.uuid4().hex[:6]}",
+                birth_date=date(2015, 1, 1), sex="L", experience="none", gear="complete",
+                program_id=prog.id, status="active", level_id=start_level.id,
+            )
+            s.add(athlete)
+            made["user_ids"].append(parent.id)
+            athlete_ids.append(athlete.id)
+        await s.commit()
+        made["tier_ids"].append(tier.id)
+        made["level_ids"] += [target.id, start_a.id, start_b.id]
+        made["program_ids"].append(prog.id)
+        made["athlete_ids"] += athlete_ids
+        return athlete_ids[0], athlete_ids[1], target.id
+
+
+@pytest.mark.asyncio
+async def test_two_different_athletes_into_one_seat_only_one_wins(pg_setup, widen_the_capacity_race_window):
+    """Reviewer fix 1: the target level row must be locked, not just the
+    athlete — otherwise both concurrent moves read "1 free seat" and both
+    commit, leaving the level over capacity."""
+    Session, made = pg_setup
+    athlete_a, athlete_b, target_level = await _setup_two_members_one_seat(Session, made, capacity=1)
+
+    from types import SimpleNamespace
+
+    async def _move(athlete_id):
+        async with Session() as s:
+            body = SimpleNamespace(
+                model_fields_set={"level_id", "reason"}, level_id=target_level, program_id=None,
+                coach_profile_id=None, reason="pindah level konkuren",
+            )
+            return await service.move(s, athlete_id, body, None)
+
+    results = await asyncio.gather(_move(athlete_a), _move(athlete_b), return_exceptions=True)
+
+    from app.core.exceptions import AppException
+
+    successes = [r for r in results if not isinstance(r, Exception)]
+    failures = [r for r in results if isinstance(r, Exception)]
+    assert len(successes) == 1, f"expected exactly one winner, got {len(successes)} successes: {results}"
+    assert len(failures) == 1
+    assert isinstance(failures[0], AppException) and failures[0].code == "LEVEL_FULL", failures[0]
+
+    async with Session() as s:
+        count = (
+            await s.execute(
+                select(func.count()).where(Athlete.status == "active", Athlete.level_id == target_level)
+            )
+        ).scalar_one()
+        assert count == 1, f"level ended up with {count} members, capacity is 1"
 
 
 @pytest.mark.asyncio
