@@ -471,6 +471,27 @@ async def test_accept_login_links_an_existing_bare_registrant(async_client, test
     assert profile.relation == "Ibu"
 
 
+async def test_accept_login_refuses_a_staff_account(async_client, test_db, create_test_user, auth_headers):
+    """Defense in depth (contract D3 item 1): a role can change to staff AFTER
+    an invitation was already issued to that email — accept/login must reject
+    it with the same EMAIL_IS_STAFF code create_invitation uses, never silently
+    give a staff/coach/admin account a RegistrantProfile + family link.
+    """
+    owner, _ = await _user(test_db, auth_headers, relation="Ayah")
+    staff = await create_test_user(email="fk-staff-login@example.com")  # no RegistrantProfile: staff/coach/admin
+    inv, raw = await _raw_invitation(test_db, owner, email=staff.email)
+    res = await _call(async_client, "post", 
+        f"{FAM}/invitations/accept/login", json={"token": raw, "email": staff.email, "password": "P@ssw0rd!123"},
+    )
+    assert res.status_code == 409, res.text
+    assert res.json()["error"]["code"] == "EMAIL_IS_STAFF"
+    # The invitation lock is released on the rejection — status stays pending,
+    # not silently consumed/half-applied.
+    await test_db.refresh(inv)
+    assert inv.status == "pending"
+    assert await test_db.get(RegistrantProfile, staff.id) is None
+
+
 async def test_accept_login_wrong_password_is_401(async_client, test_db, create_test_user, auth_headers):
     owner, _ = await _user(test_db, auth_headers, relation="Ayah")
     second_email = "existing2@example.com"

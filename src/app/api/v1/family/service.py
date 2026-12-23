@@ -1086,21 +1086,21 @@ async def accept_login(db: AsyncSession, token: str, email: str, password: str) 
 
     profile = await db.get(RegistrantProfile, user.id)
     if profile is None:
-        db.add(RegistrantProfile(
-            user_id=user.id, kind="parent", phone="", relation=inv.relation, family_owner_id=inv.owner_id,
-        ))
-    else:
-        has_children = (
-            await db.execute(select(Athlete.id).where(Athlete.account_id == user.id))
-        ).first() is not None
-        if has_children or profile.family_owner_id is not None:
-            raise AppException(
-                "FAMILY_LINK_NOT_ALLOWED",
-                "Akun ini sudah mendaftarkan anak sendiri atau tertaut ke keluarga lain. Hubungi admin.",
-                409,
-            )
-        profile.relation = inv.relation
-        profile.family_owner_id = inv.owner_id
+        # No registrant profile at all: a staff/coach/admin account — same
+        # rule/code as create_invitation's EMAIL_IS_STAFF, defense in depth
+        # for a role that changed after the invitation was already issued.
+        raise AppException("EMAIL_IS_STAFF", _GENERIC_EMAIL_CONFLICT, 409)
+    has_children = (
+        await db.execute(select(Athlete.id).where(Athlete.account_id == user.id))
+    ).first() is not None
+    if has_children or profile.family_owner_id is not None:
+        raise AppException(
+            "FAMILY_LINK_NOT_ALLOWED",
+            "Akun ini sudah mendaftarkan anak sendiri atau tertaut ke keluarga lain. Hubungi admin.",
+            409,
+        )
+    profile.relation = inv.relation
+    profile.family_owner_id = inv.owner_id
 
     inv.status = "accepted"
     inv.accepted_user_id = user.id
