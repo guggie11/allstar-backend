@@ -8,6 +8,7 @@ import secrets
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -33,6 +34,7 @@ from app.models.family import (
     AthleteContact,
     AthleteFile,
     AthleteInjury,
+    AthleteMeasurement,
     AthleteProfile,
     AthleteRace,
     AthleteRaceResult,
@@ -48,11 +50,13 @@ from app.schemas.family import (
     AthleteCoverOut,
     AthleteDetailOut,
     AthleteSummaryOut,
+    CardsOut,
     ConsentIn,
     ConsentItem,
     ConsentsOut,
     ContactIn,
     ContactOut,
+    DeltasOut,
     DocumentFileOut,
     DocumentOut,
     FamilyInvitationOut,
@@ -64,8 +68,12 @@ from app.schemas.family import (
     InjuryOut,
     InvitationChildBrief,
     InvitationLookupOut,
+    MeasurementIn,
+    MeasurementsPageOut,
+    MeasurementUpdateIn,
     PbChartPointOut,
     PhotoOut,
+    PointOut,
     ProgramRef,
     RaceFileOut,
     RaceMedalsOut,
@@ -1705,3 +1713,325 @@ async def get_race_file(
 ):
     athlete, race, file = await _own_race_file(db, user, athlete_id, race_id, file_id)
     return file, storage.file_path(athlete.id, file.id, file.ext)
+
+
+# ── Komposisi tubuh (desain v6, papan 3.5) ──────────────────────────────────
+# Owner decision 2: fat_kg and BMI are derived here, never stored. Owner
+# decision 6: every stored number is an integer tenths value — _to_tenths /
+# _from_tenths is the one conversion both directions go through, round half
+# up via Decimal (contract §Pitfalls: "no floats in DB").
+
+HEIGHT_MIN_CM, HEIGHT_MAX_CM = 50, 220
+WEIGHT_MIN_KG, WEIGHT_MAX_KG = 5, 150
+FAT_MIN_PCT, FAT_MAX_PCT = 2, 60
+MEASURED_BY_MAX = 60
+#: contract §Owner decisions 5: never before this, regardless of birth date.
+MEASUREMENT_MIN_DATE = date(2000, 1, 1)
+
+
+def _measurement_not_found() -> AppException:
+    return AppException("MEASUREMENT_NOT_FOUND", "Pengukuran tidak ditemukan.", 404)
+
+
+def _to_tenths(value: float) -> int:
+    """float -> integer tenths, round half up (contract: '1 decimal, round
+
+    half up on input, store as integer tenths'). Goes through Decimal(str(...))
+    rather than value * 10 directly so a value like 27.45 from JSON doesn't
+    inherit a stray binary-float remainder before rounding.
+    """
+    return int(Decimal(str(value)).scaleb(1).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _from_tenths(value: int | None) -> float | None:
+    return None if value is None else value / 10
+
+
+def _round1(value: float) -> float:
+    """Round a DERIVED number (BMI, fat_kg, a delta) to 1 decimal, half up —
+
+    these are never stored, so they go through Decimal at display time
+    instead of at insert time, same rounding rule either way.
+    """
+    return float(Decimal(str(value)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+
+
+def _fmt1(value: float) -> str:
+    return f"{value:.1f}".replace(".", ",")
+
+
+def _parse_measurement_date(raw: str | None, athlete_birth: date) -> date:
+    if raw is None or not raw.strip():
+        raise AppException("MEASUREMENT_DATE_INVALID", "Tanggal pengukuran tidak valid.", 422)
+    try:
+        parsed = date.fromisoformat(raw.strip())
+    except ValueError:
+        raise AppException("MEASUREMENT_DATE_INVALID", "Tanggal pengukuran tidak valid.", 422) from None
+    if parsed > club_today() or parsed < athlete_birth or parsed < MEASUREMENT_MIN_DATE:
+        raise AppException("MEASUREMENT_DATE_INVALID", "Tanggal pengukuran tidak valid.", 422)
+    return parsed
+
+
+def _validate_measurement_fields(
+    weight_kg: float | None, height_cm: float | None, fat_pct: float | None,
+    muscle_kg: float | None, skeletal_kg: float | None, measured_by: str | None,
+) -> tuple[int, int | None, int | None, int | None, int | None, str | None]:
+    """Validate + normalize one measurement's fields (contract §API error codes).
+
+    Returns the integer-tenths values that go straight onto the model.
+    """
+    if weight_kg is None:
+        raise AppException("WEIGHT_REQUIRED", "Isi berat badan.", 422)
+    weight_hg = _to_tenths(weight_kg)
+    if weight_hg < WEIGHT_MIN_KG * 10 or weight_hg > WEIGHT_MAX_KG * 10:
+        raise AppException(
+            "WEIGHT_OUT_OF_RANGE", f"Berat badan harus {WEIGHT_MIN_KG}–{WEIGHT_MAX_KG} kg.", 422,
+        )
+
+    height_mm: int | None = None
+    if height_cm is not None:
+        height_mm = _to_tenths(height_cm)
+        if height_mm < HEIGHT_MIN_CM * 10 or height_mm > HEIGHT_MAX_CM * 10:
+            raise AppException(
+                "HEIGHT_OUT_OF_RANGE", f"Tinggi badan harus {HEIGHT_MIN_CM}–{HEIGHT_MAX_CM} cm.", 422,
+            )
+
+    fat_pct_x10: int | None = None
+    if fat_pct is not None:
+        fat_pct_x10 = _to_tenths(fat_pct)
+        if fat_pct_x10 < FAT_MIN_PCT * 10 or fat_pct_x10 > FAT_MAX_PCT * 10:
+            raise AppException(
+                "FAT_OUT_OF_RANGE", f"Lemak tubuh harus {FAT_MIN_PCT}–{FAT_MAX_PCT}%.", 422,
+            )
+
+    muscle_hg: int | None = None
+    if muscle_kg is not None:
+        muscle_hg = _to_tenths(muscle_kg)
+        if muscle_hg <= 0 or muscle_hg >= weight_hg:
+            raise AppException(
+                "MUSCLE_OUT_OF_RANGE", "Massa otot harus lebih dari 0 dan kurang dari berat badan.", 422,
+            )
+
+    skeletal_hg: int | None = None
+    if skeletal_kg is not None:
+        skeletal_hg = _to_tenths(skeletal_kg)
+        if skeletal_hg <= 0 or skeletal_hg >= weight_hg or (muscle_hg is not None and skeletal_hg > muscle_hg):
+            raise AppException(
+                "SKELETAL_OUT_OF_RANGE",
+                "Otot rangka harus lebih dari 0, kurang dari berat badan, dan tidak lebih dari massa otot.",
+                422,
+            )
+
+    if measured_by is not None and len(measured_by) > MEASURED_BY_MAX:
+        raise AppException(
+            "MEASURED_BY_TOO_LONG", f"Nama yang mengukur terlalu panjang (maks. {MEASURED_BY_MAX} huruf).", 422,
+        )
+
+    return weight_hg, height_mm, fat_pct_x10, muscle_hg, skeletal_hg, measured_by
+
+
+async def _own_measurement(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, measurement_id: uuid.UUID,
+) -> tuple[Athlete, AthleteMeasurement]:
+    athlete = await _own_athlete(db, user, athlete_id)
+    m = await db.get(AthleteMeasurement, measurement_id)
+    if m is None or m.athlete_id != athlete.id:
+        raise _measurement_not_found()
+    return athlete, m
+
+
+async def _own_measurement_for_update(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, measurement_id: uuid.UUID,
+) -> tuple[Athlete, AthleteMeasurement]:
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    m = await db.get(AthleteMeasurement, measurement_id)
+    if m is None or m.athlete_id != athlete.id:
+        raise _measurement_not_found()
+    return athlete, m
+
+
+async def _all_measurements(db: AsyncSession, athlete_id: uuid.UUID) -> list[AthleteMeasurement]:
+    return list(
+        (
+            await db.execute(
+                select(AthleteMeasurement).where(AthleteMeasurement.athlete_id == athlete_id)
+                .order_by(AthleteMeasurement.measured_on)
+            )
+        ).scalars().all()
+    )
+
+
+def _height_source(rows: list[AthleteMeasurement], idx: int) -> tuple[float | None, date | None, bool]:
+    """The height BMI uses for rows[idx] (contract §Owner decisions 2): its
+
+    own height if recorded, else the nearest EARLIER row (by measured_on,
+    rows is sorted ascending) that has one, else nothing at all.
+    Returns (height_used_cm, source_date, carried).
+    """
+    row = rows[idx]
+    if row.height_mm is not None:
+        return _from_tenths(row.height_mm), row.measured_on, False
+    for j in range(idx - 1, -1, -1):
+        if rows[j].height_mm is not None:
+            return _from_tenths(rows[j].height_mm), rows[j].measured_on, True
+    return None, None, False
+
+
+def _build_points(rows: list[AthleteMeasurement]) -> list[PointOut]:
+    points = []
+    for idx, row in enumerate(rows):
+        height_used_cm, _source_date, carried = _height_source(rows, idx)
+        own_height_cm = _from_tenths(row.height_mm)
+        weight_kg = _from_tenths(row.weight_hg)
+        bmi = _round1(weight_kg / ((height_used_cm / 100) ** 2)) if height_used_cm is not None else None
+        fat_pct = _from_tenths(row.fat_pct_x10)
+        fat_kg = _round1(weight_kg * fat_pct / 100) if fat_pct is not None else None
+        points.append(PointOut(
+            id=row.id, date=row.measured_on, height_cm=own_height_cm, height_used_cm=height_used_cm,
+            height_carried=carried, weight_kg=weight_kg, bmi=bmi, fat_pct=fat_pct, fat_kg=fat_kg,
+            muscle_kg=_from_tenths(row.muscle_hg), skeletal_kg=_from_tenths(row.skeletal_hg),
+            measured_by=row.measured_by,
+        ))
+    return points
+
+
+#: CardsOut.deltas key -> the PointOut attribute it diffs (contract §API).
+_DELTA_FIELDS = {
+    "weight": "weight_kg", "bmi": "bmi", "fat_pct": "fat_pct",
+    "fat_kg": "fat_kg", "muscle": "muscle_kg", "skeletal": "skeletal_kg",
+}
+
+
+def _delta_str(diff: float) -> str:
+    if abs(diff) < 0.05:
+        return "TETAP"
+    return ("↑ " if diff > 0 else "↓ ") + _fmt1(abs(diff))
+
+
+def _delta_for(points: list[PointOut], attr: str) -> str | None:
+    """This − the previous measurement that HAS this value (contract §API):
+
+    walk backwards from just before the latest point for the first one
+    where `attr` isn't None; null when there is no such earlier point.
+    """
+    if len(points) < 2:
+        return None
+    latest_val = getattr(points[-1], attr)
+    if latest_val is None:
+        return None
+    for point in reversed(points[:-1]):
+        prev_val = getattr(point, attr)
+        if prev_val is not None:
+            return _delta_str(latest_val - prev_val)
+    return None
+
+
+def _deltas_out(points: list[PointOut]) -> DeltasOut:
+    return DeltasOut(**{key: _delta_for(points, attr) for key, attr in _DELTA_FIELDS.items()})
+
+
+async def _point_for(db: AsyncSession, athlete_id: uuid.UUID, measurement_id: uuid.UUID) -> PointOut:
+    rows = await _all_measurements(db, athlete_id)
+    points = _build_points(rows)
+    idx = next(i for i, row in enumerate(rows) if row.id == measurement_id)
+    return points[idx]
+
+
+async def get_measurements(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> MeasurementsPageOut:
+    athlete = await _own_athlete(db, user, athlete_id)
+    rows = await _all_measurements(db, athlete.id)
+    if not rows:
+        return MeasurementsPageOut(latest=None, series=[], history=[])
+
+    points = _build_points(rows)
+    latest_row = rows[-1]
+    latest_point = points[-1]
+    height_used_cm, source_date, carried = _height_source(rows, len(rows) - 1)
+    cards = CardsOut(
+        date=latest_point.date, measured_by=latest_point.measured_by, height_cm=latest_point.height_cm,
+        height_last_cm=height_used_cm if carried else None,
+        height_last_date=source_date if carried else None,
+        deltas=_deltas_out(points), coach_note=latest_row.coach_note,
+    )
+    return MeasurementsPageOut(latest=cards, series=points, history=list(reversed(points)))
+
+
+async def add_measurement(db: AsyncSession, user: User, athlete_id: uuid.UUID, body: MeasurementIn) -> PointOut:
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    measured_on = _parse_measurement_date(body.date, athlete.birth_date)
+    weight_hg, height_mm, fat_pct_x10, muscle_hg, skeletal_hg, measured_by = _validate_measurement_fields(
+        body.weight_kg, body.height_cm, body.fat_pct, body.muscle_kg, body.skeletal_kg, body.measured_by,
+    )
+    row = AthleteMeasurement(
+        id=uuid.uuid4(), athlete_id=athlete.id, measured_on=measured_on, height_mm=height_mm, weight_hg=weight_hg,
+        fat_pct_x10=fat_pct_x10, muscle_hg=muscle_hg, skeletal_hg=skeletal_hg, measured_by=measured_by,
+        created_by=user.id,
+    )
+    try:
+        # Same shape as add_contact / _find_or_create_race: the pre-check
+        # inside _own_athlete_for_update's lock still leaves a race window
+        # against another transaction that hasn't committed yet;
+        # uq_athlete_measurements_date is what actually decides it.
+        async with db.begin_nested():
+            db.add(row)
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        raise AppException("MEASUREMENT_DATE_EXISTS", "Sudah ada pengukuran pada tanggal ini.", 409) from None
+
+    await db.commit()
+    return await _point_for(db, athlete.id, row.id)
+
+
+async def update_measurement(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, measurement_id: uuid.UUID, body: MeasurementUpdateIn,
+) -> tuple[PointOut, list[str]]:
+    """PATCH .../measurements/{id}: partial, nullable fields clearable with
+
+    null (contract §API). `body.model_fields_set` — not `is None` — is what
+    tells apart "field absent, keep it" from "field sent as null, clear it".
+    """
+    athlete, m = await _own_measurement_for_update(db, user, athlete_id, measurement_id)
+    fields = body.model_fields_set
+
+    measured_on = _parse_measurement_date(body.date, athlete.birth_date) if "date" in fields else m.measured_on
+    weight_kg = body.weight_kg if "weight_kg" in fields else _from_tenths(m.weight_hg)
+    height_cm = body.height_cm if "height_cm" in fields else _from_tenths(m.height_mm)
+    fat_pct = body.fat_pct if "fat_pct" in fields else _from_tenths(m.fat_pct_x10)
+    muscle_kg = body.muscle_kg if "muscle_kg" in fields else _from_tenths(m.muscle_hg)
+    skeletal_kg = body.skeletal_kg if "skeletal_kg" in fields else _from_tenths(m.skeletal_hg)
+    measured_by = body.measured_by if "measured_by" in fields else m.measured_by
+
+    weight_hg, height_mm, fat_pct_x10, muscle_hg, skeletal_hg, measured_by = _validate_measurement_fields(
+        weight_kg, height_cm, fat_pct, muscle_kg, skeletal_kg, measured_by,
+    )
+
+    before = {
+        "date": m.measured_on, "weight_kg": m.weight_hg, "height_cm": m.height_mm, "fat_pct": m.fat_pct_x10,
+        "muscle_kg": m.muscle_hg, "skeletal_kg": m.skeletal_hg, "measured_by": m.measured_by,
+    }
+    try:
+        async with db.begin_nested():
+            m.measured_on = measured_on
+            m.weight_hg, m.height_mm, m.fat_pct_x10 = weight_hg, height_mm, fat_pct_x10
+            m.muscle_hg, m.skeletal_hg, m.measured_by = muscle_hg, skeletal_hg, measured_by
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        raise AppException("MEASUREMENT_DATE_EXISTS", "Sudah ada pengukuran pada tanggal ini.", 409) from None
+
+    after = {
+        "date": m.measured_on, "weight_kg": m.weight_hg, "height_cm": m.height_mm, "fat_pct": m.fat_pct_x10,
+        "muscle_kg": m.muscle_hg, "skeletal_kg": m.skeletal_hg, "measured_by": m.measured_by,
+    }
+    changed = [f for f in before if before[f] != after[f]]
+    await db.commit()
+    return await _point_for(db, athlete.id, m.id), changed
+
+
+async def delete_measurement(db: AsyncSession, user: User, athlete_id: uuid.UUID, measurement_id: uuid.UUID) -> None:
+    _, m = await _own_measurement(db, user, athlete_id, measurement_id)
+    await db.delete(m)
+    await db.commit()
