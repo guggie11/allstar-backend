@@ -67,6 +67,17 @@ class MemberProgramSummary(BaseModel):
 
 
 class MemberIssue(BaseModel):
+    """One row of the "Perlu tindakan" list.
+
+    `count` here is LEVELS for kind="over_capacity" (how many levels are
+    over their capacity) — not members. The member list for that same kind,
+    `GET /members?issue=over_capacity`, returns every MEMBER of those
+    levels, so its `total` is normally larger (e.g. one level 3-over gives
+    issues count=1 here, list total=3 there). All other kinds already count
+    members in both places. `GET /members?issue=any` is the union of all
+    four kinds (there is no matching summary row for "any").
+    """
+
     kind: Literal["no_level", "no_program", "over_capacity", "cuti"]
     label: str
     count: int

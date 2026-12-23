@@ -9,7 +9,7 @@ athlete_member_events row recording what changed — the member's history.
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -144,7 +144,9 @@ def _list_item(
 
 #: contract §Anggota "Perlu tindakan": which MEMBER status an issue tab
 #: implicitly filters to (same keys as summary()'s issues[].kind).
+#: "any" is the combined tab (union of all four) and has no single status.
 _ISSUE_STATUS = {"no_level": "active", "no_program": "active", "over_capacity": "active", "cuti": "cuti"}
+_ISSUE_KINDS = (*_ISSUE_STATUS, "any")
 
 
 def _over_capacity_level_ids_subquery():
@@ -157,6 +159,20 @@ def _over_capacity_level_ids_subquery():
         .scalar_subquery()
     )
     return select(ClassLevel.id).where(ClassLevel.capacity.is_not(None), member_count_subq >= ClassLevel.capacity)
+
+
+def _issue_predicate(issue: str):
+    if issue == "no_level":
+        return and_(Athlete.status == "active", Athlete.level_id.is_(None))
+    if issue == "no_program":
+        # athletes.program_id is NOT NULL, so this can never actually match
+        # today — kept for the contract's "member without program" item and
+        # in case that column is ever made nullable (e.g. a program removed
+        # out from under an existing member).
+        return and_(Athlete.status == "active", Athlete.program_id.is_(None))
+    if issue == "over_capacity":
+        return and_(Athlete.status == "active", Athlete.level_id.in_(_over_capacity_level_ids_subquery()))
+    return Athlete.status == "cuti"  # issue == "cuti"
 
 
 async def list_members(
@@ -174,18 +190,15 @@ async def list_members(
 ) -> dict:
     stmt = select(Athlete).where(Athlete.status.in_(MEMBER_STATUSES))
     if issue is not None:
-        if issue not in _ISSUE_STATUS:
+        if issue not in _ISSUE_KINDS:
             raise _error("VALIDATION_ERROR", "Perlu tindakan tidak dikenal", 422)
-        # issue picks its own status (contract §Anggota "Perlu tindakan" is
-        # computed per status, e.g. "cuti" is the whole cuti list) — it
-        # overrides any status= the caller also sent.
-        stmt = stmt.where(Athlete.status == _ISSUE_STATUS[issue])
-        if issue == "no_level":
-            stmt = stmt.where(Athlete.level_id.is_(None))
-        elif issue == "no_program":
-            stmt = stmt.where(Athlete.program_id.is_(None))
-        elif issue == "over_capacity":
-            stmt = stmt.where(Athlete.level_id.in_(_over_capacity_level_ids_subquery()))
+        # issue overrides any status= the caller also sent — each kind (and
+        # "any", their union) picks its own status(es), not a filter on top
+        # of one (contract §Anggota "Perlu tindakan").
+        if issue == "any":
+            stmt = stmt.where(or_(*(_issue_predicate(k) for k in _ISSUE_STATUS)))
+        else:
+            stmt = stmt.where(_issue_predicate(issue))
     elif status is not None:
         if status not in MEMBER_STATUSES:
             raise _error("VALIDATION_ERROR", "Status tidak dikenal", 422)
@@ -293,7 +306,10 @@ async def summary(db: AsyncSession) -> dict:
     issues = [
         {"kind": "no_level", "label": "Anggota tanpa level", "count": no_level},
         {"kind": "no_program", "label": "Anggota tanpa program", "count": no_program},
-        {"kind": "over_capacity", "label": "Level melebihi kapasitas", "count": over_capacity},
+        # This counts LEVELS, not members — GET /members?issue=over_capacity
+        # lists every member of those levels, which is usually a bigger
+        # number (see MemberIssue's docstring).
+        {"kind": "over_capacity", "label": f"{over_capacity} level melebihi kapasitas", "count": over_capacity},
         {"kind": "cuti", "label": "Sedang cuti", "count": cuti},
     ]
 

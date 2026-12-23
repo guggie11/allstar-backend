@@ -53,6 +53,8 @@ async def list_members(
     program_id: uuid.UUID | None = None,
     coach_id: uuid.UUID | None = None,
     search: str | None = None,
+    #: no_level|no_program|over_capacity|cuti|any (union of the four),
+    #: overrides status= if both are given; see MemberIssue's docstring.
     issue: str | None = None,
     sort: str = "name",
     page: int = Query(default=1, ge=1),

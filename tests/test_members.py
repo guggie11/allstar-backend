@@ -137,7 +137,8 @@ async def _member(test_db, *, level, program, status="active", name=None) -> Ath
     a = Athlete(
         id=uuid.uuid4(), account_id=parent.id, is_self=False, name=name or _name("Anak"),
         birth_date=date(2015, 1, 1), sex="L", experience="none", gear="complete",
-        program_id=program.id, status=status, level_id=level.id if level else None, decided_at=None,
+        program_id=program.id, status=status, level_id=level.id if level else None,
+        decided_at=None,
     )
     test_db.add(a)
     await test_db.commit()
@@ -414,10 +415,9 @@ async def test_list_members_does_not_n_plus_1_on_parent_lookup(test_db, actor):
 @pytest.mark.asyncio
 async def test_issue_filter_matches_summary_issue_counts(async_client, test_db, actor):
     headers, _ = await actor()
-    level, program = await _level(test_db, capacity=1), await _program(test_db)
+    program = await _program(test_db)
     other_level = await _level(test_db)
     no_level_member = await _member(test_db, level=None, program=program, status="active")
-    await _member(test_db, level=level, program=program, status="active")
     cuti_member = await _member(test_db, level=other_level, program=program, status="cuti")
 
     res = await async_client.get(f"{API}?issue=no_level", headers=headers)
@@ -428,12 +428,67 @@ async def test_issue_filter_matches_summary_issue_counts(async_client, test_db, 
     data = res.json()["data"]
     assert data["total"] == 1 and data["items"][0]["id"] == str(cuti_member.id)
 
-    res = await async_client.get(f"{API}?issue=over_capacity", headers=headers)
+    res = await async_client.get(f"{API}?issue=ngaco", headers=headers)
+    assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_issue_any_is_the_union_of_the_four_kinds(async_client, test_db, actor):
+    """issue=no_program is included in the union for completeness, but
+    athletes.program_id is NOT NULL (every athlete has a program from
+    registration on), so it can never actually contribute a row — there is
+    no way to construct that case against the real schema."""
+    headers, _ = await actor()
+    program = await _program(test_db)
+    full_level = await _level(test_db, capacity=1)
+    other_level = await _level(test_db)
+
+    no_level_member = await _member(test_db, level=None, program=program, status="active")
+    cuti_member = await _member(test_db, level=other_level, program=program, status="cuti")
+    over_capacity_member_1 = await _member(test_db, level=full_level, program=program, status="active")
+    over_capacity_member_2 = await _member(test_db, level=full_level, program=program, status="active")
+    # Fine, not in any issue — must not show up under "any".
+    await _member(test_db, level=other_level, program=program, status="active")
+
+    expected_ids = {
+        str(no_level_member.id), str(cuti_member.id),
+        str(over_capacity_member_1.id), str(over_capacity_member_2.id),
+    }
+
+    res = await async_client.get(f"{API}?issue=any&page_size=100", headers=headers)
+    assert res.status_code == 200, res.text
     data = res.json()["data"]
-    assert data["total"] == 1 and data["items"][0]["level"]["id"] == str(level.id)
+    assert data["total"] == len(expected_ids)
+    assert {i["id"] for i in data["items"]} == expected_ids
 
     res = await async_client.get(f"{API}?issue=ngaco", headers=headers)
     assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_over_capacity_issue_counts_levels_in_summary_members_in_list(async_client, test_db, actor):
+    """Reviewer follow-up 1: summary's over_capacity counts LEVELS (how
+    many are over), issue=over_capacity lists every MEMBER of those levels
+    — a level 1-over-capacity with 3 members gives summary count=1 but
+    list total=3."""
+    headers, _ = await actor()
+    program = await _program(test_db)
+    full_level = await _level(test_db, capacity=2)
+    for _ in range(3):
+        await _member(test_db, level=full_level, program=program, status="active")
+
+    res = await async_client.get(f"{API}/summary", headers=headers)
+    data = res.json()["data"]
+    lv = next(lv for lv in data["per_level"] if lv["id"] == str(full_level.id))
+    assert lv["member_count"] == 3 and lv["capacity"] == 2
+    issue = next(i for i in data["issues"] if i["kind"] == "over_capacity")
+    assert issue["count"] == 1
+    assert issue["label"] == "1 level melebihi kapasitas"
+
+    res = await async_client.get(f"{API}?issue=over_capacity", headers=headers)
+    data = res.json()["data"]
+    assert data["total"] == 3
+    assert all(i["level"]["id"] == str(full_level.id) for i in data["items"])
 
 
 # ── Bulk move ─────────────────────────────────────────────────────────────────

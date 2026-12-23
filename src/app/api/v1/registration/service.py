@@ -1476,6 +1476,11 @@ async def save_decision(
         level = await db.get(ClassLevel, body.level_id)
         if level is None or not level.is_active:
             raise AppException("REGISTRATION_LEVEL_INVALID", "Level tidak ditemukan atau tidak aktif.", 422)
+        # Owner decision (Kelas + Anggota Tahap 1): a "Diterima" into a level
+        # already at/over capacity still goes through — no 409 here, unlike
+        # Anggota's own level move. The club would rather place the child
+        # and watch it on Anggota's "Perlu tindakan" (over_capacity) than
+        # block an acceptance on a seat count.
         athlete.decision_level_id = level.id
         athlete.decision_reason = None
         slot, d = await _first_session(db, athlete.program_id, level.id)
@@ -1502,6 +1507,8 @@ async def publish_report(db: AsyncSession, athlete_id: uuid.UUID) -> Athlete:
     if athlete.decision == "terima":
         # Kelas + Anggota Tahap 1 (contract decision 1): a member is active
         # the moment Tahap B accepts them — no separate "accepted" status.
+        # Capacity is not re-checked here either (see save_decision): the
+        # level was already chosen, over capacity or not, at decision time.
         athlete.status = "active"
         athlete.level_id = athlete.decision_level_id
     else:

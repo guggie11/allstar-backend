@@ -58,7 +58,7 @@ async def _cleanup(test_db):
         u for u, in (await test_db.execute(
             select(User.id).where(
                 User.email.like("rev-%@example.com") | User.email.like("coachrev-%@example.com")
-                | User.email.like("fk-%@example.com")
+                | User.email.like("fk-%@example.com") | User.email.like("fullslot-%@example.com")
             )
         ))
     ]
@@ -88,6 +88,7 @@ async def _cleanup(test_db):
     await test_db.execute(delete(CurriculumMaterial).where(CurriculumMaterial.id.in_(mats)))
     await test_db.execute(delete(TrainingTier).where(TrainingTier.name.like("Tier Uji %")))
     await test_db.execute(delete(User).where(User.id.in_(users)))
+    await test_db.execute(delete(ClassLevel).where(ClassLevel.name.like("Penuh %")))
     await test_db.commit()
 
 
@@ -448,6 +449,61 @@ async def test_decision_terima_requires_active_level_tolak_requires_reason(async
         f"{API}/{athlete.id}/decision", json={"decision": "terima", "level_id": str(levels["Swift"].id)}, headers=headers
     )
     assert res.status_code == 409 and res.json()["error"]["code"] == "ALREADY_DECIDED"
+
+
+@pytest.mark.asyncio
+async def test_decision_into_a_full_level_is_allowed_and_shows_on_anggota_issues(
+    async_client, test_db, actor, reviewer,  # noqa: F811
+):
+    """Owner decision (Kelas + Anggota Tahap 1): accepting into a level
+    already at/over capacity is NOT blocked here — the club would rather
+    place the child and catch it afterwards on Anggota's "Perlu tindakan"
+    (issue=over_capacity) than refuse an acceptance on a seat count."""
+    headers, _ = await reviewer()
+    prog, slot, venue = await _program(test_db)
+    coach = await _coach(test_db)
+    teknik_sub, _, _, tiers = await _curriculum(test_db)
+    m = await _material(test_db, teknik_sub.id, tiers["Pemula"].id)
+
+    # A dedicated, already-full level (capacity 1, one active member already in it).
+    full_level = ClassLevel(
+        id=uuid.uuid4(), name=f"Penuh {uuid.uuid4().hex[:8]}", tier_id=tiers["Pemula"].id,
+        order_index=0, capacity=1,
+    )
+    test_db.add(full_level)
+    await test_db.flush()
+    parent = User(
+        id=uuid.uuid4(), name="Ortu Penuh", email=f"fullslot-{uuid.uuid4().hex[:8]}@example.com",
+        status="active", is_verified=True, password_hash=None,
+    )
+    test_db.add(parent)
+    await test_db.flush()
+    test_db.add(RegistrantProfile(user_id=parent.id, kind="parent", phone="0812", relation="Ayah"))
+    test_db.add(Athlete(
+        id=uuid.uuid4(), account_id=parent.id, is_self=False, name="Sudah Di Level",
+        birth_date=date(2015, 1, 1), sex="L", experience="none", gear="complete",
+        program_id=prog.id, status="active", level_id=full_level.id,
+    ))
+    await test_db.commit()
+
+    athlete = await _to_keputusan(async_client, test_db, headers, prog, slot, coach, [m])
+    res = await async_client.post(
+        f"{API}/{athlete.id}/decision",
+        json={"decision": "terima", "level_id": str(full_level.id)},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text  # not 409 LEVEL_FULL: decision never checks capacity
+
+    res = await async_client.post(f"{API}/{athlete.id}/report", headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["status"] == "active"
+
+    members_headers, _ = await actor(["members.read"])
+    res = await async_client.get("/api/v1/members?issue=over_capacity", headers=members_headers)
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert str(full_level.id) in {i["level"]["id"] for i in data["items"]}
+    assert len([i for i in data["items"] if i["level"]["id"] == str(full_level.id)]) == 2
 
 
 @pytest.mark.asyncio
