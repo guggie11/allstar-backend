@@ -44,6 +44,12 @@ from app.schemas.family import (
     InvitationCreateOut,
     InvitationLookupOut,
     PhotoOut,
+    RaceFileOut,
+    RaceOut,
+    RaceResultIn,
+    RaceResultUpdateIn,
+    RacesPageOut,
+    RaceUpdateIn,
 )
 
 router = APIRouter(prefix="/family", tags=["family"])
@@ -295,6 +301,117 @@ async def photo_file(
     file_row, path = await service.get_photo_file(db, user, athlete_id, photo_id, size)
     ext = "jpg" if size == "thumb" else file_row.ext
     return _serve_file(path, file_row.content_type, f"foto.{ext}")
+
+
+# ── Riwayat lomba (desain v6, papan 3.6) ────────────────────────────────────
+
+def _race_audit(db, request, user, action, entity_id, new_value):
+    """Audit a race write: event keys / field names / booleans only — never
+    the race name, location, coach_note or free-text result (contract §API).
+    """
+    return _audit(db, request, user, action, entity_id, new_value)
+
+
+@router.get("/athletes/{athlete_id}/races", response_model=SuccessResponse[RacesPageOut])
+async def list_races(athlete_id: uuid.UUID, user: User = Depends(_me), db: AsyncSession = Depends(get_db)):
+    return SuccessResponse(data=await service.get_races(db, user, athlete_id), message="OK")
+
+
+@router.post("/athletes/{athlete_id}/races/results", response_model=SuccessResponse[RaceOut], status_code=201)
+async def add_race_result(
+    athlete_id: uuid.UUID, body: RaceResultIn, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    race_out, was_new_race = await service.add_race_result(db, user, athlete_id, body)
+    await _race_audit(
+        db, request, user, "report_race_result", race_out.id,
+        {"event": body.event, "is_new_race": was_new_race, "has_medal": body.medal is not None},
+    )
+    return SuccessResponse(data=race_out, message="Hasil lomba disimpan")
+
+
+@router.patch("/athletes/{athlete_id}/races/{race_id}", response_model=SuccessResponse[RaceOut])
+async def update_race(
+    athlete_id: uuid.UUID, race_id: uuid.UUID, body: RaceUpdateIn, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    race_out, changed = await service.update_race(db, user, athlete_id, race_id, body)
+    await _race_audit(db, request, user, "update_race", race_out.id, {"fields": changed})
+    return SuccessResponse(data=race_out, message="Lomba diperbarui")
+
+
+@router.patch(
+    "/athletes/{athlete_id}/races/{race_id}/results/{result_id}", response_model=SuccessResponse[RaceOut],
+)
+async def update_race_result(
+    athlete_id: uuid.UUID, race_id: uuid.UUID, result_id: uuid.UUID, body: RaceResultUpdateIn, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    race_out, changed = await service.update_race_result(db, user, athlete_id, race_id, result_id, body)
+    await _race_audit(db, request, user, "update_race_result", result_id, {"fields": changed})
+    return SuccessResponse(data=race_out, message="Hasil lomba diperbarui")
+
+
+@router.delete(
+    "/athletes/{athlete_id}/races/{race_id}/results/{result_id}", response_model=SuccessResponse[None],
+)
+async def delete_race_result(
+    athlete_id: uuid.UUID, race_id: uuid.UUID, result_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    deleted_race_id, race_deleted = await service.delete_race_result(db, user, athlete_id, race_id, result_id)
+    await _race_audit(db, request, user, "delete_race_result", result_id, {"race_deleted": race_deleted})
+    return SuccessResponse(
+        data=None, message="Lomba dihapus" if race_deleted else "Hasil lomba dihapus",
+    )
+
+
+@router.delete("/athletes/{athlete_id}/races/{race_id}", response_model=SuccessResponse[None])
+async def delete_race(
+    athlete_id: uuid.UUID, race_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    await service.delete_race(db, user, athlete_id, race_id)
+    await _race_audit(db, request, user, "delete_race", race_id, {})
+    return SuccessResponse(data=None, message="Lomba dihapus")
+
+
+@router.post(
+    "/athletes/{athlete_id}/races/{race_id}/files", response_model=SuccessResponse[RaceFileOut], status_code=201,
+)
+@limiter.limit(_upload_rate_limit, key_func=_user_or_ip_key)
+async def add_race_file(
+    athlete_id: uuid.UUID, race_id: uuid.UUID, request: Request, file: UploadFile = File(...),
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    row, idx = await service.add_race_file(db, user, athlete_id, race_id, file)
+    await _race_audit(
+        db, request, user, "upload_race_file", row.id,
+        {"kind": "race", "content_type": row.content_type, "size_bucket": storage.size_bucket(row.size_bytes)},
+    )
+    return SuccessResponse(data=service.race_file_out(row, idx), message="Lampiran ditambahkan")
+
+
+@router.delete(
+    "/athletes/{athlete_id}/races/{race_id}/files/{file_id}", response_model=SuccessResponse[None],
+)
+async def delete_race_file(
+    athlete_id: uuid.UUID, race_id: uuid.UUID, file_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    await service.delete_race_file(db, user, athlete_id, race_id, file_id)
+    await _race_audit(db, request, user, "delete_race_file", file_id, {"kind": "race"})
+    return SuccessResponse(data=None, message="Lampiran dihapus")
+
+
+@router.get("/athletes/{athlete_id}/races/{race_id}/files/{file_id}")
+async def race_file(
+    athlete_id: uuid.UUID, race_id: uuid.UUID, file_id: uuid.UUID,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    file_row, path = await service.get_race_file(db, user, athlete_id, race_id, file_id)
+    ext = "jpg" if file_row.has_thumb else file_row.ext
+    return _serve_file(path, file_row.content_type, f"lampiran-lomba.{ext}")
 
 
 # ── Keluarga & akses, Tahap 2: anggota & undangan (papan 3.8/3.8b) ──────────

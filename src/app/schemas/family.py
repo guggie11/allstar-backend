@@ -377,3 +377,128 @@ class AcceptLoginIn(BaseModel):
     token: str
     email: str
     password: str
+
+
+# ── Riwayat lomba (desain v6, papan 3.6) ────────────────────────────────────
+# Input fields are intentionally loose (plain str/float, not Literal/date):
+# all domain validation happens in the service layer so every failure can
+# carry the contract's own error code (RACE_NAME_REQUIRED, RACE_DATE_INVALID,
+# ...) in the house AppException JSON shape, the same way upload_document's
+# valid_until is parsed (router._parse_valid_until) instead of relying on
+# FastAPI's generic pydantic 422 body.
+
+class RaceResultIn(BaseModel):
+    """POST .../races/results: find-or-create the race, then add one result.
+
+    No `max_length` here on purpose: a pydantic Field(max_length=...)
+    violation comes back as FastAPI's generic `{"detail": [...]}` body, not
+    the house AppException JSON every other race error uses. Length is
+    checked in the service instead (RACE_NAME_TOO_LONG / _LOCATION_TOO_LONG
+    / _RESULT_TOO_LONG), after the same trim the validators below do.
+    """
+
+    name: str | None = None
+    date: str | None = None
+    location: str | None = None
+    event: str | None = None
+    time_seconds: float | None = None
+    result_text: str | None = None
+    rank: int | None = None
+    field_size: int | None = None
+    medal: str | None = None
+
+    @field_validator("name", "location", "result_text", mode="before")
+    @classmethod
+    def _trim(cls, v: str | None) -> str | None:
+        return _clean(v)
+
+
+class RaceUpdateIn(BaseModel):
+    """PATCH .../races/{race_id}: name/date/location only (contract §API)."""
+
+    name: str | None = None
+    date: str | None = None
+    location: str | None = None
+
+    @field_validator("name", "location", mode="before")
+    @classmethod
+    def _trim(cls, v: str | None) -> str | None:
+        return _clean(v)
+
+
+class RaceResultUpdateIn(BaseModel):
+    """PATCH .../races/{race_id}/results/{result_id}: every result field, all optional."""
+
+    event: str | None = None
+    time_seconds: float | None = None
+    result_text: str | None = None
+    rank: int | None = None
+    field_size: int | None = None
+    medal: str | None = None
+
+    @field_validator("result_text", mode="before")
+    @classmethod
+    def _trim(cls, v: str | None) -> str | None:
+        return _clean(v)
+
+
+class RaceResultOut(BaseModel):
+    id: uuid.UUID
+    event: str
+    event_label: str
+    time_ms: int | None
+    result_label: str
+    rank: int | None
+    field_size: int | None
+    rank_label: str
+    medal: str | None
+    is_pb_new: bool
+
+
+class RaceFileOut(BaseModel):
+    id: uuid.UUID
+    content_type: str
+    is_pdf: bool
+    label: str
+
+
+class RaceOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    date: date
+    location: str | None
+    discipline: Literal["Speed", "Slalom", "Campuran"]
+    coach_note: str | None
+    best_label: str
+    results: list[RaceResultOut]
+    files: list[RaceFileOut]
+
+
+class RacePbOut(BaseModel):
+    ms: int
+    sub_text: str | None
+
+
+class RaceMedalsOut(BaseModel):
+    emas: int
+    perak: int
+    perunggu: int
+
+
+class RaceStatsOut(BaseModel):
+    races: int
+    medals: RaceMedalsOut
+    pb_200: RacePbOut | None
+
+
+class PbChartPointOut(BaseModel):
+    race_id: uuid.UUID
+    date: date
+    ms: int
+
+
+class RacesPageOut(BaseModel):
+    stats: RaceStatsOut
+    pb_chart: list[PbChartPointOut]
+    years: list[int]
+    races: list[RaceOut]
