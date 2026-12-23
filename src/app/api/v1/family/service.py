@@ -26,10 +26,16 @@ from app.core.exceptions import AppException
 from app.core.security import hash_password, sha256_hex, verify_password
 from app.models.family import (
     MAX_CONTACTS_PER_ATHLETE,
+    MAX_RACE_TIME_MS,
+    RACE_EVENTS,
+    RACE_MEDALS,
+    TIMED_RACE_EVENTS,
     AthleteContact,
     AthleteFile,
     AthleteInjury,
     AthleteProfile,
+    AthleteRace,
+    AthleteRaceResult,
     FamilyInvitation,
 )
 from app.models.notification import Notification
@@ -58,8 +64,19 @@ from app.schemas.family import (
     InjuryOut,
     InvitationChildBrief,
     InvitationLookupOut,
+    PbChartPointOut,
     PhotoOut,
     ProgramRef,
+    RaceFileOut,
+    RaceMedalsOut,
+    RaceOut,
+    RacePbOut,
+    RaceResultIn,
+    RaceResultOut,
+    RaceResultUpdateIn,
+    RacesPageOut,
+    RaceStatsOut,
+    RaceUpdateIn,
     SchoolOut,
 )
 
@@ -1083,3 +1100,559 @@ async def accept_login(db: AsyncSession, token: str, email: str, password: str) 
     await db.commit()
     await db.refresh(user)
     return user
+
+
+# ── Riwayat lomba (desain v6, papan 3.6) ────────────────────────────────────
+# Owner decision 1: results reported by parents count immediately — there is
+# no verification state anywhere here (contrast AthleteInjury.status, which
+# has one). Input fields arrive as plain str/float on RaceResultIn/*UpdateIn
+# so every validation failure can carry the contract's own error code
+# (RACE_NAME_REQUIRED, RACE_DATE_INVALID, ...) instead of FastAPI's generic
+# pydantic 422 body — the same reason upload_document parses valid_until by
+# hand instead of typing it as `date` on the pydantic model.
+
+_EVENT_LABELS = {
+    "sprint_200": "Sprint 200 m", "m500": "500 m", "m1000": "1.000 m",
+    "classic_slalom": "Classic slalom", "speed_slalom": "Speed slalom", "battle_slide": "Battle slide",
+}
+_EVENT_DISCIPLINE = {
+    "sprint_200": "Speed", "m500": "Speed", "m1000": "Speed",
+    "classic_slalom": "Slalom", "speed_slalom": "Slalom", "battle_slide": "Slalom",
+}
+_MEDAL_LABELS = {"emas": "Emas", "perak": "Perak", "perunggu": "Perunggu"}
+_MEDAL_RANK = {"emas": 3, "perak": 2, "perunggu": 1}
+#: contract §Owner decisions 6: historical races allowed, but not before this.
+RACE_MIN_DATE = date(2000, 1, 1)
+#: contract §Data model: "race" kind may repeat (contract §Data model: max 3, service-enforced).
+RACE_FILE_MAX = 3
+
+
+def _race_not_found() -> AppException:
+    return AppException("RACE_NOT_FOUND", "Lomba tidak ditemukan.", 404)
+
+
+def _result_not_found() -> AppException:
+    return AppException("RESULT_NOT_FOUND", "Hasil lomba tidak ditemukan.", 404)
+
+
+def _race_file_not_found() -> AppException:
+    return AppException("RACE_FILE_NOT_FOUND", "Lampiran tidak ditemukan.", 404)
+
+
+def _race_file_limit() -> AppException:
+    return AppException("RACE_FILE_LIMIT", "Maksimal 3 lampiran per lomba.", 409)
+
+
+def _name_key(name: str) -> str:
+    """Case/space-insensitive dedupe key (contract §Data model: 'lower + collapsed spaces')."""
+    return " ".join(name.split()).lower()
+
+
+def _parse_race_date(raw: str | None) -> date:
+    if raw is None or not raw.strip():
+        raise AppException("RACE_DATE_INVALID", "Tanggal lomba tidak valid.", 422)
+    try:
+        parsed = date.fromisoformat(raw.strip())
+    except ValueError:
+        raise AppException("RACE_DATE_INVALID", "Tanggal lomba tidak valid.", 422) from None
+    if parsed > club_today() or parsed < RACE_MIN_DATE:
+        raise AppException("RACE_DATE_INVALID", "Tanggal lomba tidak valid.", 422)
+    return parsed
+
+
+def _seconds_to_ms(seconds: float) -> int:
+    return round(seconds * 1000)
+
+
+def _fmt_sec_num(ms: int) -> str:
+    return f"{ms / 1000:.1f}".replace(".", ",")
+
+
+def _result_label(event: str, time_ms: int | None, result_text: str | None) -> str:
+    if event in TIMED_RACE_EVENTS:
+        return f"{_fmt_sec_num(time_ms)} dtk" if time_ms is not None else "—"
+    return result_text or "—"
+
+
+def _rank_label(rank: int | None, field_size: int | None) -> str:
+    if rank is None:
+        return "—"
+    if field_size is not None:
+        return f"{rank} dari {field_size}"
+    return str(rank)
+
+
+def _validate_result_fields(
+    event: str | None, time_seconds: float | None, result_text: str | None,
+    rank: int | None, field_size: int | None, medal: str | None,
+) -> tuple[int | None, str | None]:
+    """Validate + normalize one result's fields (contract §API error codes).
+
+    Returns (time_ms, result_text) — exactly one of which is non-None,
+    matching which kind `event` is.
+    """
+    if event not in RACE_EVENTS:
+        raise AppException("RACE_EVENT_INVALID", "Nomor lomba tidak dikenali.", 422)
+    time_ms: int | None = None
+    if event in TIMED_RACE_EVENTS:
+        if time_seconds is None or time_seconds <= 0:
+            raise AppException("RACE_TIME_REQUIRED", "Isi waktu dalam detik, mis. 24,6.", 422)
+        time_ms = _seconds_to_ms(time_seconds)
+        if time_ms >= MAX_RACE_TIME_MS:
+            raise AppException("RACE_TIME_REQUIRED", "Isi waktu dalam detik, mis. 24,6.", 422)
+        result_text = None
+    else:
+        if not result_text:
+            raise AppException("RACE_RESULT_REQUIRED", "Isi hasil lomba.", 422)
+    if rank is not None and rank < 1:
+        raise AppException("RACE_RANK_INVALID", "Peringkat tidak valid.", 422)
+    if field_size is not None and (rank is None or field_size < rank):
+        raise AppException("RACE_RANK_INVALID", "Peringkat tidak valid.", 422)
+    if medal is not None and medal not in RACE_MEDALS:
+        raise AppException("RACE_MEDAL_INVALID", "Pilih medali yang valid.", 422)
+    return time_ms, result_text
+
+
+async def _find_race(db: AsyncSession, athlete_id: uuid.UUID, name_key: str, race_date_: date) -> AthleteRace | None:
+    return (
+        await db.execute(
+            select(AthleteRace).where(
+                AthleteRace.athlete_id == athlete_id, AthleteRace.name_key == name_key,
+                AthleteRace.race_date == race_date_,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def _own_race(db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID) -> tuple[Athlete, AthleteRace]:
+    athlete = await _own_athlete(db, user, athlete_id)
+    race = await db.get(AthleteRace, race_id)
+    if race is None or race.athlete_id != athlete.id:
+        raise _race_not_found()
+    return athlete, race
+
+
+async def _own_race_for_update(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID,
+) -> tuple[Athlete, AthleteRace]:
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    race = await db.get(AthleteRace, race_id)
+    if race is None or race.athlete_id != athlete.id:
+        raise _race_not_found()
+    return athlete, race
+
+
+async def _own_race_result(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID, result_id: uuid.UUID,
+) -> tuple[Athlete, AthleteRace, AthleteRaceResult]:
+    athlete, race = await _own_race(db, user, athlete_id, race_id)
+    result = await db.get(AthleteRaceResult, result_id)
+    if result is None or result.race_id != race.id:
+        raise _result_not_found()
+    return athlete, race, result
+
+
+async def _own_race_file(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID, file_id: uuid.UUID,
+) -> tuple[Athlete, AthleteRace, AthleteFile]:
+    athlete, race = await _own_race(db, user, athlete_id, race_id)
+    file = await db.get(AthleteFile, file_id)
+    if file is None or file.race_id != race.id or file.kind != "race":
+        raise _race_file_not_found()
+    return athlete, race, file
+
+
+async def _race_files(db: AsyncSession, race_id: uuid.UUID) -> list[AthleteFile]:
+    return list(
+        (
+            await db.execute(
+                select(AthleteFile).where(AthleteFile.race_id == race_id, AthleteFile.kind == "race")
+                .order_by(AthleteFile.created_at)
+            )
+        ).scalars().all()
+    )
+
+
+async def _pb_new_map(db: AsyncSession, athlete_id: uuid.UUID) -> dict[uuid.UUID, bool]:
+    """result_id -> is_pb_new, over ALL of this athlete's timed results.
+
+    contract §PB rule: strictly lower than every EARLIER result of that
+    event (by race_date, then created_at); the first ever result of an
+    event is never PB BARU, and a tie (equal, not lower) is never PB BARU.
+    """
+    rows = (
+        await db.execute(
+            select(AthleteRaceResult)
+            .join(AthleteRace, AthleteRace.id == AthleteRaceResult.race_id)
+            .where(AthleteRace.athlete_id == athlete_id, AthleteRaceResult.event.in_(TIMED_RACE_EVENTS))
+            .order_by(AthleteRace.race_date, AthleteRaceResult.created_at)
+        )
+    ).scalars().all()
+    pb_map: dict[uuid.UUID, bool] = {}
+    best_by_event: dict[str, int] = {}
+    for result in rows:
+        best = best_by_event.get(result.event)
+        pb_map[result.id] = best is not None and result.time_ms < best
+        if best is None or result.time_ms < best:
+            best_by_event[result.event] = result.time_ms
+    return pb_map
+
+
+def _build_race_out(
+    race: AthleteRace, results: list[AthleteRaceResult], files: list[AthleteFile], pb_map: dict[uuid.UUID, bool],
+) -> RaceOut:
+    disciplines = {_EVENT_DISCIPLINE[r.event] for r in results}
+    discipline = next(iter(disciplines)) if len(disciplines) == 1 else "Campuran"
+
+    result_outs = [
+        RaceResultOut(
+            id=r.id, event=r.event, event_label=_EVENT_LABELS[r.event], time_ms=r.time_ms,
+            result_label=_result_label(r.event, r.time_ms, r.result_text), rank=r.rank, field_size=r.field_size,
+            rank_label=_rank_label(r.rank, r.field_size), medal=r.medal, is_pb_new=pb_map.get(r.id, False),
+        )
+        for r in results
+    ]
+
+    best_medal: str | None = None
+    for r in results:
+        if r.medal and _MEDAL_RANK[r.medal] > _MEDAL_RANK.get(best_medal, 0):
+            best_medal = r.medal
+    if best_medal:
+        best_label = _MEDAL_LABELS[best_medal]
+    else:
+        ranked = [r for r in results if r.rank is not None]
+        chosen = min(ranked, key=lambda r: r.rank) if ranked else results[0]
+        best_label = _result_label(chosen.event, chosen.time_ms, chosen.result_text)
+
+    file_outs = [
+        RaceFileOut(id=f.id, content_type=f.content_type, is_pdf=f.content_type == "application/pdf", label=f"Lampiran {i + 1}")
+        for i, f in enumerate(files)
+    ]
+    return RaceOut(
+        id=race.id, name=race.name, date=race.race_date, location=race.location, discipline=discipline,
+        coach_note=race.coach_note, best_label=best_label, results=result_outs, files=file_outs,
+    )
+
+
+async def _race_out(db: AsyncSession, athlete_id: uuid.UUID, race_id: uuid.UUID) -> RaceOut:
+    race = await db.get(AthleteRace, race_id)
+    results = (
+        await db.execute(
+            select(AthleteRaceResult).where(AthleteRaceResult.race_id == race_id)
+            .order_by(AthleteRaceResult.created_at)
+        )
+    ).scalars().all()
+    files = await _race_files(db, race_id)
+    pb_map = await _pb_new_map(db, athlete_id)
+    return _build_race_out(race, list(results), files, pb_map)
+
+
+async def get_races(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> RacesPageOut:
+    athlete = await _own_athlete(db, user, athlete_id)
+    races = (
+        await db.execute(
+            select(AthleteRace).where(AthleteRace.athlete_id == athlete.id)
+            .order_by(AthleteRace.race_date.desc(), AthleteRace.created_at.desc())
+        )
+    ).scalars().all()
+    race_ids = [r.id for r in races]
+
+    results_by_race: dict[uuid.UUID, list[AthleteRaceResult]] = {rid: [] for rid in race_ids}
+    files_by_race: dict[uuid.UUID, list[AthleteFile]] = {rid: [] for rid in race_ids}
+    if race_ids:
+        all_results = (
+            await db.execute(
+                select(AthleteRaceResult).where(AthleteRaceResult.race_id.in_(race_ids))
+                .order_by(AthleteRaceResult.created_at)
+            )
+        ).scalars().all()
+        for r in all_results:
+            results_by_race[r.race_id].append(r)
+        all_files = (
+            await db.execute(
+                select(AthleteFile).where(AthleteFile.race_id.in_(race_ids), AthleteFile.kind == "race")
+                .order_by(AthleteFile.created_at)
+            )
+        ).scalars().all()
+        for f in all_files:
+            files_by_race[f.race_id].append(f)
+
+    pb_map = await _pb_new_map(db, athlete.id)
+    race_outs = [_build_race_out(race, results_by_race[race.id], files_by_race[race.id], pb_map) for race in races]
+
+    medals = {"emas": 0, "perak": 0, "perunggu": 0}
+    for rs in results_by_race.values():
+        for r in rs:
+            if r.medal:
+                medals[r.medal] += 1
+
+    sprint_entries: list[tuple[AthleteRace, AthleteRaceResult]] = []
+    for race in reversed(races):  # races is desc; reverse -> ascending by race_date
+        for r in results_by_race[race.id]:
+            if r.event == "sprint_200":
+                sprint_entries.append((race, r))
+    pb_chart = [PbChartPointOut(race_id=race.id, date=race.race_date, ms=r.time_ms) for race, r in sprint_entries]
+
+    pb_200 = None
+    if sprint_entries:
+        overall_best = min(r.time_ms for _race, r in sprint_entries)
+        first_year = min(race.race_date.year for race, _r in sprint_entries)
+        first_year_best = min(r.time_ms for race, r in sprint_entries if race.race_date.year == first_year)
+        diff_ms = first_year_best - overall_best
+        sub_text = None
+        if diff_ms != 0:
+            sign = "−" if diff_ms > 0 else "+"
+            sub_text = f"dtk · {sign}{_fmt_sec_num(abs(diff_ms))} sejak {first_year}"
+        pb_200 = RacePbOut(ms=overall_best, sub_text=sub_text)
+
+    years = sorted({race.race_date.year for race in races}, reverse=True)
+    return RacesPageOut(
+        stats=RaceStatsOut(races=len(races), medals=RaceMedalsOut(**medals), pb_200=pb_200),
+        pb_chart=pb_chart, years=years, races=race_outs,
+    )
+
+
+async def _find_or_create_race(
+    db: AsyncSession, athlete: Athlete, user: User, name: str, name_key: str, race_date_: date, location: str | None,
+) -> tuple[AthleteRace, bool]:
+    existing = await _find_race(db, athlete.id, name_key, race_date_)
+    if existing is not None:
+        return existing, False
+    race = AthleteRace(
+        id=uuid.uuid4(), athlete_id=athlete.id, name=name, name_key=name_key, race_date=race_date_,
+        location=location, created_by=user.id,
+    )
+    try:
+        # The lookup above has a race window (two requests both miss it
+        # before either inserts); uq_athlete_races_name_date is the real
+        # guarantee — the loser rolls back only its SAVEPOINT and re-reads
+        # the winner's committed row, so "same new race" concurrently always
+        # ends in exactly one race, not an error (contract §Tests).
+        async with db.begin_nested():
+            db.add(race)
+            await db.flush()
+        return race, True
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        existing = await _find_race(db, athlete.id, name_key, race_date_)
+        if existing is None:
+            raise
+        return existing, False
+
+
+async def add_race_result(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, body: RaceResultIn,
+) -> tuple[RaceOut, bool]:
+    """contract §API POST .../races/results: find-or-create the race (by
+    name_key + date), then add one result. Returns (race, was_new_race).
+    """
+    athlete = await _own_athlete_for_update(db, user, athlete_id)
+    name = (body.name or "").strip()
+    if not name:
+        raise AppException("RACE_NAME_REQUIRED", "Isi nama lomba dulu.", 422)
+    race_date_ = _parse_race_date(body.date)
+    time_ms, result_text = _validate_result_fields(
+        body.event, body.time_seconds, body.result_text, body.rank, body.field_size, body.medal,
+    )
+    name_key = _name_key(name)
+    race, was_new = await _find_or_create_race(db, athlete, user, name, name_key, race_date_, body.location)
+
+    result = AthleteRaceResult(
+        id=uuid.uuid4(), race_id=race.id, event=body.event, time_ms=time_ms, result_text=result_text,
+        rank=body.rank, field_size=body.field_size, medal=body.medal,
+    )
+    try:
+        # Same reasoning as `_find_or_create_race`: uq_athlete_race_results_race_event
+        # is what actually decides "same event twice in one race" under
+        # concurrency, not just this request's own earlier reads.
+        async with db.begin_nested():
+            db.add(result)
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        raise AppException("RACE_EVENT_EXISTS", "Nomor ini sudah ada di lomba yang sama.", 409) from None
+
+    await db.commit()
+    return await _race_out(db, athlete.id, race.id), was_new
+
+
+async def update_race(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID, body: RaceUpdateIn,
+) -> tuple[RaceOut, list[str]]:
+    athlete, race = await _own_race_for_update(db, user, athlete_id, race_id)
+    new_name = race.name if body.name is None else body.name
+    if body.name is not None and not new_name:
+        raise AppException("RACE_NAME_REQUIRED", "Isi nama lomba dulu.", 422)
+    new_date = race.race_date if body.date is None else _parse_race_date(body.date)
+    new_location = race.location if body.location is None else body.location
+    new_name_key = _name_key(new_name)
+
+    changed = [
+        f for f, before, after in (
+            ("name", race.name, new_name), ("date", race.race_date, new_date), ("location", race.location, new_location),
+        ) if before != after
+    ]
+
+    if new_name_key != race.name_key or new_date != race.race_date:
+        conflict = await _find_race(db, athlete.id, new_name_key, new_date)
+        if conflict is not None and conflict.id != race.id:
+            raise AppException("RACE_EXISTS", "Sudah ada lomba dengan nama dan tanggal ini.", 409)
+
+    try:
+        async with db.begin_nested():
+            race.name, race.name_key, race.race_date, race.location = new_name, new_name_key, new_date, new_location
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        raise AppException("RACE_EXISTS", "Sudah ada lomba dengan nama dan tanggal ini.", 409) from None
+
+    await db.commit()
+    return await _race_out(db, athlete.id, race.id), changed
+
+
+async def update_race_result(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID, result_id: uuid.UUID,
+    body: RaceResultUpdateIn,
+) -> tuple[RaceOut, list[str]]:
+    athlete, race, result = await _own_race_result(db, user, athlete_id, race_id, result_id)
+    new_event = result.event if body.event is None else body.event
+
+    if body.time_seconds is not None:
+        time_seconds = body.time_seconds
+    elif new_event == result.event and result.time_ms is not None:
+        time_seconds = result.time_ms / 1000
+    else:
+        time_seconds = None
+
+    if body.result_text is not None:
+        result_text = body.result_text
+    elif new_event == result.event:
+        result_text = result.result_text
+    else:
+        result_text = None
+
+    new_rank = result.rank if body.rank is None else body.rank
+    new_field_size = result.field_size if body.field_size is None else body.field_size
+    new_medal = result.medal if body.medal is None else body.medal
+    time_ms, result_text = _validate_result_fields(new_event, time_seconds, result_text, new_rank, new_field_size, new_medal)
+
+    before = {
+        "event": result.event, "rank": result.rank, "field_size": result.field_size, "medal": result.medal,
+        "time_ms": result.time_ms, "result_text": result.result_text,
+    }
+    try:
+        async with db.begin_nested():
+            result.event, result.time_ms, result.result_text = new_event, time_ms, result_text
+            result.rank, result.field_size, result.medal = new_rank, new_field_size, new_medal
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        raise AppException("RACE_EVENT_EXISTS", "Nomor ini sudah ada di lomba yang sama.", 409) from None
+
+    after = {
+        "event": result.event, "rank": result.rank, "field_size": result.field_size, "medal": result.medal,
+        "time_ms": result.time_ms, "result_text": result.result_text,
+    }
+    changed = [f for f in before if before[f] != after[f]]
+    await db.commit()
+    return await _race_out(db, athlete.id, race.id), changed
+
+
+async def delete_race_result(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID, result_id: uuid.UUID,
+) -> tuple[uuid.UUID, bool]:
+    """contract §API: deleting the last result deletes the race (and its
+    files). Returns (race_id, race_deleted).
+    """
+    athlete, race, result = await _own_race_result(db, user, athlete_id, race_id, result_id)
+    race_id_value = race.id
+    await db.delete(result)
+    await db.flush()
+    remaining = (await db.execute(select(AthleteRaceResult.id).where(AthleteRaceResult.race_id == race.id))).first()
+    race_deleted = remaining is None
+    files: list[AthleteFile] = []
+    if race_deleted:
+        files = await _race_files(db, race.id)
+        await db.delete(race)
+    await db.commit()
+    for f in files:
+        storage.remove_file(athlete.id, f.id, f.ext, f.has_thumb)
+    return race_id_value, race_deleted
+
+
+async def delete_race(db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID) -> None:
+    athlete, race = await _own_race(db, user, athlete_id, race_id)
+    files = await _race_files(db, race.id)
+    await db.delete(race)
+    await db.commit()
+    for f in files:
+        storage.remove_file(athlete.id, f.id, f.ext, f.has_thumb)
+
+
+async def _race_file_count(db: AsyncSession, race_id: uuid.UUID) -> int:
+    rows = await db.execute(select(AthleteFile.id).where(AthleteFile.race_id == race_id, AthleteFile.kind == "race"))
+    return len(rows.all())
+
+
+async def add_race_file(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID, upload,
+) -> tuple[AthleteFile, int]:
+    """The athlete row is locked for the whole check-then-insert — same
+    shape as add_contact's cap / add_photo's gallery cap. Returns (file, idx)
+    where idx is the attachment's 1-based position for its label.
+    """
+    athlete, race = await _own_race_for_update(db, user, athlete_id, race_id)
+    count = await _race_file_count(db, race.id)
+    if count >= RACE_FILE_MAX:
+        raise _race_file_limit()
+
+    raw = await storage.read_upload_capped(upload)
+    file_id = uuid.uuid4()
+    if storage.is_pdf(raw):
+        storage.save_pdf_file(athlete.id, file_id, raw)
+        content_type, ext, width, height, has_thumb = "application/pdf", "pdf", None, None, False
+    else:
+        processed = storage.detect_and_process_image(raw)
+        storage.save_image_files(athlete.id, file_id, processed)
+        content_type, ext = "image/jpeg", "jpg"
+        width, height, has_thumb = processed.width, processed.height, True
+
+    row = AthleteFile(
+        id=file_id, athlete_id=athlete.id, race_id=race.id, kind="race", content_type=content_type, ext=ext,
+        size_bytes=len(raw), width=width, height=height, has_thumb=has_thumb, valid_until=None, is_cover=False,
+        uploaded_by=user.id,
+    )
+    try:
+        db.add(row)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        storage.remove_file(athlete.id, file_id, ext, has_thumb)
+        raise
+    await db.refresh(row)
+    return row, count + 1
+
+
+def race_file_out(file: AthleteFile, idx: int) -> RaceFileOut:
+    return RaceFileOut(id=file.id, content_type=file.content_type, is_pdf=file.content_type == "application/pdf", label=f"Lampiran {idx}")
+
+
+async def delete_race_file(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID, file_id: uuid.UUID,
+) -> AthleteFile:
+    athlete, race, file = await _own_race_file(db, user, athlete_id, race_id, file_id)
+    await db.delete(file)
+    await db.commit()
+    storage.remove_file(athlete.id, file.id, file.ext, file.has_thumb)
+    return file
+
+
+async def get_race_file(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, race_id: uuid.UUID, file_id: uuid.UUID,
+):
+    athlete, race, file = await _own_race_file(db, user, athlete_id, race_id, file_id)
+    return file, storage.file_path(athlete.id, file.id, file.ext)
