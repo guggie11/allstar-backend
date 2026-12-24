@@ -380,3 +380,176 @@ class TestAcceptInvitation:
             json={"token": raw_token, "password": "weak"},
         )
         assert resp.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# GET /auth/invitations/lookup (polesan-undangan §3)
+# ---------------------------------------------------------------------------
+class TestUserInvitationLookup:
+    async def _create_pending_user_with_invitation(self, test_db):
+        """Same helper shape as TestAcceptInvitation, duplicated here so this
+
+        class stays self-contained if either is moved later.
+        """
+        import os
+        import uuid
+        from datetime import UTC, datetime, timedelta
+        from hashlib import sha256
+
+        from app.models.user import User, UserInvitation
+
+        user = User(
+            id=uuid.uuid4(),
+            name="Coach Budi",
+            email=f"coach-{uuid.uuid4().hex[:8]}@example.com",
+            password_hash=None,
+            status="pending",
+            is_verified=False,
+        )
+        test_db.add(user)
+        await test_db.flush()
+
+        raw_token = os.urandom(32).hex()
+        token_hash = sha256(raw_token.encode()).hexdigest()
+        invitation = UserInvitation(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            token_hash=token_hash,
+            expires_at=datetime.now(UTC).replace(tzinfo=None) + timedelta(days=7),
+        )
+        test_db.add(invitation)
+        await test_db.commit()
+        await test_db.refresh(user)
+        return user, raw_token, invitation
+
+    async def test_lookup_valid_invitation(self, async_client, test_db):
+        user, raw_token, invitation = await self._create_pending_user_with_invitation(test_db)
+        resp = await async_client.get(
+            "/api/v1/auth/invitations/lookup", params={"token": raw_token}
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert data["email"] == user.email
+        assert data["name"] == user.name
+        assert "expires_at" in data
+        # Token itself must never be echoed back.
+        assert raw_token not in resp.text
+
+    async def test_lookup_used_invitation_is_invalid(self, async_client, test_db):
+        user, raw_token, invitation = await self._create_pending_user_with_invitation(test_db)
+        invitation.used_at = invitation.expires_at  # any non-null timestamp marks it used
+        await test_db.commit()
+
+        resp = await async_client.get(
+            "/api/v1/auth/invitations/lookup", params={"token": raw_token}
+        )
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "AUTH_INVALID_INVITATION_TOKEN"
+
+    async def test_lookup_expired_invitation(self, async_client, test_db):
+        import os
+        import uuid
+        from datetime import UTC, datetime, timedelta
+        from hashlib import sha256
+
+        from app.models.user import User, UserInvitation
+
+        user = User(
+            id=uuid.uuid4(),
+            name="Coach Expired",
+            email=f"coach-expired-{uuid.uuid4().hex[:8]}@example.com",
+            password_hash=None,
+            status="pending",
+            is_verified=False,
+        )
+        test_db.add(user)
+        await test_db.flush()
+
+        raw_token = os.urandom(32).hex()
+        token_hash = sha256(raw_token.encode()).hexdigest()
+        invitation = UserInvitation(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            token_hash=token_hash,
+            expires_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1),
+        )
+        test_db.add(invitation)
+        await test_db.commit()
+
+        resp = await async_client.get(
+            "/api/v1/auth/invitations/lookup", params={"token": raw_token}
+        )
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "AUTH_INVITATION_EXPIRED"
+
+    async def test_lookup_unknown_token(self, async_client, test_db):
+        resp = await async_client.get(
+            "/api/v1/auth/invitations/lookup", params={"token": "nosuchtoken123"}
+        )
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "AUTH_INVALID_INVITATION_TOKEN"
+
+    async def test_lookup_rate_limited(self, async_client, test_db, monkeypatch):
+        """30/minute like family's equivalent public lookup (one shared limiter)."""
+        import app.api.v1.auth.router as auth_router_module
+
+        original_enabled = auth_router_module.limiter.enabled
+        auth_router_module.limiter.enabled = True
+        try:
+            responses = [
+                await async_client.get(
+                    "/api/v1/auth/invitations/lookup", params={"token": "ratelimittoken"}
+                )
+                for _ in range(31)
+            ]
+            assert responses[-1].status_code == 429, responses[-1].text
+        finally:
+            auth_router_module.limiter.enabled = original_enabled
+            auth_router_module.limiter.reset()
+
+    async def test_sabotage_skip_the_expiry_check_would_let_an_expired_token_through(
+        self, async_client, test_db, monkeypatch
+    ):
+        """If lookup_user_invitation's clock were broken (reporting a time
+
+        before the invitation's real expiry), an already-expired invitation
+        would show a real email instead of 400 AUTH_INVITATION_EXPIRED — the
+        test above (test_lookup_expired_invitation) is what would catch it.
+        """
+        import os
+        import uuid
+        from datetime import UTC, datetime, timedelta
+        from hashlib import sha256
+
+        from app.api.v1.auth import service as auth_service
+        from app.models.user import User, UserInvitation
+
+        user = User(
+            id=uuid.uuid4(),
+            name="Coach Sabotage",
+            email=f"coach-sabotage-{uuid.uuid4().hex[:8]}@example.com",
+            password_hash=None,
+            status="pending",
+            is_verified=False,
+        )
+        test_db.add(user)
+        await test_db.flush()
+
+        raw_token = os.urandom(32).hex()
+        token_hash = sha256(raw_token.encode()).hexdigest()
+        real_expiry = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)  # already expired
+        invitation = UserInvitation(
+            id=uuid.uuid4(), user_id=user.id, token_hash=token_hash, expires_at=real_expiry,
+        )
+        test_db.add(invitation)
+        await test_db.commit()
+
+        # Sabotage: the clock the expiry check reads from reports a time
+        # before the invitation's real expiry — equivalent to the expiry
+        # comparison being skipped/broken.
+        monkeypatch.setattr(auth_service, "_now", lambda: real_expiry - timedelta(hours=1))
+
+        resp = await async_client.get(
+            "/api/v1/auth/invitations/lookup", params={"token": raw_token}
+        )
+        assert resp.status_code == 200, "sabotage should have let an expired token through"

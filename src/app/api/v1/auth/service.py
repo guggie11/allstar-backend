@@ -439,6 +439,40 @@ async def accept_invitation(db: AsyncSession, token: str, new_password: str) -> 
     await db.commit()
 
 
+async def lookup_user_invitation(db: AsyncSession, token: str) -> tuple[User, datetime]:
+    """Read-only lookup for /accept-invitation (polesan-undangan §3): same
+
+    validity rules as accept_invitation (unused + unexpired), same error
+    codes on failure — no enumeration beyond what accept-invitation already
+    reveals (used/unknown both read as AUTH_INVALID_INVITATION_TOKEN; only
+    expired gets its own code, exactly like accept_invitation). The raw
+    token is hashed immediately and never logged. Returns (user, expires_at).
+    """
+    token_hash = sha256_hex(token)
+    from app.models.user import UserInvitation
+
+    result = await db.execute(
+        select(UserInvitation).where(
+            UserInvitation.token_hash == token_hash,
+            UserInvitation.used_at.is_(None),
+        )
+    )
+    invitation = result.scalar_one_or_none()
+
+    if not invitation:
+        raise exc.auth_invalid_invitation_token()
+
+    if invitation.expires_at < _now():
+        raise exc.auth_invitation_expired()
+
+    user_result = await db.execute(select(User).where(User.id == invitation.user_id))
+    user = user_result.scalar_one_or_none()
+    if not user:
+        raise exc.auth_user_not_found()
+
+    return user, invitation.expires_at
+
+
 async def validate_user_invitation_token(db: AsyncSession, token: str) -> uuid.UUID | None:
     """Read-only check before sending the browser to Google (undangan-google.md
 

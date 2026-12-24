@@ -28,6 +28,7 @@ from app.schemas.auth import (
     RoleBrief,
     TokenResponse,
     UserBriefResponse,
+    UserInvitationLookupOut,
     UserResponse,
 )
 from app.schemas.common import SuccessResponse
@@ -268,6 +269,28 @@ async def accept_invitation(
 ):
     await service.accept_invitation(db, body.token, body.password)
     return SuccessResponse(data=None, message="Password berhasil dibuat, silakan login")
+
+
+# ── Publik: lihat email sebelum submit (/accept-invitation, polesan-undangan §3) ──
+
+
+@router.get("/invitations/lookup", response_model=SuccessResponse[UserInvitationLookupOut])
+@limiter.limit("30/minute")
+async def lookup_user_invitation(
+    request: Request,
+    token: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Read-only, unauthenticated — same rate limit as family's equivalent
+
+    lookup endpoint (one limiter instance, see app.api.v1.family.router).
+    Never logs the raw token (service hashes it before any query).
+    """
+    user, expires_at = await service.lookup_user_invitation(db, token)
+    return SuccessResponse(
+        data=UserInvitationLookupOut(email=user.email, name=user.name, expires_at=expires_at),
+        message="OK",
+    )
 
 
 @router.get("/me", response_model=SuccessResponse[UserResponse])
