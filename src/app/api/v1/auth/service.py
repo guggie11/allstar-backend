@@ -469,6 +469,10 @@ async def lookup_user_invitation(db: AsyncSession, token: str) -> tuple[User, da
     user = user_result.scalar_one_or_none()
     if not user:
         raise exc.auth_user_not_found()
+    # An account the admin disabled cannot accept (see _reject_if_account_disabled),
+    # so the lookup must not reveal its name/email either: read as an unusable link.
+    if user.status in ("inactive", "suspended"):
+        raise exc.auth_invalid_invitation_token()
 
     return user, invitation.expires_at
 

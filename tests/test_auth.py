@@ -446,6 +446,19 @@ class TestUserInvitationLookup:
         assert resp.status_code == 400
         assert resp.json()["error"]["code"] == "AUTH_INVALID_INVITATION_TOKEN"
 
+    async def test_lookup_disabled_account_reveals_nothing(self, async_client, test_db):
+        user, raw_token, _invitation = await self._create_pending_user_with_invitation(test_db)
+        user.status = "inactive"  # admin disabled the account before it was accepted
+        await test_db.commit()
+
+        resp = await async_client.get(
+            "/api/v1/auth/invitations/lookup", params={"token": raw_token}
+        )
+        assert resp.status_code == 400
+        body = resp.json()
+        assert body["error"]["code"] == "AUTH_INVALID_INVITATION_TOKEN"
+        assert user.email not in resp.text and user.name not in resp.text
+
     async def test_lookup_expired_invitation(self, async_client, test_db):
         import os
         import uuid
