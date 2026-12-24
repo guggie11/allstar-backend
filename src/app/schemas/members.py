@@ -43,6 +43,10 @@ class MemberListItem(BaseModel):
     coach: MemberCoachRef | None
     status: MemberStatus
     since: UTCDateTime
+    #: Hadir% over the last 3 months (contract anggota-hadir.md), computed by
+    #: the backend for every member including nonaktif — the frontend is the
+    #: one that shows "—" for nonaktif/null, not this field.
+    attendance_pct: int | None = None
 
 
 class MemberListOut(BaseModel):
@@ -146,6 +150,10 @@ class MemberDetailOut(BaseModel):
     cuti_note: str | None
     nonaktif_reason: str | None
     history: list[MemberEventOut]
+    #: Hadir% over the last 3 months (contract anggota-hadir.md); null when
+    #: there is no countable (sent) session yet. Computed for nonaktif too —
+    #: the frontend shows "—" for nonaktif/null, not this field.
+    attendance_pct: int | None = None
 
 
 class MemberMoveIn(BaseModel):
