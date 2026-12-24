@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core import exceptions as exc
+from app.core.exceptions import AppException
 from app.core.security import (
     create_access_token,
     create_raw_refresh_token,
@@ -21,6 +22,18 @@ from app.models.user import EmailVerification, PasswordHistory, PasswordReset, U
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _reject_if_account_disabled(user: User) -> None:
+    """Shared guard for both coach/pegawai invite-accept paths (password and
+
+    Google): an admin may have disabled the account between the invite being
+    sent and it being accepted — refuse before anything is touched, same
+    ACCOUNT_DISABLED code/status family/service.py's accept_google already
+    uses for family invites.
+    """
+    if user.status in ("inactive", "suspended"):
+        raise AppException("ACCOUNT_DISABLED", "Akun ini sedang dinonaktifkan. Hubungi pengurus klub.", 403)
 
 
 async def register_user(db: AsyncSession, name: str, email: str, password: str) -> tuple[User, str]:
@@ -413,6 +426,8 @@ async def accept_invitation(db: AsyncSession, token: str, new_password: str) -> 
     if not user:
         raise exc.auth_user_not_found()
 
+    _reject_if_account_disabled(user)
+
     # Update user: set password, activate, verify
     user.password_hash = hash_password(new_password)
     user.status = "active"
@@ -422,3 +437,63 @@ async def accept_invitation(db: AsyncSession, token: str, new_password: str) -> 
     invitation.used_at = _now()
 
     await db.commit()
+
+
+async def validate_user_invitation_token(db: AsyncSession, token: str) -> uuid.UUID | None:
+    """Read-only check before sending the browser to Google (undangan-google.md
+
+    §Backend point 1, kind=account): is this invitation still usable? The real,
+    race-safe check happens again in accept_invitation_google with a row lock.
+    """
+    from app.models.user import UserInvitation
+
+    token_hash = sha256_hex(token)
+    inv = (
+        await db.execute(
+            select(UserInvitation).where(
+                UserInvitation.token_hash == token_hash, UserInvitation.used_at.is_(None)
+            )
+        )
+    ).scalar_one_or_none()
+    if inv is None or inv.expires_at < _now():
+        return None
+    return inv.id
+
+
+async def accept_invitation_google(db: AsyncSession, invitation_id: uuid.UUID, email: str, oauth_id: str) -> User:
+    """Accept a coach/pegawai (UserInvitation) invite with Google (undangan-google.md
+
+    §Backend point 2, kind=account): the invited user must be the token's user —
+    activate, verify, link the Google id, mark the invitation used, one commit.
+    Raises oauth.InviteEmailMismatch before anything is touched when the Google
+    account's email isn't the invited user's email.
+    """
+    from app.api.v1.auth.oauth import InviteEmailMismatch
+    from app.models.user import UserInvitation
+
+    inv = (
+        await db.execute(
+            select(UserInvitation).where(UserInvitation.id == invitation_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if inv is None or inv.used_at is not None:
+        raise exc.auth_invalid_invitation_token()
+    if inv.expires_at < _now():
+        raise exc.auth_invitation_expired()
+
+    user = (await db.execute(select(User).where(User.id == inv.user_id).with_for_update())).scalar_one_or_none()
+    if not user:
+        raise exc.auth_user_not_found()
+    if email != user.email.strip().lower():
+        raise InviteEmailMismatch(user.email)
+
+    _reject_if_account_disabled(user)
+
+    user.status = "active"
+    user.is_verified = True
+    user.oauth_provider = "google"
+    user.oauth_id = oauth_id
+    inv.used_at = _now()
+    await db.commit()
+    await db.refresh(user)
+    return user
