@@ -158,7 +158,7 @@ async def ensure_week(db: AsyncSession, monday: date) -> None:
     slots = (
         await db.execute(
             select(ProgramSlot).join(Program, Program.id == ProgramSlot.program_id)
-            .where(Program.is_active.is_(True))
+            .where(Program.is_active.is_(True), ProgramSlot.is_active.is_(True))
         )
     ).scalars().all()
 
@@ -186,13 +186,43 @@ async def ensure_week(db: AsyncSession, monday: date) -> None:
     if not missing:
         return
 
+    # Consistent lock order, Program before Slot (review M2): a schedule
+    # edit (`_apply_slots_safely`) always locks the program row before any
+    # of its slot rows; inserting a session here implicitly takes a lock
+    # on its program_id FK too (Postgres checks referential integrity),
+    # so taking that same Program lock explicitly, and first, here avoids
+    # a deadlock against a concurrent edit doing Program-then-Slot while
+    # this function did Slot-then-(implicit)Program.
+    program_ids = sorted({slot.program_id for slot, _ in missing})
+    await db.execute(
+        select(Program.id).where(Program.id.in_(program_ids)).order_by(Program.id).with_for_update()
+    )
+
     plan_keys = {
         (slot.class_level_id, slot.program_id, d.replace(day=1))
         for slot, d in missing if slot.class_level_id is not None
     }
     plan_lookup = await _plan_session_lookup(db, plan_keys)
 
-    for slot, d in missing:
+    # Consistent lock order (by slot id): two ensure_week calls racing over
+    # overlapping weeks, or this against a program schedule edit (which
+    # locks the same slot rows in the same order in `_apply_slots_safely`),
+    # always acquire their row locks in the same relative order —
+    # serialized, never deadlocked.
+    for slot, d in sorted(missing, key=lambda pair: pair[0].id):
+        # Freshly re-check is_active right before inserting, inside the
+        # same lock: a slot deactivated by a concurrent schedule edit after
+        # the bulk read above (but before this point) must not get a new
+        # session created for it (kontrak kelola-pelatihan-v7.md §M2 — the
+        # original bug this closes: `slots` above is a snapshot that can go
+        # stale while this loop runs).
+        still_active = (
+            await db.execute(
+                select(ProgramSlot.is_active).where(ProgramSlot.id == slot.id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not still_active:
+            continue
         plan_session_id = None
         if slot.class_level_id is not None:
             plan_session_id = plan_lookup.get(

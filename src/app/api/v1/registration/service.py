@@ -869,7 +869,11 @@ async def _representative_slot(
     since from the caller's side both mean "that is not one of the options
     you were shown".
     """
-    slots = (await db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program_id))).scalars().all()
+    slots = (
+        await db.execute(
+            select(ProgramSlot).where(ProgramSlot.program_id == program_id, ProgramSlot.is_active.is_(True))
+        )
+    ).scalars().all()
     for rep, level_name in await _trial_slot_groups(db, list(slots)):
         if rep.id == program_slot_id:
             return rep, level_name
@@ -932,7 +936,11 @@ async def list_trial_slots(db: AsyncSession, athlete_id: uuid.UUID) -> list[Tria
     athlete = await _admin_athlete(db, athlete_id)
     # Queried, not athlete.program.slots: an expired relationship would lazy-load
     # outside the async context (MissingGreenlet).
-    slots = (await db.execute(select(ProgramSlot).where(ProgramSlot.program_id == athlete.program_id))).scalars().all()
+    slots = (
+        await db.execute(
+            select(ProgramSlot).where(ProgramSlot.program_id == athlete.program_id, ProgramSlot.is_active.is_(True))
+        )
+    ).scalars().all()
     groups = await _trial_slot_groups(db, list(slots))
     today = club_today()
     window = trial_window(today)
@@ -1456,7 +1464,11 @@ async def _first_session(
 ) -> tuple[ProgramSlot | None, date | None]:
     """Tahap B §API decision: earliest date >= tomorrow of a slot of the program
     whose class_level_id is `level_id` or NULL (venue any); (None, None) when none."""
-    slots = (await db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program_id))).scalars().all()
+    slots = (
+        await db.execute(
+            select(ProgramSlot).where(ProgramSlot.program_id == program_id, ProgramSlot.is_active.is_(True))
+        )
+    ).scalars().all()
     return _first_session_from_slots(list(slots), level_id)
 
 
@@ -1598,10 +1610,13 @@ async def _placement_out(
     # Step 4 preview, one entry per active level — same helpers as decision
     # time, computed against the slots already loaded on athlete.program (no
     # query per level); kept (harmlessly) after a decision is saved too.
-    all_slots = list(athlete.program.slots) if athlete.program is not None else []
+    # (athlete.program.slots is already active-only — a deactivated slot
+    # must never offer a first session, kontrak kelola-pelatihan-v7.md §0
+    # follow-up review, 24 Des 2026.)
+    program_slots = list(athlete.program.slots) if athlete.program is not None else []
     options = []
     for lv in await _active_levels(db):
-        lv_slot, lv_date = _first_session_from_slots(all_slots, lv.id)
+        lv_slot, lv_date = _first_session_from_slots(program_slots, lv.id)
         lv_first_session = None
         if lv_slot is not None and lv_date is not None:
             lv_first_session = FirstSessionOut(

@@ -94,6 +94,21 @@ class ClassLevelResponse(ReferenceResponse):
     promo_exam: bool = True
     #: Athletes with status active and this level_id (contract §Kelas).
     member_count: int = 0
+    #: "Jadwal program terkait" on the level card (design line ~505): each
+    #: active program this level is in, with ITS OWN schedule text — a
+    #: level with "Jam berbeda" shows its own time, not the program's.
+    program_schedules: list["LevelProgramSchedule"] = []
+    #: Design "Program (bisa lebih dari satu)" toggles on the Level form —
+    #: every program (active or not) this level currently belongs to.
+    program_ids: list[uuid.UUID] = []
+
+
+class LevelProgramSchedule(BaseModel):
+    program_id: uuid.UUID
+    program_name: str
+    #: e.g. "Sab & Min 10:00–12:00 · Lucky Square Lt. 5" for a level with an
+    #: exception, same text as the program's own when there is none.
+    text: str
 
 
 class _Promotion(BaseModel):
@@ -113,6 +128,10 @@ class ClassLevelCreate(_Create, _Promotion):
     #: Coach profile ids, in the order they should be given to this level.
     coach_ids: list[uuid.UUID] = []
     discipline_ids: list[uuid.UUID] = []
+    #: Design "Program" toggles: programs this level joins on creation.
+    #: Joining a schedule-managed program creates the level's slots (program
+    #: time, no override) — kontrak kelola-pelatihan-v7.md §1.
+    program_ids: list[uuid.UUID] = []
 
 
 class ClassLevelUpdate(_Write, _Promotion):
@@ -123,6 +142,11 @@ class ClassLevelUpdate(_Write, _Promotion):
     #: Omitted = untouched; a list replaces the full set, in the given order.
     coach_ids: list[uuid.UUID] | None = None
     discipline_ids: list[uuid.UUID] | None = None
+    #: Omitted = untouched; a list replaces the full set. Leaving a program
+    #: deactivates/deletes the level's slots there (kontrak §0 safety); it
+    #: is refused (409) while the level still has ACTIVE members in that
+    #: program — they must move program first.
+    program_ids: list[uuid.UUID] | None = None
 
 
 # ── Programs ───────────────────────────────────────────────────────────────
@@ -142,31 +166,137 @@ class SlotIn(BaseModel):
         return self
 
 
+def _assert_no_duplicate_slot_keys(slots: list[SlotIn]) -> None:
+    """kontrak kelola-pelatihan-v7.md §0/§B1: two slots sharing (weekday,
+    class_level_id) would both keep generating a session every week — the
+    upsert-in-place in `_apply_slots_safely` keys on exactly that pair and
+    has no way to tell them apart, so the loser never gets cleaned up."""
+    seen = set()
+    for s in slots:
+        key = (s.weekday, s.class_level_id)
+        if key in seen:
+            day = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"][s.weekday]
+            raise ValueError(
+                f"Ada dua slot untuk hari {day} dengan level yang sama — gabungkan atau hapus salah satunya"
+            )
+        seen.add(key)
+
+
 class SlotResponse(SlotIn):
     id: uuid.UUID
+    is_active: bool = True
 
     model_config = {"from_attributes": True}
+
+
+# ── Program schedule (design form + per-level exceptions, kontrak
+# kelola-pelatihan-v7.md §1) — the shape the FE builder sends/receives
+# instead of computing raw slots itself. ───────────────────────────────────
+
+
+class ScheduleOverrideIn(BaseModel):
+    """\"Jam berbeda untuk level tertentu\": one level's own start/end."""
+
+    class_level_id: uuid.UUID
+    start_time: time
+    end_time: time
+
+    @model_validator(mode="after")
+    def _ends_after_start(self):
+        if self.end_time <= self.start_time:
+            raise ValueError("Jam selesai harus setelah jam mulai")
+        return self
+
+
+class ScheduleIn(BaseModel):
+    #: Weekdays the program meets (0=Senin..6=Minggu); empty = no fixed days.
+    days: list[int] = Field(default_factory=list, max_length=7)
+    #: None (with by_appointment off) = no fixed schedule, same as empty days.
+    start_time: time | None = None
+    end_time: time | None = None
+    venue_id: uuid.UUID | None = None
+    #: "Satu sesi bersama semua level": one combined slot per day (NULL level).
+    together: bool = False
+    #: "Sesuai janji": Privat/Fun Holiday/Street Rolling style — no slots at all.
+    by_appointment: bool = False
+    #: Per-level exceptions; ignored when together is on (there is one slot,
+    #: shared by every level, so there is nothing to override).
+    overrides: list[ScheduleOverrideIn] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def _ends_after_start(self):
+        if self.start_time is not None and self.end_time is not None and self.end_time <= self.start_time:
+            raise ValueError("Jam selesai harus setelah jam mulai")
+        if (self.start_time is None) != (self.end_time is None):
+            raise ValueError("Jam mulai dan jam selesai harus diisi berdua, atau dikosongkan berdua")
+        seen = set()
+        for o in self.overrides:
+            if o.class_level_id in seen:
+                raise ValueError("Ada level yang punya lebih dari satu jam berbeda dalam satu permintaan")
+            seen.add(o.class_level_id)
+        return self
+
+
+class ScheduleOut(BaseModel):
+    days: list[int] = []
+    start_time: time | None = None
+    end_time: time | None = None
+    venue_id: uuid.UUID | None = None
+    together: bool = False
+    by_appointment: bool = False
+    overrides: list[ScheduleOverrideIn] = []
+    #: e.g. "Sab & Min 10:00–14:00 · Lucky Square Lt. 5", design/board 5.3 §Program.
+    text: str = "Tanpa jadwal tetap"
 
 
 class ProgramResponse(ReferenceResponse):
     kind: str
     #: Classes that may join, in ladder order.
     level_ids: list[uuid.UUID] = []
+    #: Raw slot rows (every level's slot, inactive ones included) — kept for
+    #: callers that still read individual slots (Pelatihan studio, Sesi
+    #: latihan generation); most FE callers want `schedule`/`schedule_text`.
     slots: list[SlotResponse] = []
+    schedule: ScheduleOut = Field(default_factory=ScheduleOut)
+    schedule_text: str = "Tanpa jadwal tetap"
 
 
 class ProgramCreate(_Create):
     kind: ProgramKind = "regular"
     level_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
+    #: Design form shape (days/start/end/venue/together/overrides) — backend
+    #: turns it into slots (kontrak kelola-pelatihan-v7.md §1). Omitted/the
+    #: legacy `slots` list both mean "no fixed schedule yet".
+    schedule: ScheduleIn | None = None
+    #: Deprecated raw shape, kept for existing callers that still build
+    #: slots themselves; ignored when `schedule` is given.
     slots: list[SlotIn] = Field(default_factory=list, max_length=30)
+
+    @model_validator(mode="after")
+    def _no_duplicate_slot_keys(self):
+        _assert_no_duplicate_slot_keys(self.slots)
+        return self
 
 
 class ProgramUpdate(_Write):
     kind: ProgramKind | None = None
-    #: Omitted = untouched; a list replaces the set.
+    #: Omitted = untouched; a list replaces the set. A level added/removed
+    #: here also adds/removes that level's slot automatically, following
+    #: the program's current schedule (kontrak kelola-pelatihan-v7.md §1).
     level_ids: list[uuid.UUID] | None = Field(default=None, max_length=100)
-    #: Omitted = untouched; a list replaces every slot.
+    #: Omitted = untouched. Given = upserted in place: matched by
+    #: (weekday, class_level_id), never a blind replace (kontrak
+    #: kelola-pelatihan-v7.md §0 — a removed slot with sessions is
+    #: deactivated, not deleted).
+    schedule: ScheduleIn | None = None
+    #: Deprecated raw shape; ignored when `schedule` is given.
     slots: list[SlotIn] | None = Field(default=None, max_length=30)
+
+    @model_validator(mode="after")
+    def _no_duplicate_slot_keys(self):
+        if self.slots is not None:
+            _assert_no_duplicate_slot_keys(self.slots)
+        return self
 
 
 # ── Coaches (design v3, board 10) ──────────────────────────────────────────
