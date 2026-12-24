@@ -490,6 +490,57 @@ def _full_prices_json(pairs: list[dict], overrides: dict[tuple[str, str], int], 
 
 
 @pytest.mark.asyncio
+async def test_http_rejects_a_zero_price(async_client, test_db, actor):
+    """Rp 0 is not a price: the API answers 422 (contract tarif.md)."""
+    headers, _ = await actor()
+    level = await _level(test_db)
+    await _program(test_db, levels=[level])
+    data = (await async_client.get(f"{API}/tariffs", headers=headers)).json()["data"]
+    month = data["effective_options"][0]
+    res = await async_client.post(
+        f"{API}/tariffs",
+        json={
+            "effective_month": month,
+            "prices": _full_prices_json(data["pairs"], {}, default=0),
+            "fees": {}, "notify_parents": False,
+        },
+        headers=headers,
+    )
+    assert res.status_code == 422, res.text
+    assert (await test_db.execute(select(FinanceTariffVersion))).first() is None
+
+
+@pytest.mark.asyncio
+async def test_kpis_with_no_active_athletes(test_db, monkeypatch):
+    """No active athletes: no division by zero, average 0, min/max from prices."""
+    level = await _level(test_db)
+    program = await _program(test_db, levels=[level])
+
+    async def _no_athletes(_db):
+        return {}
+
+    monkeypatch.setattr(finance_service, "_active_counts", _no_athletes)
+    kpis = (await finance_service.get_tariffs(test_db)).kpis
+    assert kpis.active_athletes == 0 and kpis.avg_per_athlete == 0 and kpis.monthly_billing_now == 0
+    assert kpis.cheapest_price is None and kpis.most_expensive_price is None
+
+    month = finance_service.effective_options(club_today(), has_version=False)[0]
+    await finance_service.schedule_tariff(
+        test_db,
+        TariffScheduleIn(
+            effective_month=month,
+            prices=await _full_prices(test_db, {(program.id, level.id): 300000}),
+            fees=FeesIn(), notify_parents=False,
+        ),
+        actor_id=None,
+    )
+    if month <= finance_service.month_start(club_today()):
+        kpis = (await finance_service.get_tariffs(test_db)).kpis
+        assert kpis.active_athletes == 0 and kpis.avg_per_athlete == 0
+        assert kpis.most_expensive_price >= 300000
+
+
+@pytest.mark.asyncio
 async def test_no_permission_gets_403(async_client, test_db, create_test_user, auth_headers):
     user = await create_test_user(email=f"nop-fin-{uuid.uuid4().hex[:8]}@example.com")
     headers = auth_headers(user)
