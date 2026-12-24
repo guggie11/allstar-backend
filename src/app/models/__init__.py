@@ -27,6 +27,13 @@ from app.models.registration import (
     RegistrationConsent,
     TrialSession,
 )
+from app.models.session import (
+    SessionAttendance,
+    SessionEvent,
+    SessionScore,
+    TrainingSession,
+    TrainingSessionCoach,
+)
 from app.models.staff import StaffDocument, StaffMember
 from app.models.token import LoginAttempt, RefreshToken
 from app.models.training import (
@@ -94,4 +101,9 @@ __all__ = [
     "AthleteContact",
     "AthleteInjury",
     "ClassLevelCoach",
+    "TrainingSession",
+    "TrainingSessionCoach",
+    "SessionAttendance",
+    "SessionScore",
+    "SessionEvent",
 ]

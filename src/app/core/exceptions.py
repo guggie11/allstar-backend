@@ -5,10 +5,17 @@ from fastapi.responses import JSONResponse
 
 
 class AppException(Exception):
-    def __init__(self, code: str, message: str, status_code: int = 400):
+    """`details` (sesi-latihan.md §API, SESSION_NOT_READY): optional list of
+    plain-text reasons shown alongside `message` — e.g. what is still
+    missing before a report can be sent. Every other caller keeps passing
+    nothing and gets the old empty list, unchanged.
+    """
+
+    def __init__(self, code: str, message: str, status_code: int = 400, details: list[str] | None = None):
         self.code = code
         self.message = message
         self.status_code = status_code
+        self.details = details or []
         super().__init__(message)
 
 
@@ -28,7 +35,8 @@ def _error_envelope(request: Request, code: str, message: str, details: list, st
 
 
 async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
-    return _error_envelope(request, exc.code, exc.message, [], exc.status_code)
+    details = [{"field": None, "message": d} for d in exc.details]
+    return _error_envelope(request, exc.code, exc.message, details, exc.status_code)
 
 
 # Pydantic v2 error "type" -> Indonesian message. Types not listed here fall
