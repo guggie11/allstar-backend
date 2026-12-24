@@ -30,7 +30,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.registration.service import club_today
+from app.api.v1.registration.service import CLUB_TZ, club_today
 from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.models.coach import CoachAssistedLevel, CoachProfile
@@ -54,6 +54,9 @@ from app.models.user import User
 
 #: contract decision 3: 24h after SEND, assigned coaches may still edit.
 EDIT_WINDOW = timedelta(hours=24)
+#: design "Check-in dibuka 60 menit sebelum sesi": the window before a
+#: session's start that check-in (and every other on-duty action) opens.
+CHECKIN_WINDOW = timedelta(minutes=60)
 
 
 def _error(code: str, message: str, status: int, details: list[str] | None = None) -> AppException:
@@ -435,6 +438,15 @@ def editable_until(session: TrainingSession) -> datetime | None:
     return session.sent_at + EDIT_WINDOW if session.sent_at else None
 
 
+def opens_at(session: TrainingSession) -> datetime:
+    """Check-in opens 60 minutes before the session's start, in CLUB TIME
+    (WIB) — a UTC server clock must not shift the boundary by the WIB
+    offset. Returned as the naive-UTC shape every other datetime here uses.
+    """
+    local_start = datetime.combine(session.date, session.start_time, tzinfo=CLUB_TZ)
+    return (local_start - CHECKIN_WINDOW).astimezone(UTC).replace(tzinfo=None)
+
+
 def is_locked(session: TrainingSession, now: datetime) -> bool:
     if session.status == "diliburkan":
         return True
@@ -442,6 +454,18 @@ def is_locked(session: TrainingSession, now: datetime) -> bool:
         return False
     until = editable_until(session)
     return until is not None and now > until
+
+
+def _check_open_window(session: TrainingSession) -> None:
+    """Before the session is opened (contract: check-in window), every
+    on-duty action is refused — not just check-in itself. Once opened
+    (`roster_opened_at` set) this never re-fires, even if clocks disagree
+    about whether "now" is still before the original opens_at.
+    """
+    if session.roster_opened_at is None and _now() < opens_at(session):
+        raise _error(
+            "SESSION_NOT_OPEN", "Check-in dibuka 60 menit sebelum sesi dimulai.", 409
+        )
 
 
 def _check_editable(session: TrainingSession) -> None:
@@ -526,6 +550,7 @@ async def _assigned_guard(
     session, _can_manage, assigned, _cpid, is_assigned = await _get_session_for_actor(db, session_id, user_id)
     if not is_assigned:
         raise _error("FORBIDDEN", "Anda tidak bertugas di sesi ini.", 403)
+    _check_open_window(session)
     _check_editable(session)
     return session, assigned
 
@@ -664,6 +689,7 @@ async def coach_checkin(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.U
     )
     if coach_profile_id is None or not is_assigned:
         raise _error("FORBIDDEN", "Anda tidak bertugas di sesi ini.", 403)
+    _check_open_window(session)
     _check_editable(session)
     await _ensure_opened(db, session, assigned)
     row = await _coach_row(db, session.id, coach_profile_id)
@@ -680,6 +706,7 @@ async def coach_checkout(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.
     )
     if coach_profile_id is None or not is_assigned:
         raise _error("FORBIDDEN", "Anda tidak bertugas di sesi ini.", 403)
+    _check_open_window(session)
     _check_editable(session)
     await _ensure_opened(db, session, assigned)
     row = await _coach_row(db, session.id, coach_profile_id)
@@ -698,6 +725,7 @@ async def coach_undo(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
     )
     if coach_profile_id is None or not is_assigned:
         raise _error("FORBIDDEN", "Anda tidak bertugas di sesi ini.", 403)
+    _check_open_window(session)
     if session.status == "terkirim":
         # contract decision 9: "undo allowed while not sent" — once sent
         # the masuk/pulang record is part of the report (24h edit window
@@ -821,6 +849,7 @@ async def send(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID) -> N
         # Visible (sessions.manage) but SEND is still only for coaches on
         # duty — Head Coach/admin do not send someone else's report.
         raise _error("FORBIDDEN", "Anda tidak bertugas di sesi ini.", 403)
+    _check_open_window(session)
     if session.status == "diliburkan":
         raise _error("SESSION_CANCELLED", "Sesi ini diliburkan.", 409)
     if session.status == "terkirim":
@@ -916,6 +945,7 @@ async def week_list(db: AsyncSession, user_id: uuid.UUID, monday: date, mine: bo
             "class_level_name": s.class_level.name if s.class_level else "Semua level",
             "program_name": s.program.name, "venue_name": s.venue.name if s.venue else None,
             "is_mine": is_mine, "has_materials": s.plan_session_id is not None,
+            "opens_at": opens_at(s),
         })
     return out
 
@@ -949,7 +979,15 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
     session, can_manage, assigned, coach_profile_id, is_assigned = await _get_session_for_actor(
         db, session_id, user_id
     )
-    if session.status in OPEN_STATUSES:
+    now = _now()
+    # Check-in window (design "Check-in dibuka 60 menit sebelum sesi"): a
+    # session not yet open is never snapshotted just by being looked at —
+    # status stays "terjadwal" and roster_opened_at stays NULL. What is
+    # returned instead is a LIVE preview (same row shape, nothing
+    # persisted) so the FE can still show who would be on the roster.
+    window_open = session.roster_opened_at is not None or now >= opens_at(session)
+
+    if window_open and session.status in OPEN_STATUSES:
         await _ensure_opened(db, session, assigned)
         await db.commit()
         # Expire only this session (not expire_all): a wider expire would
@@ -987,6 +1025,61 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
             for i in items
         ]
     scored_ids = {m["material_id"] for m in materials}
+
+    if not window_open:
+        # Live preview: nothing below reads session.coaches/.attendances
+        # (both would be empty anyway — nothing has been snapshotted).
+        roster = await _roster(db, session)
+        prev_scores = await _prev_scores(db, session, [a.id for a in roster], scored_ids)
+        coaches_out = [
+            {
+                "coach_profile_id": cid, "name": "?", "masuk_at": None, "pulang_at": None,
+                "is_me": coach_profile_id is not None and cid == coach_profile_id,
+            }
+            for cid in assigned
+        ]
+        if assigned:
+            names = dict(
+                (
+                    await db.execute(
+                        select(CoachProfile.id, User.name).join(User, User.id == CoachProfile.user_id)
+                        .where(CoachProfile.id.in_(assigned))
+                    )
+                ).all()
+            )
+            for c in coaches_out:
+                c["name"] = names.get(c["coach_profile_id"], "?")
+        my_coach_checked_in = False
+        athletes_out = [
+            {
+                "athlete_id": a.id, "name": a.name, "status": "belum", "checked_in_at": None,
+                "checked_in_by_name": None, "izin_reason": None,
+                "scores": [{"material_id": mid, "score": None, "prev_score": prev_scores.get((a.id, mid))} for mid in scored_ids],
+                "scores_complete": not scored_ids,
+            }
+            for a in roster
+        ]
+        summary = {"belum": len(roster), "hadir": 0, "telat": 0, "izin": 0, "alpa": 0}
+        local_opens = opens_at(session).replace(tzinfo=UTC).astimezone(CLUB_TZ)
+        missing = [f"Check-in dibuka pukul {local_opens:%H:%M} WIB."]
+        return {
+            "id": session.id, "date": session.date, "start_time": session.start_time, "end_time": session.end_time,
+            "status": session.status, "class_level_id": session.class_level_id,
+            "class_level_name": session.class_level.name if session.class_level else "Semua level",
+            "program_id": session.program_id, "program_name": session.program.name,
+            "venue_name": session.venue.name if session.venue else None,
+            "opens_at": opens_at(session),
+            "has_materials": bool(materials), "materials": materials, "coaches": coaches_out,
+            "athletes": athletes_out, "note": session.note, "incident": session.incident,
+            "incident_note": session.incident_note, "sent_at": session.sent_at, "sent_by_name": None,
+            # Not editable yet (contract: before opens_at every action is
+            # refused) — is_locked just means "the FE should not offer
+            # edit controls right now", same signal as post-send-24h.
+            "editable_until": None, "is_locked": True, "can_send": False, "missing": missing,
+            "cancel_reason": session.cancel_reason, "is_assigned": is_assigned, "can_manage": can_manage,
+            "my_coach_checked_in": my_coach_checked_in,
+            "summary": summary,
+        }
 
     coaches_out = [
         {
@@ -1027,7 +1120,6 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
             "izin_reason": a.izin_reason, "scores": score_list, "scores_complete": complete,
         })
 
-    now = _now()
     until = editable_until(session)
     locked = is_locked(session, now)
     missing: list[str] = []
@@ -1047,6 +1139,7 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
         "class_level_name": session.class_level.name if session.class_level else "Semua level",
         "program_id": session.program_id, "program_name": session.program.name,
         "venue_name": session.venue.name if session.venue else None,
+        "opens_at": opens_at(session),
         "has_materials": bool(materials), "materials": materials, "coaches": coaches_out,
         "athletes": athletes_out, "note": session.note, "incident": session.incident,
         "incident_note": session.incident_note, "sent_at": session.sent_at, "sent_by_name": sent_by_name,

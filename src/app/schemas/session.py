@@ -25,6 +25,7 @@ class SessionWeekItem(BaseModel):
     venue_name: str | None
     is_mine: bool
     has_materials: bool
+    opens_at: UTCDateTime
 
 
 class SessionWeekOut(BaseModel):
@@ -84,6 +85,7 @@ class SessionDetailOut(BaseModel):
     incident_note: str | None
     sent_at: UTCDateTime | None
     sent_by_name: str | None
+    opens_at: UTCDateTime
     editable_until: UTCDateTime | None
     is_locked: bool
     can_send: bool
