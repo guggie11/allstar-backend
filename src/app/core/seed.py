@@ -133,6 +133,16 @@ SEED_PERMISSIONS = [
     {"slug": "members.update", "name": "Kelola anggota", "module": "members", "action": "update",
      "group": "Members",
      "description": "Pindah level/program/coach, ubah status (cuti/nonaktif/aktif lagi)."},
+    # ── Sesi latihan (4.4) + Dashboard coach (4.1), Tahap 1 ──
+    {"slug": "sessions.read", "name": "Lihat sesi latihan", "module": "sessions", "action": "read",
+     "group": "Sessions", "description": "Lihat jadwal, detail sesi latihan, dan dashboard coach."},
+    {"slug": "sessions.update", "name": "Kelola sesi latihan", "module": "sessions", "action": "update",
+     "group": "Sessions",
+     "description": "Absen, nilai, catatan/insiden, absen masuk/pulang, dan kirim laporan sesi."},
+    {"slug": "sessions.manage", "name": "Kelola semua sesi latihan", "module": "sessions", "action": "manage",
+     "group": "Sessions",
+     "description": "Lihat semua sesi (bukan hanya yang ditugaskan) dan liburkan sesi.",
+     "is_dangerous": True},
 ]
 
 
@@ -156,12 +166,14 @@ MODULE_LABELS = {
     "dashboard": "Dashboard",
     "profile": "Profile",
     "members": "Anggota",
+    "sessions": "Sesi Latihan",
 }
 
 # Order the rows so the resources an admin touches most sit at the top.
 MODULE_ORDER = [
     "users", "roles", "permissions", "menu",
     "settings", "notifications", "category", "curriculum", "training", "registration", "members",
+    "sessions",
     "audit", "dashboard", "profile",
 ]
 
@@ -235,7 +247,7 @@ USER_ROLE_PERMISSIONS = [
     "notifications.read",
 ]
 
-COACH_ROLE_PERMISSIONS = USER_ROLE_PERMISSIONS + ["curriculum.read"]
+COACH_ROLE_PERMISSIONS = USER_ROLE_PERMISSIONS + ["curriculum.read", "sessions.read", "sessions.update"]
 
 # The Head Coach runs Kelola pelatihan: the curriculum (written without an
 # approval step) and the training reference data around it.
@@ -259,6 +271,10 @@ HEAD_COACH_ROLE_PERMISSIONS = COACH_ROLE_PERMISSIONS + [
     # already hold registration.review today.
     "members.read",
     "members.update",
+    # Sesi latihan (4.4) + Dashboard coach (4.1) Tahap 1 (kontrak): Head
+    # Coach can view every session and liburkan one, on top of the coach
+    # grants it already holds via COACH_ROLE_PERMISSIONS.
+    "sessions.manage",
 ]
 
 SEED_SETTINGS = [
@@ -340,7 +356,7 @@ async def seed_role_permissions(db: AsyncSession) -> None:
         # "admin" bila ada (contract pendaftaran-a-api.md): no such role is
         # seeded by this app yet, so this is a no-op until one exists —
         # the loop below skips any role_slug missing from `roles`.
-        "admin": ["registration.review", "members.read", "members.update"],
+        "admin": ["registration.review", "members.read", "members.update", "sessions.manage"],
     }
 
     for role_slug, slugs in wanted.items():
@@ -407,6 +423,14 @@ SEED_MENUS = [
      "parent": None, "order_index": 8, "required_permission": "registration.review"},
     {"label": "Anggota", "path": "/anggota", "icon": "Users",
      "parent": None, "order_index": 3, "required_permission": "members.read"},
+    # Sesi latihan (4.4) + Dashboard coach (4.1), Tahap 1 (kontrak): the
+    # coach sidebar per design v6. "Beranda" and "Sesi latihan" both read
+    # sessions.read (coach, head-coach) — upsert by path, same as every
+    # other menu here (issue #9 caution).
+    {"label": "Beranda", "path": "/coach", "icon": "Home",
+     "parent": None, "order_index": -2, "required_permission": "sessions.read"},
+    {"label": "Sesi latihan", "path": "/sesi-latihan", "icon": "CalendarCheck",
+     "parent": None, "order_index": -1, "required_permission": "sessions.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",
