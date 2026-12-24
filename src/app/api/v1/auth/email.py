@@ -109,7 +109,7 @@ async def send_invitation_email(to_email: str, token: str) -> None:
     await deliver(build_message(
         to_email, "Undangan ke aplikasi Klub ALLSTAR Inline Skate", "Anda diundang bergabung",
         ["Pengurus Klub ALLSTAR Inline Skate sudah membuatkan akun untuk Anda.",
-         "Klik tombol di bawah untuk membuat password, lalu masuk ke aplikasi."],
+         "Terima dengan akun Google atau buat kata sandi, lalu masuk ke aplikasi."],
         "Buat password", link,
         "Tautan berlaku 7 hari. Kalau Anda merasa tidak perlu menerima undangan ini, abaikan email ini.",
     ))
@@ -214,7 +214,7 @@ async def send_family_invitation_email(
         f"{inviter_name} mengundang Anda memantau {who}",
         "Anda diundang bergabung",
         [f"{inviter_name} mengundang Anda ikut memantau {who} di aplikasi Klub ALLSTAR Inline Skate.",
-         "Klik tombol di bawah untuk membuat akun atau masuk dengan akun yang sudah ada.",
+         "Terima dengan akun Google atau buat kata sandi sendiri.",
          f"Tidak mengenal {inviter_name}? Abaikan email ini."],
         "Terima undangan", link,
         "Tautan berlaku 7 hari.",

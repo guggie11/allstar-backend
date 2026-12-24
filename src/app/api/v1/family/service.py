@@ -1031,22 +1031,43 @@ async def lookup_invitation(db: AsyncSession, token: str) -> InvitationLookupOut
     )
 
 
-async def _lock_valid_invitation(db: AsyncSession, token: str) -> FamilyInvitation:
-    """The row-level lock the contract's concurrency test exercises: two accepts of the
-
-    same token at once serialize here, so only the first to commit succeeds — the
-    second finds `status` already "accepted" and is refused, never a double link.
-    """
-    token_hash = sha256_hex(token)
-    inv = (
-        await db.execute(select(FamilyInvitation).where(FamilyInvitation.token_hash == token_hash).with_for_update())
-    ).scalar_one_or_none()
+async def _lock_invitation_row(db: AsyncSession, *, token_hash: str | None = None, invitation_id: uuid.UUID | None = None) -> FamilyInvitation:
+    stmt = select(FamilyInvitation).with_for_update()
+    stmt = stmt.where(FamilyInvitation.id == invitation_id) if invitation_id is not None else stmt.where(
+        FamilyInvitation.token_hash == token_hash
+    )
+    inv = (await db.execute(stmt)).scalar_one_or_none()
     if inv is None:
         raise AppException("INVITATION_INVALID", "Undangan tidak berlaku.", 410)
     family_full = 1 + len(await _linked_profiles(db, inv.owner_id)) >= 2
     if inv.status != "pending" or inv.expires_at < _now() or family_full:
         raise AppException("INVITATION_INVALID", "Undangan tidak berlaku.", 410)
     return inv
+
+
+async def _lock_valid_invitation(db: AsyncSession, token: str) -> FamilyInvitation:
+    """The row-level lock the contract's concurrency test exercises: two accepts of the
+
+    same token at once serialize here, so only the first to commit succeeds — the
+    second finds `status` already "accepted" and is refused, never a double link.
+    """
+    return await _lock_invitation_row(db, token_hash=sha256_hex(token))
+
+
+async def validate_invitation_token(db: AsyncSession, token: str) -> uuid.UUID | None:
+    """Read-only check used before sending the browser to Google (contract §Backend
+
+    point 1): is this token usable right now? No lock is held past this request —
+    the real, race-safe check happens again in accept_google via _lock_invitation_row.
+    """
+    token_hash = sha256_hex(token)
+    inv = (await db.execute(select(FamilyInvitation).where(FamilyInvitation.token_hash == token_hash))).scalar_one_or_none()
+    if inv is None:
+        return None
+    family_full = 1 + len(await _linked_profiles(db, inv.owner_id)) >= 2
+    if inv.status != "pending" or inv.expires_at < _now() or family_full:
+        return None
+    return inv.id
 
 
 async def _notify_inviter_accepted(db: AsyncSession, inv: FamilyInvitation, new_user: User) -> None:
@@ -1134,6 +1155,77 @@ async def accept_login(db: AsyncSession, token: str, email: str, password: str) 
     inv.accepted_user_id = user.id
     await _notify_inviter_accepted(db, inv, user)
     await db.commit()
+    await db.refresh(user)
+    return user
+
+
+async def accept_google(db: AsyncSession, invitation_id: uuid.UUID, email: str, name: str, oauth_id: str) -> User:
+    """Accept a family invitation with Google (undangan-google.md §Backend point 2, kind=family).
+
+    Same rules as accept_new/accept_login (shared via _lock_invitation_row,
+    _is_staff_account, _notify_inviter_accepted), minus password:
+    - existing user: accept_login's checks (inactive/suspended, staff account,
+      profile/family_owner rules, children rule) — just no password to verify.
+    - new user: accept_new's creation, but name comes from Google, phone is ""
+      (same shape as accept_login attaching a profile to an existing user),
+      and the account is already verified/linked instead of password-based.
+    Raises oauth.InviteEmailMismatch before anything is touched when the
+    Google account's email isn't the invitation's email.
+    """
+    from app.api.v1.auth.oauth import InviteEmailMismatch
+
+    inv = await _lock_invitation_row(db, invitation_id=invitation_id)
+    if email != inv.email:
+        raise InviteEmailMismatch(inv.email)
+
+    user = (await db.execute(select(User).where(func.lower(User.email) == email))).scalar_one_or_none()
+    if user is not None:
+        if user.status in ("inactive", "suspended"):
+            raise AppException("ACCOUNT_DISABLED", "Akun ini sedang dinonaktifkan. Hubungi pengurus klub.", 403)
+        if await _is_staff_account(db, user.id):
+            raise AppException("EMAIL_IS_STAFF", _GENERIC_EMAIL_CONFLICT, 409)
+        profile = await db.get(RegistrantProfile, user.id)
+        if profile is None:
+            db.add(RegistrantProfile(
+                user_id=user.id, kind="parent", phone="", relation=inv.relation, family_owner_id=inv.owner_id,
+            ))
+        else:
+            has_children = (
+                await db.execute(select(Athlete.id).where(Athlete.account_id == user.id))
+            ).first() is not None
+            if has_children or profile.family_owner_id is not None:
+                raise AppException(
+                    "FAMILY_LINK_NOT_ALLOWED",
+                    "Akun ini sudah mendaftarkan anak sendiri atau tertaut ke keluarga lain. Hubungi admin.",
+                    409,
+                )
+            profile.relation = inv.relation
+            profile.family_owner_id = inv.owner_id
+        user.status = "active"
+        user.is_verified = True
+        user.oauth_provider = "google"
+        user.oauth_id = oauth_id
+    else:
+        role = await registrant_role(db, "parent")
+        user = User(
+            id=uuid.uuid4(), name=name, email=email, password_hash=None,
+            status="active", is_verified=True, oauth_provider="google", oauth_id=oauth_id,
+        )
+        db.add(user)
+        await db.flush()
+        db.add(RegistrantProfile(
+            user_id=user.id, kind="parent", phone="", relation=inv.relation, family_owner_id=inv.owner_id,
+        ))
+        db.add(UserRole(user_id=user.id, role_id=role.id))
+
+    inv.status = "accepted"
+    inv.accepted_user_id = user.id
+    await _notify_inviter_accepted(db, inv, user)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise AppException("AUTH_EMAIL_ALREADY_EXISTS", "Email sudah terdaftar.", 409) from None
     await db.refresh(user)
     return user
 

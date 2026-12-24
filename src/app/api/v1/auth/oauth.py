@@ -1,6 +1,8 @@
 """Provider-agnostic OAuth/SSO helper (Google, Microsoft, TGSSO via OIDC)."""
+import json
 import logging
 import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import httpx
@@ -46,7 +48,22 @@ PROVIDERS: dict[str, dict] = {
 _STATE_TTL = 300  # 5 minutes
 
 #: Where the sign-in started. "register" = the Daftar page (design board 09).
-INTENTS = ("login", "register")
+#: "invite" = accepting a family or coach/pegawai invitation with Google
+#: (undangan-google.md): the state then also carries which kind and which
+#: invitation row (see OAuthState below).
+INTENTS = ("login", "register", "invite")
+
+#: kind values accepted alongside intent=invite.
+INVITE_KINDS = ("family", "account")
+
+
+@dataclass(frozen=True)
+class OAuthState:
+    """What a consumed oauth_state row told us (read_state)."""
+
+    intent: str
+    invite_kind: str | None = None
+    invite_id: str | None = None
 
 
 class UnknownAccount(Exception):
@@ -61,6 +78,26 @@ class UnknownAccount(Exception):
         self.oauth_id = oauth_id
         self.email = email
         self.name = name
+
+
+def mask_email(email: str) -> str:
+    """'sari@contoh.id' -> 's***@contoh.id' (contract: never show the full invited address back)."""
+    local, _, domain = (email or "").partition("@")
+    if not local:
+        return email or ""
+    return f"{local[0]}***@{domain}" if domain else f"{local[0]}***"
+
+
+class InviteEmailMismatch(Exception):
+    """The Google account's verified email does not match the invitation's email.
+
+    Carries the invitation's (masked) address so the callback can tell the
+    FE which address the invitation was for, without echoing it in full.
+    """
+
+    def __init__(self, invited_email: str):
+        self.masked_email = mask_email(invited_email)
+        super().__init__(self.masked_email)
 
 
 def _get_provider_config(provider: str, settings) -> dict:
@@ -97,15 +134,27 @@ def is_provider_configured(provider: str, settings) -> bool:
     return bool(cfg.get("client_id"))
 
 
-async def get_oauth_redirect_url(provider: str, settings, intent: str = "login") -> str:
+async def get_oauth_redirect_url(
+    provider: str,
+    settings,
+    intent: str = "login",
+    invite_kind: str | None = None,
+    invite_id: str | None = None,
+) -> str:
     """Generate the authorization URL and persist state in Redis (5 min TTL).
 
     The state remembers where the sign-in started, so the callback can send
-    the browser back to the same page.
+    the browser back to the same page. For intent=invite it also remembers
+    which invitation (by id, never the raw token — see undangan-google.md
+    §Backend point 1) so the callback can re-validate and act on it.
     """
     cfg = _get_provider_config(provider, settings)
     state = str(uuid.uuid4())
-    await redis_client.setex(f"oauth_state:{state}", _STATE_TTL, f"{provider}:{intent}")
+    payload: dict = {"provider": provider, "intent": intent}
+    if invite_kind is not None:
+        payload["kind"] = invite_kind
+        payload["id"] = str(invite_id)
+    await redis_client.setex(f"oauth_state:{state}", _STATE_TTL, json.dumps(payload))
 
     import urllib.parse
 
@@ -124,8 +173,8 @@ async def get_oauth_redirect_url(provider: str, settings, intent: str = "login")
     return cfg["auth_url"] + "?" + urllib.parse.urlencode(params)
 
 
-async def read_state(provider: str, state: str) -> str:
-    """Consume the state; return the intent it was created with.
+async def read_state(provider: str, state: str) -> OAuthState:
+    """Consume the state; return what it was created with.
 
     Raises OAUTH_INVALID_STATE when it is unknown, expired, used, or belongs
     to another provider.
@@ -137,24 +186,28 @@ async def read_state(provider: str, state: str) -> str:
     if not stored:
         raise AppException("OAUTH_INVALID_STATE", "Invalid or expired OAuth state", 400)
     stored = stored if isinstance(stored, str) else stored.decode()
-    # States written before intents existed hold just the provider.
-    stored_provider, _, intent = stored.partition(":")
-    if stored_provider != provider:
+    try:
+        payload = json.loads(stored)
+    except ValueError:
+        # States written before intents were JSON-encoded hold "provider:intent".
+        stored_provider, _, intent = stored.partition(":")
+        payload = {"provider": stored_provider, "intent": intent}
+    if payload.get("provider") != provider:
         raise AppException("OAUTH_INVALID_STATE", "State mismatch", 400)
-    return intent if intent in INTENTS else "login"
+    intent = payload.get("intent")
+    intent = intent if intent in INTENTS else "login"
+    return OAuthState(intent=intent, invite_kind=payload.get("kind"), invite_id=payload.get("id"))
 
 
-async def handle_oauth_callback(
-    provider: str,
-    code: str,
-    db: AsyncSession,
-    settings,
-) -> tuple[str, str, "User"]:
-    """
-    Exchange the code, fetch the user's details, sign them in.
-    The caller has already consumed the state (read_state).
-    Returns (jwt_access_token, raw_refresh_token, user).
-    Raises UnknownAccount when the address has no account and sign-up is closed.
+async def fetch_verified_identity(provider: str, code: str, settings) -> tuple[str, str, str]:
+    """Exchange the code for the provider's verified identity.
+
+    Returns (email, name, oauth_id) once Google (or another provider) has
+    vouched for the email. Raises the same AppExceptions as before
+    (OAUTH_TOKEN_EXCHANGE_FAILED, OAUTH_USERINFO_FAILED, OAUTH_MISSING_EMAIL,
+    OAUTH_EMAIL_UNVERIFIED) — callers that don't go through the generic
+    get-or-create path (e.g. accepting an invitation) still get the same
+    verification rules.
     """
     from app.core.exceptions import AppException
 
@@ -223,7 +276,22 @@ async def handle_oauth_callback(
     verified = userinfo.get("email_verified")
     if verified is False or (provider == "google" and verified is not True):
         raise AppException("OAUTH_EMAIL_UNVERIFIED", "The provider has not verified this email address", 400)
-    email = email.strip().lower()
+    return email.strip().lower(), name, oauth_id
+
+
+async def handle_oauth_callback(
+    provider: str,
+    code: str,
+    db: AsyncSession,
+    settings,
+) -> tuple[str, str, "User"]:
+    """
+    Exchange the code, fetch the user's details, sign them in.
+    The caller has already consumed the state (read_state).
+    Returns (jwt_access_token, raw_refresh_token, user).
+    Raises UnknownAccount when the address has no account and sign-up is closed.
+    """
+    email, name, oauth_id = await fetch_verified_identity(provider, code, settings)
 
     # 4. Get or create user
     user = await get_or_create_oauth_user(

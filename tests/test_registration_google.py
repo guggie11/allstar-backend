@@ -131,12 +131,14 @@ async def test_errors_go_back_to_the_page_the_sign_in_started_from(async_client,
 
 
 async def test_the_register_intent_is_remembered_from_the_first_step(async_client, google, fake_redis):
+    import json
+
     resp = await async_client.get("/api/v1/auth/oauth/google?intent=register")
     state = parse_qs(urlsplit(resp.headers["location"]).query)["state"][0]
-    assert await fake_redis.get(f"oauth_state:{state}") == "google:register"
+    assert json.loads(await fake_redis.get(f"oauth_state:{state}")) == {"provider": "google", "intent": "register"}
     odd = await async_client.get("/api/v1/auth/oauth/google?intent=admin")
     state = parse_qs(urlsplit(odd.headers["location"]).query)["state"][0]
-    assert await fake_redis.get(f"oauth_state:{state}") == "google:login"
+    assert json.loads(await fake_redis.get(f"oauth_state:{state}")) == {"provider": "google", "intent": "login"}
 
 
 async def test_an_existing_account_from_the_daftar_page_is_signed_in_and_linked(async_client, test_db, google):

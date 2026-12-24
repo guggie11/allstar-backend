@@ -327,21 +327,141 @@ def _set_session_cookies(response, raw_refresh: str) -> None:
     response.set_cookie("csrf_token", str(uuid.uuid4()), httponly=False, **common)
 
 
+#: FE page an invite sign-in started from (undangan-google.md §Backend point 1/2).
+def _invite_page(kind: str | None) -> str:
+    return f"{settings.FRONTEND_URL}/accept-invitation" if kind == "account" else f"{settings.FRONTEND_URL}/terima-undangan"
+
+
+def _invite_error(code: str, kind: str | None, masked: str | None = None):
+    """Same style as _oauth_error, but to the invite page, with an optional masked address."""
+    from urllib.parse import urlencode
+
+    from fastapi.responses import RedirectResponse
+
+    params = {"oauth_error": code}
+    if masked:
+        params["masked"] = masked
+    return RedirectResponse(url=f"{_invite_page(kind)}?{urlencode(params)}")
+
+
+#: Everything handle_oauth_callback/accept_*_google can raise, mapped to one of the
+#: FE codes the contract names (expired/cancelled/failed/email_mismatch/invalid/disabled).
+#: Deliberately coarse for the "refused" cases (EMAIL_IS_STAFF, FAMILY_LINK_NOT_ALLOWED,
+#: an already-used/expired/invalid invitation, a commit race lost): the invite page
+#: shows one generic "tidak berlaku"-style message either way, same reasoning as
+#: lookup_invitation's merged "used"/"invalid" (never hint which one happened).
+_INVITE_ERROR_CODES = {
+    "OAUTH_EMAIL_UNVERIFIED": "failed",
+    "OAUTH_MISSING_EMAIL": "failed",
+    "ACCOUNT_DISABLED": "disabled",
+    "INVITATION_INVALID": "invalid",
+    "EMAIL_IS_STAFF": "invalid",
+    "FAMILY_LINK_NOT_ALLOWED": "invalid",
+    "AUTH_EMAIL_ALREADY_EXISTS": "invalid",
+    "AUTH_INVALID_INVITATION_TOKEN": "invalid",
+    "AUTH_INVITATION_EXPIRED": "invalid",
+    "AUTH_USER_NOT_FOUND": "invalid",
+}
+
+
 @router.get("/oauth/{provider}")
-async def oauth_redirect(provider: str, intent: str = "login"):
+async def oauth_redirect(
+    provider: str,
+    intent: str = "login",
+    kind: str | None = None,
+    token: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
     """Redirect browser to the OAuth provider's authorization page.
 
     ``intent=register`` comes from the Daftar page: the browser is sent back
     there, with the Google details ready when the address is new.
+
+    ``intent=invite`` (undangan-google.md) accepts a family or coach/pegawai
+    invitation with Google: ``kind=family|account`` plus the raw invite
+    ``token`` are required and validated BEFORE redirecting to Google — an
+    already-used/expired/invalid token never reaches Google at all.
     """
     from fastapi.responses import RedirectResponse
+
+    from app.api.v1.family import service as family_service
 
     intent = intent if intent in oauth_service.INTENTS else "login"
     # The browser navigates here: answer with a page, not JSON.
     if provider not in _SUPPORTED_PROVIDERS or not oauth_service.is_provider_configured(provider, settings):
-        return _oauth_error("not_configured", intent)
-    auth_url = await oauth_service.get_oauth_redirect_url(provider, settings, intent)
+        return _oauth_error("not_configured", intent) if intent != "invite" else _invite_error("failed", kind)
+
+    invite_kind = None
+    invite_id = None
+    if intent == "invite":
+        if kind not in oauth_service.INVITE_KINDS or not token:
+            return _invite_error("invalid", kind)
+        invite_id = (
+            await family_service.validate_invitation_token(db, token)
+            if kind == "family"
+            else await service.validate_user_invitation_token(db, token)
+        )
+        if invite_id is None:
+            return _invite_error("invalid", kind)
+        invite_kind = kind
+
+    auth_url = await oauth_service.get_oauth_redirect_url(
+        provider, settings, intent, invite_kind=invite_kind, invite_id=invite_id,
+    )
     return RedirectResponse(url=auth_url)
+
+
+async def _handle_invite_callback(provider: str, code: str, kind: str, invitation_id: str, db: AsyncSession, request: Request):
+    """intent=invite branch of oauth_callback: accept a family or account invite with Google."""
+    from fastapi.responses import RedirectResponse
+
+    from app.api.v1.family import service as family_service
+    from app.core.exceptions import AppException
+
+    try:
+        email, name, oauth_id = await oauth_service.fetch_verified_identity(provider, code, settings)
+    except AppException as exc:
+        known = _INVITE_ERROR_CODES.get(exc.code)
+        if known is None:
+            logger.warning("oauth %s invite callback failed: %s %s", provider, exc.code, exc.message)
+        return _invite_error(known or "failed", kind)
+    except Exception:  # noqa: BLE001 - the browser gets a page, the log gets the trace
+        logger.exception("oauth %s invite callback crashed", provider)
+        return _invite_error("failed", kind)
+
+    try:
+        invitation_uuid = uuid.UUID(invitation_id)
+        if kind == "family":
+            user = await family_service.accept_google(db, invitation_uuid, email, name, oauth_id)
+        else:
+            user = await service.accept_invitation_google(db, invitation_uuid, email, oauth_id)
+    except oauth_service.InviteEmailMismatch as mismatch:
+        return _invite_error("email_mismatch", kind, masked=mismatch.masked_email)
+    except AppException as exc:
+        known = _INVITE_ERROR_CODES.get(exc.code)
+        if known is None:
+            logger.warning("oauth %s invite accept failed: %s %s", provider, exc.code, exc.message)
+        return _invite_error(known or "failed", kind)
+    except Exception:  # noqa: BLE001
+        logger.exception("oauth %s invite accept crashed", provider)
+        return _invite_error("failed", kind)
+
+    _access_token, raw_refresh = await oauth_service._issue_tokens(db, user)  # noqa: SLF001 - same module, internal helper
+    try:
+        await log_action(
+            db, user_id=user.id, action="login", module="auth", entity_id=str(user.id),
+            new_value={"method": provider, "invite": kind}, request=request,
+        )
+        await db.commit()
+    except Exception:  # noqa: BLE001 - an audit hiccup must not undo a good login
+        logger.warning("audit of %s invite login for user %s not saved", provider, user.id, exc_info=True)
+
+    # kind=family: the FE's done state (undangan-google.md). kind=account: the
+    # normal post-auth destination, same as any other OAuth login.
+    url = f"{settings.FRONTEND_URL}/terima-undangan?status=done" if kind == "family" else settings.OAUTH_SUCCESS_REDIRECT
+    response = RedirectResponse(url=url)
+    _set_session_cookies(response, raw_refresh)
+    return response
 
 
 @router.get("/oauth/{provider}/callback")
@@ -372,16 +492,29 @@ async def oauth_callback(
         return _oauth_error("failed")
 
     intent = "login"
+    invite_kind: str | None = None
+    invite_id: str | None = None
     if state:
         try:
-            intent = await oauth_service.read_state(provider, state)
+            st = await oauth_service.read_state(provider, state)
         except AppException:
             return _oauth_error("expired")
+        intent, invite_kind, invite_id = st.intent, st.invite_kind, st.invite_id
     if error:
         # access_denied = the user pressed Cancel at the provider.
-        return _oauth_error("cancelled" if error == "access_denied" else "failed", intent)
+        code_name = "cancelled" if error == "access_denied" else "failed"
+        if intent == "invite":
+            return _invite_error(code_name, invite_kind)
+        return _oauth_error(code_name, intent)
     if not code or not state:
+        if intent == "invite":
+            return _invite_error("failed", invite_kind)
         return _oauth_error("failed", intent)
+
+    if intent == "invite":
+        if not invite_kind or not invite_id:
+            return _invite_error("invalid", invite_kind)
+        return await _handle_invite_callback(provider, code, invite_kind, invite_id, db, request)
 
     try:
         _access, raw_refresh, user = await oauth_service.handle_oauth_callback(provider, code, db, settings)
