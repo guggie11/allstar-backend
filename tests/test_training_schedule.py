@@ -302,9 +302,10 @@ async def test_removing_a_day_deactivates_its_slot_instead_of_deleting(test_db):
     await test_db.commit()
 
     program = await test_db.get(Program, program_id, populate_existing=True)
-    assert len(program.slots) == 1
-    assert program.slots[0].id == old_slot_id
-    assert program.slots[0].is_active is False
+    assert len(program.all_slots) == 1
+    assert program.all_slots[0].id == old_slot_id
+    assert program.all_slots[0].is_active is False
+    assert program.slots == []  # not a live choice for anything else anymore
     # ensure_week must not resurrect a session for the now-inactive slot.
     before = (await test_db.execute(select(TrainingSession).where(TrainingSession.program_slot_id == old_slot_id))).scalars().all()
     await sessions_service.ensure_week(test_db, date.today())
@@ -905,3 +906,30 @@ async def test_l5_venue_usage_counts_only_active_slots(test_db):
     await test_db.commit()
     usage_after = await training_service._usage(test_db, Venue)
     assert usage_after.get(venue.id, 0) == 0
+
+
+@pytest.mark.asyncio
+async def test_sabotage_program_dot_slots_must_never_show_inactive_ones(test_db):
+    """Independent review follow-up (24 Des 2026): schedule text, trial
+    choices, first-session dates and Pelatihan studio plan sessions all
+    read the `Program.slots` ORM relationship directly — if it ever went
+    back to returning every slot regardless of `is_active` (the relationship
+    used to be a plain back_populates, no filter), a deactivated slot would
+    look live again everywhere at once, silently."""
+    program_id, _lv, _venue = await _program_with_generated_sessions(test_db, weekday=3)
+    program = await test_db.get(Program, program_id, populate_existing=True)
+    assert len(program.slots) == 1  # still active at this point
+
+    from app.schemas.training import ProgramUpdate, ScheduleIn
+
+    await training_service.update_program(
+        test_db, program_id, ProgramUpdate(schedule=ScheduleIn(days=[], start_time=None, end_time=None))
+    )
+    await test_db.commit()
+
+    program = await test_db.get(Program, program_id, populate_existing=True)
+    assert program.slots == [], (
+        "Program.slots returned an inactive slot — it must be filtered to is_active only "
+        "(every other feature reading program.slots relies on this)"
+    )
+    assert len(program.all_slots) == 1  # history is still there, just not under `.slots`

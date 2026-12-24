@@ -187,10 +187,30 @@ class Program(_Reference, Base, TimestampMixin):
     levels: Mapped[list["ClassLevel"]] = relationship(
         secondary="training_program_levels", lazy="selectin", order_by="ClassLevel.order_index"
     )
-    slots: Mapped[list["ProgramSlot"]] = relationship(
+    # Every slot ever created for this program, active or not — the safe
+    # upsert/history code (kontrak kelola-pelatihan-v7.md §0) is the only
+    # thing that should read this; it needs the inactive rows too (to
+    # reactivate instead of duplicating one, and to answer "is this venue
+    # still kept"). Owns the cascade: deleting the program deletes every
+    # slot row regardless of is_active.
+    all_slots: Mapped[list["ProgramSlot"]] = relationship(
         back_populates="program",
         cascade="all, delete-orphan",
         lazy="selectin",
+        order_by="(ProgramSlot.weekday, ProgramSlot.start_time)",
+    )
+    # Active slots only — what every OTHER feature (schedule text, trial
+    # slot choices, Pelatihan studio plan sessions, first-session date) must
+    # read, so a deactivated slot (kontrak §0: removed from the schedule
+    # but kept for its session history) never looks like a live choice
+    # again (independent review follow-up, 24 Des 2026). view-only: write
+    # through `all_slots`/the safe upsert, never through this one.
+    slots: Mapped[list["ProgramSlot"]] = relationship(
+        viewonly=True,
+        lazy="selectin",
+        primaryjoin=(
+            "and_(Program.id == ProgramSlot.program_id, ProgramSlot.is_active == True)"
+        ),
         order_by="(ProgramSlot.weekday, ProgramSlot.start_time)",
     )
     # "Sesuai janji" (Privat, Fun Holiday, Street Rolling): no slots, but a
@@ -281,5 +301,5 @@ class ProgramSlot(Base, TimestampMixin):
         Boolean, default=True, server_default=text("true"), nullable=False
     )
 
-    program: Mapped["Program"] = relationship(back_populates="slots")
+    program: Mapped["Program"] = relationship(back_populates="all_slots")
     venue: Mapped["Venue | None"] = relationship(lazy="selectin")

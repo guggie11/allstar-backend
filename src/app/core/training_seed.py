@@ -134,7 +134,7 @@ async def seed_training(db: AsyncSession) -> None:
             # chosen yet — both show no slots, but with different text
             # (kontrak kelola-pelatihan-v7.md §1).
             schedule_by_appointment=(name == "Privat"),
-            slots=[
+            all_slots=[
                 ProgramSlot(
                     weekday=day, start_time=start, end_time=end,
                     venue_id=venue_ids[venue],

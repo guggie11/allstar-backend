@@ -720,13 +720,16 @@ async def test_one_trial_choice_per_day_time_and_place(async_client, test_db, ac
         test_db.add(ProgramSlot(
             id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(10),
             end_time=time(14), venue_id=venue.id, class_level_id=lv[name].id,
-            # Sirius also has a distinct "late" slot below, same program/day:
-            # kelola-pelatihan-v7.md §B1 now keeps at most one ACTIVE slot
-            # per (program, weekday, class_level) for the weekly schedule
-            # engine, so this trial-slot-only row (never fed through
-            # ensure_week) is the one marked inactive instead — the trial
-            # grouping below reads ProgramSlot directly, not filtered by
-            # is_active, so this changes nothing it asserts.
+            # Sirius's early slot would collapse into Swift's merged choice
+            # anyway (never shown on its own — see the "ten" assertion
+            # below); modelled as inactive, same as a real club would: at
+            # most one ACTIVE slot per (program, weekday, class level)
+            # (kelola-pelatihan-v7.md §B1). Trial-slot choices, first-session
+            # dates and schedule text now all read ACTIVE slots only
+            # (independent review follow-up, 24 Des 2026), so this is no
+            # longer "doesn't matter which one" — it genuinely must be the
+            # inactive one, or the grouping below would see two live slots
+            # for Sirius on the same day.
             is_active=(name != "Sirius"),
         ))
     late = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(15),
@@ -746,6 +749,55 @@ async def test_one_trial_choice_per_day_time_and_place(async_client, test_db, ac
     assert {(i["end"], i["level_name"]) for i in ten} == {("12:00:00", None)}
     three = [i for i in items if i["start"] == "15:00:00"]
     assert {(i["program_slot_id"], i["level_name"]) for i in three} == {(str(late.id), "Sirius")}
+
+
+@pytest.mark.asyncio
+async def test_a_deactivated_slot_is_never_offered_anywhere(async_client, test_db, reviewer):  # noqa: F811
+    """Independent review follow-up (24 Des 2026): a slot kept only for its
+    session history (kontrak kelola-pelatihan-v7.md §0 — `is_active=False`)
+    must never again look like a live choice: not a trial slot, not a first-
+    session date, not a schedule text, not a Pelatihan studio plan session.
+    """
+    from app.api.v1.training import plans as plans_service
+    from tests.test_training import _seeded
+
+    lv = (await _seeded(test_db))["level"]
+    prog, slot, venue = await _program(test_db, weekday=3, start=time(16), end=time(18))
+    slot.class_level_id = lv["Swift"].id
+    await test_db.commit()
+
+    _, a = await _registrant(test_db, prog.id)
+    headers, _ = await reviewer()
+
+    # Still active: a real choice, a real first session, a real schedule.
+    res = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a.id)}, headers=headers)
+    assert any(i["program_slot_id"] == str(slot.id) for i in res.json()["data"])
+    venues = {venue.id: venue.name}
+    program = await test_db.get(Program, prog.id, populate_existing=True)
+    assert service.schedule_text(program, venues) != "Jadwal diumumkan"
+    assert service.class_schedule_text(program, lv["Swift"].id, venues) != "Jadwal diumumkan"
+    rep_slot, first_date = await service._first_session(test_db, prog.id, lv["Swift"].id)
+    assert rep_slot is not None and first_date is not None
+    month = first_date.replace(day=1)
+    preview = await plans_service.preview(test_db, lv["Swift"].id, prog.id, month)
+    assert any(s["date"] == first_date for s in preview)
+
+    # Deactivated: none of the above offers it any more.
+    slot.is_active = False
+    await test_db.commit()
+    program = await test_db.get(Program, prog.id, populate_existing=True)
+
+    res = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a.id)}, headers=headers)
+    assert res.json()["data"] == []
+
+    assert service.schedule_text(program, venues) == "Jadwal diumumkan"
+    assert service.class_schedule_text(program, lv["Swift"].id, venues) == "Jadwal diumumkan"
+
+    rep_slot, first_date = await service._first_session(test_db, prog.id, lv["Swift"].id)
+    assert rep_slot is None and first_date is None
+
+    preview = await plans_service.preview(test_db, lv["Swift"].id, prog.id, month)
+    assert preview == []
 
 
 # ── Slot khusus ('+ Tambah slot') — pendaftaran-slot-khusus.md ──────────────

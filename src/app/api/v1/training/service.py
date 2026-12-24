@@ -703,7 +703,7 @@ async def _apply_slots_safely(db: AsyncSession, program: Program, desired: list[
     session already opened, sent, or diliburkan is never touched.
     """
     today = club_today()
-    existing = {(s.weekday, s.class_level_id): s for s in program.slots}
+    existing = {(s.weekday, s.class_level_id): s for s in program.all_slots}
     desired_keys = {(d["weekday"], d["class_level_id"]) for d in desired}
 
     if existing:
@@ -730,9 +730,11 @@ async def _apply_slots_safely(db: AsyncSession, program: Program, desired: list[
             slot.is_active = False
             await _cancel_future_unopened_sessions(db, slot.id, today)
         else:
-            # cascade="all, delete-orphan" on Program.slots deletes it once
-            # it drops out of the collection — no explicit db.delete needed.
-            program.slots.remove(slot)
+            # cascade="all, delete-orphan" on Program.all_slots deletes it
+            # once it drops out of the collection — no explicit db.delete
+            # needed. (Program.slots is the view-only active-only one;
+            # mutate `all_slots`, the relationship that actually owns it.)
+            program.all_slots.remove(slot)
 
     for d in desired:
         key = (d["weekday"], d["class_level_id"])
@@ -749,7 +751,7 @@ async def _apply_slots_safely(db: AsyncSession, program: Program, desired: list[
                     db, slot.id, today, d["start_time"], d["end_time"], d["venue_id"]
                 )
         else:
-            program.slots.append(ProgramSlot(
+            program.all_slots.append(ProgramSlot(
                 id=uuid.uuid4(), weekday=d["weekday"], class_level_id=d["class_level_id"],
                 start_time=d["start_time"], end_time=d["end_time"], venue_id=d["venue_id"], is_active=True,
             ))
@@ -839,7 +841,7 @@ async def update_program(db: AsyncSession, row_id: uuid.UUID, payload) -> Progra
     if schedule is not None:
         level_ids = payload.level_ids if payload.level_ids is not None else list(current_level_ids)
         levels = await _validated_levels(db, level_ids, current_level_ids)
-        desired = await _resolve_schedule(db, schedule, [lv.id for lv in levels], row.slots)
+        desired = await _resolve_schedule(db, schedule, [lv.id for lv in levels], row.all_slots)
         by_appointment = schedule.by_appointment
     elif payload.slots is not None or payload.level_ids is not None:
         # Legacy raw-`slots` path (back-compat): either side may change, and
@@ -850,12 +852,12 @@ async def update_program(db: AsyncSession, row_id: uuid.UUID, payload) -> Progra
         # from kontrak kelola-pelatihan-v7.md §1, since there the backend
         # — not the caller — owns which level each slot belongs to).
         level_ids = payload.level_ids if payload.level_ids is not None else list(current_level_ids)
-        slots_for_check = payload.slots if payload.slots is not None else row.slots
+        slots_for_check = payload.slots if payload.slots is not None else row.all_slots
         levels = await _program_levels(db, level_ids, slots_for_check, current_level_ids)
         if payload.slots is not None:
             await _check_slot_refs(
                 db, Venue, {s.venue_id for s in payload.slots if s.venue_id},
-                {s.venue_id for s in row.slots if s.venue_id}, "tempat",
+                {s.venue_id for s in row.all_slots if s.venue_id}, "tempat",
             )
             desired = [s.model_dump() for s in payload.slots]
 
@@ -874,7 +876,7 @@ def program_out(row: Program) -> dict:
     data = {c.key: getattr(row, c.key) for c in Program.__table__.columns}
     data["used"] = getattr(row, "used", 0)
     data["level_ids"] = [lv.id for lv in row.levels]
-    data["slots"] = row.slots
+    data["slots"] = row.all_slots
     view = _program_schedule_view(row)
     data["schedule"] = view
     data["schedule_text"] = view["text"]
