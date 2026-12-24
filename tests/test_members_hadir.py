@@ -9,8 +9,7 @@ from app.api.v1.members import service as members_service
 from app.api.v1.registration.service import club_today
 from app.models.registration import Athlete
 from app.models.session import SessionAttendance, SessionEvent, TrainingSession
-from app.models.training import ClassLevel, Program, ProgramSlot, TrainingTier
-
+from app.models.training import ClassLevel, Program, ProgramSlot
 from tests.test_members import API, _level, _member, _program, actor  # noqa: F401
 
 
@@ -226,7 +225,7 @@ async def test_nonaktif_member_still_computed_by_backend(test_db):
 
 
 @pytest.mark.asyncio
-async def test_list_endpoint_includes_attendance_pct(async_client, test_db, actor):
+async def test_list_endpoint_includes_attendance_pct(async_client, test_db, actor):  # noqa: F811 - pytest fixture imported from test_members
     headers, _ = await actor()
     today = club_today()
     level, program = await _mh_level(test_db), await _mh_program(test_db)
@@ -243,7 +242,7 @@ async def test_list_endpoint_includes_attendance_pct(async_client, test_db, acto
 
 
 @pytest.mark.asyncio
-async def test_detail_endpoint_includes_attendance_pct(async_client, test_db, actor):
+async def test_detail_endpoint_includes_attendance_pct(async_client, test_db, actor):  # noqa: F811 - pytest fixture imported from test_members
     headers, _ = await actor()
     today = club_today()
     level, program = await _mh_level(test_db), await _mh_program(test_db)
@@ -258,7 +257,7 @@ async def test_detail_endpoint_includes_attendance_pct(async_client, test_db, ac
 
 
 @pytest.mark.asyncio
-async def test_list_batches_attendance_in_one_query_per_page(async_client, test_db, actor):
+async def test_list_batches_attendance_in_one_query_per_page(async_client, test_db, actor):  # noqa: F811 - pytest fixture imported from test_members
     """No N+1: attendance_pct_map must issue a flat query count regardless
     of how many members are on the page."""
     from sqlalchemy import event
