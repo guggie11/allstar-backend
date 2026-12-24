@@ -221,6 +221,13 @@ async def _setup_scorable_session(Session, made):
                 select(TrainingSession).where(TrainingSession.program_slot_id == slot.id, TrainingSession.date == session_date)
             )
         ).scalar_one()
+        # These races are about scoring/send, not the check-in window
+        # (tested in tests/test_sessions.py) — open the session right
+        # away so a real-world "now" well before the session's actual
+        # start doesn't trip SESSION_NOT_OPEN here.
+        assigned = await service._assigned_coach_ids(s, row)
+        await service._ensure_opened(s, row, assigned)
+        await s.commit()
         return row.id, coach_user.id, athlete1.id, athlete2.id, material.id
 
 

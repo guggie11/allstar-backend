@@ -4,7 +4,7 @@ from datetime import date, time, timedelta
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.v1.sessions import service
 from app.core.seed import seed_permissions, seed_role_permissions, seed_roles
@@ -14,7 +14,7 @@ from app.models.notification import Notification
 from app.models.plan import PlanItem, PlanSession, TrainingPlan
 from app.models.rbac import Role
 from app.models.registration import Athlete
-from app.models.session import SessionEvent, TrainingSession
+from app.models.session import SessionAttendance, SessionEvent, TrainingSession
 from app.models.training import (
     ClassLevel,
     ClassLevelCoach,
@@ -290,15 +290,30 @@ async def test_week_generates_idempotently_and_lists_roster_correctly(async_clie
 
 
 async def _session_id(test_db, world) -> uuid.UUID:
+    """Most tests here are not about the check-in window (tested
+    separately below) — opens the session right away via the same
+    `_ensure_opened` the real flow uses, bypassing only the window gate
+    (which lives in the callers, not in `_ensure_opened` itself), so the
+    rest of the suite behaves exactly as it did before the window existed.
+    """
+    row = await _session_id_unopened(test_db, world)
+    assigned = await service._assigned_coach_ids(test_db, row)
+    await service._ensure_opened(test_db, row, assigned)
+    await test_db.commit()
+    return row.id
+
+
+async def _session_id_unopened(test_db, world) -> TrainingSession:
+    """Same session, left exactly as generated — status 'terjadwal',
+    roster_opened_at NULL — for the check-in window tests."""
     await service.ensure_week(test_db, _monday(world["session_date"]))
-    row = (
+    return (
         await test_db.execute(
             select(TrainingSession).where(
                 TrainingSession.program_slot_id == world["slot"].id, TrainingSession.date == world["session_date"]
             )
         )
     ).scalar_one()
-    return row.id
 
 
 @pytest.mark.asyncio
@@ -1270,3 +1285,148 @@ async def test_plan_matching_rules_preserved_in_bulk_lookup(async_client, test_d
 
     plan.status = "published"
     await test_db.commit()
+
+
+# ── Check-in window (design "Check-in dibuka 60 menit sebelum sesi") ───────
+
+@pytest.mark.asyncio
+async def test_get_detail_before_window_returns_live_preview_without_opening(async_client, test_db, world):
+    row = await _session_id_unopened(test_db, world)
+    res = await async_client.get(f"{API}/{row.id}", headers=world["coach_headers"])
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+
+    assert data["status"] == "terjadwal"
+    assert data["is_locked"] is True
+    assert data["can_send"] is False
+    local = (service.opens_at(row)).replace(tzinfo=service.UTC).astimezone(service.CLUB_TZ)
+    assert data["missing"] == [f"Check-in dibuka pukul {local:%H:%M} WIB."]
+
+    names = {a["name"] for a in data["athletes"]}
+    assert names == {a.name for a in world["athletes"]} | {world["family_athlete"].name}
+    assert all(a["status"] == "belum" for a in data["athletes"])
+    assert all(a["checked_in_at"] is None for a in data["athletes"])
+
+    # Nothing persisted: the preview above must not have snapshotted anything.
+    refreshed = await test_db.get(TrainingSession, row.id)
+    assert refreshed.roster_opened_at is None
+    assert refreshed.status == "terjadwal"
+    attendance_count = (
+        await test_db.execute(select(func.count()).select_from(SessionAttendance).where(SessionAttendance.session_id == row.id))
+    ).scalar_one()
+    assert attendance_count == 0
+
+
+@pytest.mark.asyncio
+async def test_actions_before_window_are_refused_except_diliburkan(async_client, test_db, world):
+    row = await _session_id_unopened(test_db, world)
+    aid = world["athletes"][0].id
+    headers = world["coach_headers"]
+    calls = [
+        ("post", f"{API}/{row.id}/athletes/{aid}/checkin", {"status": "hadir"}),
+        ("post", f"{API}/{row.id}/athletes/{aid}/checkin/undo", None),
+        ("post", f"{API}/{row.id}/athletes/{aid}/izin", {"reason": "sakit"}),
+        ("post", f"{API}/{row.id}/athletes/{aid}/scores", {"scores": [{"material_id": str(world["material"].id), "score": 3}]}),
+        ("post", f"{API}/{row.id}/coach/checkin", None),
+        ("post", f"{API}/{row.id}/coach/checkout", None),
+        ("post", f"{API}/{row.id}/coach/undo", None),
+        ("patch", f"{API}/{row.id}/note", {"note": "x"}),
+        ("post", f"{API}/{row.id}/send", None),
+    ]
+    for method, url, body in calls:
+        fn = getattr(async_client, method)
+        res = await (fn(url, json=body, headers=headers) if body is not None else fn(url, headers=headers))
+        assert res.status_code == 409, f"{method} {url}: {res.text}"
+        assert res.json()["error"]["code"] == "SESSION_NOT_OPEN", f"{method} {url}: {res.json()}"
+
+    # Diliburkan stays allowed before the window (contract: explicitly
+    # unaffected) — not sent through the same calls list on purpose, since
+    # it is the one action meant to succeed here.
+    cancelled = await async_client.post(
+        f"{API}/{row.id}/diliburkan", json={"reason": "Hujan"}, headers=world["hc_headers"]
+    )
+    assert cancelled.status_code == 200, cancelled.text
+
+
+@pytest.mark.asyncio
+async def test_window_boundary_just_before_at_and_after_opens_at(async_client, test_db, world):
+    row = await _session_id_unopened(test_db, world)
+    aid = world["athletes"][0].id
+    headers = world["coach_headers"]
+    boundary = service.opens_at(row)
+
+    with patch.object(service, "_now", return_value=boundary - timedelta(minutes=1)):
+        just_before = await async_client.post(
+            f"{API}/{row.id}/athletes/{aid}/checkin", json={"status": "hadir"}, headers=headers
+        )
+    assert just_before.status_code == 409, just_before.text
+    assert just_before.json()["error"]["code"] == "SESSION_NOT_OPEN"
+    before_refresh = await test_db.get(TrainingSession, row.id)
+    assert before_refresh.roster_opened_at is None
+
+    with patch.object(service, "_now", return_value=boundary):
+        at_boundary = await async_client.post(
+            f"{API}/{row.id}/athletes/{aid}/checkin", json={"status": "hadir"}, headers=headers
+        )
+    assert at_boundary.status_code == 200, at_boundary.text
+
+    # Past the window, the now-open session stays editable (contract:
+    # "after opens_at, behaviour unchanged") — a second athlete, well past
+    # the original boundary, still checks in fine.
+    with patch.object(service, "_now", return_value=boundary + timedelta(hours=2)):
+        after = await async_client.post(
+            f"{API}/{row.id}/athletes/{world['athletes'][1].id}/checkin", json={"status": "hadir"}, headers=headers
+        )
+    assert after.status_code == 200, after.text
+
+
+@pytest.mark.asyncio
+async def test_sabotage_removing_the_open_window_guard_lets_checkin_through_early(async_client, test_db, world):
+    """Verifies _check_open_window is actually what blocks early check-in:
+    stub it to a no-op, confirm the same call that is 409 above now
+    succeeds, then restore the real guard."""
+    row = await _session_id_unopened(test_db, world)
+    aid = world["athletes"][0].id
+    headers = world["coach_headers"]
+
+    original = service._check_open_window
+    service._check_open_window = lambda session: None
+    try:
+        res = await async_client.post(
+            f"{API}/{row.id}/athletes/{aid}/checkin", json={"status": "hadir"}, headers=headers
+        )
+        assert res.status_code == 200, (
+            "sabotage check failed: stubbing out _check_open_window should have let "
+            f"the early check-in through, got {res.status_code} instead"
+        )
+    finally:
+        service._check_open_window = original
+
+    # Restored: a second, still-unopened session (next week, same slot) is refused again.
+    next_week_monday = _monday(world["session_date"]) + timedelta(weeks=1)
+    await service.ensure_week(test_db, next_week_monday)
+    row2 = (
+        await test_db.execute(
+            select(TrainingSession).where(
+                TrainingSession.program_slot_id == world["slot"].id,
+                TrainingSession.date == world["session_date"] + timedelta(weeks=1),
+            )
+        )
+    ).scalar_one()
+    res_after = await async_client.post(
+        f"{API}/{row2.id}/athletes/{aid}/checkin", json={"status": "hadir"}, headers=headers
+    )
+    assert res_after.status_code == 409, res_after.text
+    assert res_after.json()["error"]["code"] == "SESSION_NOT_OPEN"
+
+
+@pytest.mark.asyncio
+async def test_week_list_items_carry_class_level_name_and_opens_at(async_client, test_db, world):
+    """Confirms class_level_name (already present) + the new opens_at."""
+    monday = _monday(world["session_date"])
+    res = await async_client.get(API, params={"week": monday.isoformat()}, headers=world["coach_headers"])
+    assert res.status_code == 200, res.text
+    items = [i for i in res.json()["data"]["items"] if i["date"] == world["session_date"].isoformat()]
+    assert len(items) == 1
+    assert items[0]["class_level_name"] == world["level"].name
+    assert items[0]["opens_at"] is not None
