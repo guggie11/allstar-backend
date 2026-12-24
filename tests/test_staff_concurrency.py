@@ -19,12 +19,13 @@ import uuid
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.api.v1.training import staff as staff_service
 from app.core.exceptions import AppException
 from app.core.security import hash_password
+from app.core.seed import seed_roles
 from app.models.staff import StaffMember
 from app.models.user import User
 from app.schemas.training import StaffUpdate
@@ -41,8 +42,8 @@ def widen_the_link_race_window():
     """
     orig = staff_service._link_account
 
-    async def _slow(db, email, exclude_staff_id):
-        out = await orig(db, email, exclude_staff_id)
+    async def _slow(db, email, exclude_staff_id, name):
+        out = await orig(db, email, exclude_staff_id, name)
         await asyncio.sleep(0.2)
         return out
 
@@ -91,7 +92,8 @@ async def test_two_staff_linking_the_same_account_exactly_one_wins(pg_setup, wid
 
     async def _link(staff_id):
         async with Session() as s:
-            return await staff_service.update_staff(s, staff_id, StaffUpdate(account_email=target_email))
+            changed, token = await staff_service.update_staff(s, staff_id, StaffUpdate(account_email=target_email))
+            return changed, token
 
     results = await asyncio.gather(_outcome(_link(s1.id)), _outcome(_link(s2.id)))
     statuses = [r[0] for r in results]
@@ -126,9 +128,9 @@ async def test_two_new_staff_created_with_the_same_account_exactly_one_wins(pg_s
     async def _create(name):
         async with Session() as s:
             body = StaffCreate(name=name, job="admin_ops", account_email=target_email)
-            staff_id = await staff_service.create(s, body)
+            staff_id, token = await staff_service.create(s, body)
             made["staff_ids"].append(staff_id)
-            return staff_id
+            return staff_id, token
 
     results = await asyncio.gather(_outcome(_create("Pegawai C")), _outcome(_create("Pegawai D")))
     statuses = [r[0] for r in results]
@@ -141,3 +143,42 @@ async def test_two_new_staff_created_with_the_same_account_exactly_one_wins(pg_s
             await s.execute(select(StaffMember.id).where(StaffMember.user_id == target.id))
         ).scalars().all()
         assert len(rows) == 1, f"two staff hold the same linked account: {rows}"
+
+
+@pytest.mark.asyncio
+async def test_two_new_staff_creating_the_same_brand_new_email_exactly_one_wins(
+    pg_setup, widen_the_link_race_window,
+):
+    """Contract: a race between two creates with the same NEW email (no
+    account exists yet) must leave exactly one account (users.email is
+    unique), with the loser getting a clean 409 — never a 500."""
+    from app.schemas.training import StaffCreate
+
+    Session, made = pg_setup
+    new_email = f"staffconc-new-{uuid.uuid4().hex[:10]}@example.com"
+    async with Session() as s:
+        await seed_roles(s)
+
+    async def _create(name):
+        async with Session() as s:
+            body = StaffCreate(name=name, job="admin_ops", account_email=new_email)
+            staff_id, token = await staff_service.create(s, body)
+            made["staff_ids"].append(staff_id)
+            return staff_id, token
+
+    results = await asyncio.gather(_outcome(_create("Pegawai E")), _outcome(_create("Pegawai F")))
+    statuses = [r[0] for r in results]
+    assert statuses.count("ok") == 1, results
+    assert statuses.count("error") == 1, results
+    assert results[statuses.index("error")][1] == "CONFLICT"
+
+    async with Session() as s:
+        users = (
+            await s.execute(select(User).where(func.lower(User.email) == new_email))
+        ).scalars().all()
+        assert len(users) == 1, f"two accounts created for the same new email: {users}"
+        made["user_ids"].append(users[0].id)
+        rows = (
+            await s.execute(select(StaffMember.id).where(StaffMember.user_id == users[0].id))
+        ).scalars().all()
+        assert len(rows) == 1

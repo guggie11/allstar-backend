@@ -521,6 +521,11 @@ class StaffResponse(BaseModel):
     note: str | None = None
     documents: list[StaffDocumentResponse]
     account: StaffAccount | None = None
+    #: Set only right after create/update linked a brand-new account.
+    #: False when the invitation email could not be sent (no mail server).
+    invite_sent: bool | None = None
+    #: Shown once, only when the email was not sent, so it can be passed on by hand.
+    invite_link: str | None = None
 
 
 class _StaffFields(BaseModel):

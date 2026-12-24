@@ -384,9 +384,9 @@ async def create_staff_member(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(CREATE),
 ):
-    staff_id = await staff.create(db, payload)
+    staff_id, token = await staff.create(db, payload)
     await _audit(db, request, user, "create", "staff", staff_id, new_value=_redact({"name": payload.name}))
-    return SuccessResponse(data=await staff.read(db, staff_id))
+    return SuccessResponse(data=await _staff_with_invite(db, staff_id, token))
 
 
 @router.patch("/staff/{staff_id}", response_model=SuccessResponse[StaffResponse])
@@ -397,9 +397,28 @@ async def update_staff_member(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(UPDATE),
 ):
-    changed = await staff.update_staff(db, staff_id, payload)
+    changed, token = await staff.update_staff(db, staff_id, payload)
     await _audit(db, request, user, "update", "staff", staff_id, new_value=_redact(changed))
-    return SuccessResponse(data=await staff.read(db, staff_id))
+    return SuccessResponse(data=await _staff_with_invite(db, staff_id, token))
+
+
+async def _staff_with_invite(db: AsyncSession, staff_id: uuid.UUID, token: str | None) -> dict:
+    """Staff response, with invite_sent/invite_link filled in only when a
+    brand-new account was just created for it (mirrors create_coach_profile)."""
+    data = await staff.read(db, staff_id)
+    if token is None:
+        return data
+    invite_sent, invite_link = True, None
+    email = data["account"]["email"]
+    try:
+        await send_invitation_email(email, token)
+    except Exception:  # noqa: BLE001 - mail failure must not undo the staff record
+        logger.warning("staff invitation email to %s not sent", email, exc_info=True)
+        invite_sent = False
+        invite_link = f"{settings.FRONTEND_URL}/accept-invitation?token={token}"
+    data["invite_sent"] = invite_sent
+    data["invite_link"] = invite_link
+    return data
 
 
 @router.delete("/staff/{staff_id}", response_model=SuccessResponse[dict])
