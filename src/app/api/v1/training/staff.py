@@ -1,10 +1,12 @@
 """Pegawai (staff), design v6 board 5.4.
 
-A pegawai has no account obligation: this page can optionally link one to
-an *existing* account, but it never creates one — that is Users & akses.
-Linking only accepts an account that is active (not deleted), not a
-self-registered parent/athlete, and not already tied to another staff
-member or to a coach profile.
+A pegawai has no account obligation: the "Email akun" field is optional.
+It can link an *existing* account, or — like adding a Coach — an email
+with no account yet gets one created for it: a pending, unverified
+account plus an invitation, with the minimal "user" role (an admin grants
+more later in Users & akses). Linking only accepts an account that is
+active (not deleted), not a self-registered parent/athlete, and not
+already tied to another staff member or to a coach profile.
 """
 import re
 import uuid
@@ -13,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.account_invites import create_pending_account
 from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.models.coach import CoachProfile
@@ -22,6 +25,8 @@ from app.models.staff import StaffDocument, StaffMember
 from app.models.user import User
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+#: Role a brand-new account gets when created from this page (minimal).
+NEW_ACCOUNT_ROLE = "user"
 
 
 def _error(code: str, message: str, status: int) -> AppException:
@@ -49,7 +54,12 @@ async def _roles_of(db: AsyncSession, user_ids: list[uuid.UUID]) -> dict[uuid.UU
     return out
 
 
-def _response(row: StaffMember, role_names: list[str] | None = None) -> dict:
+def _response(
+    row: StaffMember,
+    role_names: list[str] | None = None,
+    invite_sent: bool | None = None,
+    invite_link: str | None = None,
+) -> dict:
     account = None
     if row.user_id and row.user is not None:
         account = {
@@ -71,6 +81,8 @@ def _response(row: StaffMember, role_names: list[str] | None = None) -> dict:
         "note": row.note,
         "documents": list(row.documents),
         "account": account,
+        "invite_sent": invite_sent,
+        "invite_link": invite_link,
     }
 
 
@@ -87,28 +99,63 @@ async def list_staff(db: AsyncSession) -> list[dict]:
     return [_response(r, roles.get(r.user_id, []) if r.user_id else []) for r in rows]
 
 
-async def _link_account(
-    db: AsyncSession, email: str, exclude_staff_id: uuid.UUID | None
-) -> User | None:
-    """None input means "leave unset"; "" means "unlink". Anything else must
-    match an existing, non-deleted, non-registrant account free of other ties.
+async def _grant_new_account_role(db: AsyncSession, user_id: uuid.UUID) -> None:
+    role = (await db.execute(select(Role).where(Role.slug == NEW_ACCOUNT_ROLE))).scalar_one_or_none()
+    if role is None:
+        raise _error("ROLES_NOT_FOUND", f"Peran {NEW_ACCOUNT_ROLE} belum ada", 500)
+    db.add(UserRole(user_id=user_id, role_id=role.id))
 
-    The final uniqueness guarantee is the database constraint on
-    staff_members.user_id (see create()/update_staff()); this pre-check only
-    turns the common case into a clean error instead of a 500.
+
+async def _link_account(
+    db: AsyncSession, email: str, exclude_staff_id: uuid.UUID | None, name: str
+) -> tuple[User | None, str | None]:
+    """None input means "leave unset"; "" means "unlink". Anything else either
+    matches an existing, non-deleted, non-registrant account free of other
+    ties, or — if no account holds this email — creates one: a pending,
+    unverified account with the minimal "user" role, invited exactly like a
+    new Coach account. Returns (user_or_None, invitation_token_or_None); the
+    token is only set for a brand-new account.
+
+    The final uniqueness guarantee against two staff linking the same
+    account is the database constraint on staff_members.user_id (see
+    create()/update_staff()); this pre-check only turns the common case
+    into a clean error instead of a 500. A race between two requests
+    creating the SAME NEW email is guarded by users.email's unique index,
+    caught below as a 409 (not a 500).
     """
     email = email.strip()
     if email == "":
-        return None
+        return None, None
     if not _EMAIL_RE.fullmatch(email):
         raise _error("VALIDATION_ERROR", "Format email tidak valid", 422)
+    email = email.lower()
     user = (
         await db.execute(
-            select(User).where(func.lower(User.email) == email.lower(), User.deleted_at.is_(None))
+            select(User).where(func.lower(User.email) == email, User.deleted_at.is_(None))
         )
     ).scalar_one_or_none()
     if user is None:
-        raise _error("ACCOUNT_NOT_FOUND", "Akun dengan email ini tidak ditemukan", 422)
+        existing_deleted = (
+            await db.execute(
+                select(User.id).where(func.lower(User.email) == email, User.deleted_at.is_not(None))
+            )
+        ).first()
+        if existing_deleted is not None:
+            # The email belongs to a soft-deleted account: it cannot be
+            # linked (deleted), and a fresh account can't reuse the email
+            # either (users.email is unique) — same outward error as before.
+            raise _error("ACCOUNT_NOT_FOUND", "Akun dengan email ini tidak ditemukan", 422)
+        try:
+            async with db.begin_nested():
+                user, token = await create_pending_account(db, name.strip() or email, email)
+                await _grant_new_account_role(db, user.id)
+        except IntegrityError as exc:
+            if not is_unique_violation(exc):
+                raise
+            raise _error(
+                "CONFLICT", "Email ini baru saja dipakai akun lain, coba lagi", 409
+            ) from None
+        return user, token
     is_registrant = (
         await db.execute(select(RegistrantProfile.user_id).where(RegistrantProfile.user_id == user.id))
     ).first()
@@ -126,13 +173,13 @@ async def _link_account(
     )
     if taken.first() is not None:
         raise _error("ACCOUNT_TAKEN", "Akun ini sudah tertaut ke pegawai lain", 409)
-    return user
+    return user, None
 
 
-async def create(db: AsyncSession, payload) -> uuid.UUID:
-    user = None
+async def create(db: AsyncSession, payload) -> tuple[uuid.UUID, str | None]:
+    user, token = None, None
     if payload.account_email:
-        user = await _link_account(db, payload.account_email, None)
+        user, token = await _link_account(db, payload.account_email, None, payload.name)
     row = StaffMember(
         id=uuid.uuid4(), name=payload.name.strip(), job=payload.job, duties=payload.duties,
         phone=payload.phone, work_hours=payload.work_hours, status=payload.status,
@@ -151,14 +198,16 @@ async def create(db: AsyncSession, payload) -> uuid.UUID:
             raise
         raise _error("ACCOUNT_TAKEN", "Akun ini sudah tertaut ke pegawai lain", 409) from None
     await db.commit()
-    return row.id
+    return row.id, token
 
 
-async def update_staff(db: AsyncSession, staff_id: uuid.UUID, payload) -> dict:
-    """Returns the field names that changed, for the audit log (no values)."""
+async def update_staff(db: AsyncSession, staff_id: uuid.UUID, payload) -> tuple[dict, str | None]:
+    """Returns the field names that changed (for the audit log, no values)
+    and the raw invitation token when the email linked a brand-new account."""
     row = await _get(db, staff_id)
     fields = payload.model_fields_set
     changed: dict[str, bool] = {}
+    token = None
 
     if "name" in fields and payload.name:
         row.name = payload.name.strip()
@@ -171,7 +220,7 @@ async def update_staff(db: AsyncSession, staff_id: uuid.UUID, payload) -> dict:
         if payload.account_email is None or payload.account_email.strip() == "":
             row.user_id = None
         else:
-            user = await _link_account(db, payload.account_email, staff_id)
+            user, token = await _link_account(db, payload.account_email, staff_id, row.name)
             try:
                 async with db.begin_nested():
                     row.user_id = user.id if user else None
@@ -183,7 +232,7 @@ async def update_staff(db: AsyncSession, staff_id: uuid.UUID, payload) -> dict:
         changed["account_email"] = True
 
     await db.commit()
-    return changed
+    return changed, token
 
 
 async def delete_staff(db: AsyncSession, staff_id: uuid.UUID) -> None:

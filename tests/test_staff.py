@@ -1,25 +1,37 @@
 """Pegawai (design v6, board 5.4)."""
 import uuid
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
 
 from app.models.audit import AuditLog
 from app.models.coach import CoachProfile
+from app.models.rbac import Role, UserRole
 from app.models.registration import RegistrantProfile
 from app.models.staff import StaffMember
+from app.models.user import User, UserInvitation
 from tests.test_training import actor  # noqa: F401  (fixture)
 
 API = "/api/v1/training/staff"
+SEND = "app.api.v1.training.router.send_invitation_email"
 
 
 def _email():
     return f"staff-{uuid.uuid4().hex[:8]}@example.com"
 
 
+async def _roles_of(test_db, user_id):
+    rows = await test_db.execute(
+        select(Role.slug).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user_id)
+    )
+    return set(rows.scalars())
+
+
 async def _add(async_client, headers, **extra):
     body = {"name": f"Pegawai {uuid.uuid4().hex[:4]}", "job": "admin_ops", **extra}
-    res = await async_client.post(API, json=body, headers=headers)
+    with patch(SEND, new=AsyncMock()):
+        res = await async_client.post(API, json=body, headers=headers)
     assert res.status_code == 201, res.text
     return res.json()["data"]
 
@@ -72,11 +84,25 @@ async def test_account_link_every_error_case_and_unlink(
 ):
     headers, _ = await actor()
 
-    # ACCOUNT_NOT_FOUND
-    res = await async_client.post(
-        API, json={"name": "X", "job": "admin_ops", "account_email": _email()}, headers=headers
-    )
-    assert res.status_code == 422 and res.json()["error"]["code"] == "ACCOUNT_NOT_FOUND"
+    # New email, no account yet -> account created (pending) + invited, like Coach
+    new_email = _email()
+    sent = AsyncMock()
+    with patch(SEND, new=sent):
+        res = await async_client.post(
+            API, json={"name": "Desi Rahma Wulandari", "job": "admin_ops", "account_email": new_email},
+            headers=headers,
+        )
+    assert res.status_code == 201, res.text
+    data = res.json()["data"]
+    assert data["account"]["email"] == new_email
+    assert data["account"]["account_status"] == "pending"
+    assert data["invite_sent"] is True and data["invite_link"] is None
+    sent.assert_awaited_once()
+    assert sent.await_args.args[0] == new_email
+    new_user = (await test_db.execute(select(User).where(User.email == new_email))).scalar_one()
+    assert new_user.password_hash is None and new_user.is_verified is False
+    assert await _roles_of(test_db, new_user.id) == {"user"}
+    assert (await test_db.execute(select(UserInvitation).where(UserInvitation.user_id == new_user.id))).first()
 
     # ACCOUNT_IS_REGISTRANT
     reg_email = _email()
@@ -104,6 +130,7 @@ async def test_account_link_every_error_case_and_unlink(
     created = await _add(async_client, headers, account_email=plain_email)
     assert created["account"]["email"] == plain_email
     assert created["account"]["user_id"] == str(plain_user.id)
+    assert created["invite_sent"] is None and created["invite_link"] is None
 
     # account already tied to that other staff -> ACCOUNT_TAKEN
     res = await async_client.post(

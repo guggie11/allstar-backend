@@ -14,26 +14,24 @@ Rules:
   the standard and coach roles; an admin account is managed under Users. Its
   owner is told, in the same transaction.
 """
-import os
 import uuid
-from datetime import UTC, datetime, timedelta
-from hashlib import sha256
+from datetime import UTC, datetime
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.account_invites import create_pending_account
 from app.core.exceptions import AppException
 from app.models.coach import CoachCertification, CoachProfile
 from app.models.notification import Notification
 from app.models.rbac import Role, UserRole
 from app.models.training import ClassLevel, ClassLevelCoach, Program, TrainingDiscipline
-from app.models.user import User, UserInvitation
+from app.models.user import User
 
 ROLE_FOR = {"head_coach": "head-coach", "coach": "coach", "assistant": "coach"}
 COACH_ROLES = ("head-coach", "coach")
 #: Roles an existing account may hold and still be linked from this page.
 LINKABLE_ROLES = {"user", *COACH_ROLES}
-INVITE_DAYS = 7
 
 
 POSITION_LABEL = {"head_coach": "Head Coach", "coach": "Coach", "assistant": "Asisten"}
@@ -198,16 +196,7 @@ async def create(db: AsyncSession, payload, actor_name: str | None = None) -> tu
     ).scalar_one_or_none()
     token = None
     if user is None:
-        user = User(id=uuid.uuid4(), name=payload.name.strip(), email=email, status="pending",
-                    is_verified=False, password_hash=None)
-        db.add(user)
-        await db.flush()
-        token = os.urandom(32).hex()
-        db.add(UserInvitation(
-            id=uuid.uuid4(), user_id=user.id,
-            token_hash=sha256(token.encode()).hexdigest(),
-            expires_at=_now() + timedelta(days=INVITE_DAYS),
-        ))
+        user, token = await create_pending_account(db, payload.name.strip(), email)
     else:
         taken = await db.execute(select(CoachProfile.id).where(CoachProfile.user_id == user.id))
         if taken.first() is not None:
