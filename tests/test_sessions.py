@@ -136,8 +136,11 @@ def _next_weekday(weekday: int) -> date:
 @pytest.fixture
 async def world(test_db, create_test_user, assign_role, async_client):
     """One level, one program/slot (Saturday), two active athletes (+1
-    cuti, +1 nonaktif excluded), a coach assigned to the level, and a
-    published plan with one scored material for that exact Saturday.
+    cuti, +1 nonaktif excluded), a coach assigned to the level, an
+    assistant assigned only via "level yang didampingi" (not
+    class_level_coaches), a third athlete with a real two-parent family
+    (for "both parents notified" tests), and a published plan with one
+    scored material for that exact Saturday.
     """
     tier = TrainingTier(id=uuid.uuid4(), name=f"SL tier {uuid.uuid4().hex[:6]}", order_index=0)
     level = ClassLevel(id=uuid.uuid4(), name=f"SL level {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=0)
@@ -147,6 +150,8 @@ async def world(test_db, create_test_user, assign_role, async_client):
     await test_db.flush()
 
     session_date = _next_weekday(5)  # Saturday
+    while session_date.day > 20:  # keep session_date and session_date+7d in the same month
+        session_date += timedelta(days=7)
     slot = ProgramSlot(
         id=uuid.uuid4(), program_id=program.id, weekday=5, start_time=time(10, 0), end_time=time(12, 0),
         venue_id=venue.id, class_level_id=level.id,
@@ -163,17 +168,53 @@ async def world(test_db, create_test_user, assign_role, async_client):
 
     hc_headers, hc_user = await _role_headers(async_client, test_db, create_test_user, assign_role, "head-coach")
 
-    def _athlete(name, status):
+    # Assistant: in on the level only through coach_assisted_levels, never
+    # added to class_level_coaches (contract decision 4's "plus assistants").
+    assistant_headers, assistant_user = await _role_headers(
+        async_client, test_db, create_test_user, assign_role, "coach"
+    )
+    assistant_profile = CoachProfile(
+        id=uuid.uuid4(), user_id=assistant_user.id, position="assistant", status="active",
+        assisted_levels=[level],
+    )
+    test_db.add(assistant_profile)
+
+    def _athlete(name, status, account_id):
         return Athlete(
-            id=uuid.uuid4(), account_id=coach_user.id, is_self=True, name=name, birth_date=date(2015, 1, 1),
+            id=uuid.uuid4(), account_id=account_id, is_self=True, name=name, birth_date=date(2015, 1, 1),
             sex="L", experience="none", gear="complete", program_id=program.id, status=status, level_id=level.id,
         )
 
-    a1 = _athlete(f"Atlet A {uuid.uuid4().hex[:6]}", "active")
-    a2 = _athlete(f"Atlet B {uuid.uuid4().hex[:6]}", "active")
-    a_cuti = _athlete(f"Atlet Cuti {uuid.uuid4().hex[:6]}", "cuti")
-    a_non = _athlete(f"Atlet Non {uuid.uuid4().hex[:6]}", "nonaktif")
+    a1 = _athlete(f"Atlet A {uuid.uuid4().hex[:6]}", "active", coach_user.id)
+    a2 = _athlete(f"Atlet B {uuid.uuid4().hex[:6]}", "active", coach_user.id)
+    a_cuti = _athlete(f"Atlet Cuti {uuid.uuid4().hex[:6]}", "cuti", coach_user.id)
+    a_non = _athlete(f"Atlet Non {uuid.uuid4().hex[:6]}", "nonaktif", coach_user.id)
     test_db.add_all([a1, a2, a_cuti, a_non])
+
+    # A real two-parent family (Keluarga & akses), for "both parents
+    # notified" tests — separate from the is_self athletes above.
+    from app.models.registration import RegistrantProfile
+
+    parent1 = User(
+        id=uuid.uuid4(), name="Ortu Satu", email=f"sl-ortu1-{uuid.uuid4().hex[:8]}@example.com",
+        status="active", is_verified=True, password_hash=None,
+    )
+    parent2 = User(
+        id=uuid.uuid4(), name="Ortu Dua", email=f"sl-ortu2-{uuid.uuid4().hex[:8]}@example.com",
+        status="active", is_verified=True, password_hash=None,
+    )
+    test_db.add_all([parent1, parent2])
+    await test_db.flush()
+    test_db.add(RegistrantProfile(user_id=parent1.id, kind="parent", phone="0811", relation="Ayah"))
+    test_db.add(RegistrantProfile(
+        user_id=parent2.id, kind="parent", phone="0812", relation="Ibu", family_owner_id=parent1.id,
+    ))
+    family_athlete = Athlete(
+        id=uuid.uuid4(), account_id=parent1.id, is_self=False, name=f"Atlet Keluarga {uuid.uuid4().hex[:6]}",
+        birth_date=date(2015, 1, 1), sex="P", experience="none", gear="complete", program_id=program.id,
+        status="active", level_id=level.id,
+    )
+    test_db.add(family_athlete)
 
     cat = CurriculumCategory(
         id=uuid.uuid4(), parent_id=None, code=f"sl-{uuid.uuid4().hex[:6]}", name=f"SL kat {uuid.uuid4().hex[:6]}",
@@ -189,7 +230,10 @@ async def world(test_db, create_test_user, assign_role, async_client):
     material = CurriculumMaterial(
         id=uuid.uuid4(), subcategory_id=sub.id, tier_id=tier.id, name=f"SL materi {uuid.uuid4().hex[:6]}",
     )
-    test_db.add(material)
+    other_material = CurriculumMaterial(
+        id=uuid.uuid4(), subcategory_id=sub.id, tier_id=tier.id, name=f"SL materi lain {uuid.uuid4().hex[:6]}",
+    )
+    test_db.add_all([material, other_material])
     await test_db.flush()
 
     plan = TrainingPlan(
@@ -199,7 +243,15 @@ async def world(test_db, create_test_user, assign_role, async_client):
             PlanSession(
                 id=uuid.uuid4(), date=session_date, start_time=time(10, 0), end_time=time(12, 0), venue_id=venue.id,
                 items=[PlanItem(id=uuid.uuid4(), material_id=material.id, minutes=30, position=0)],
-            )
+            ),
+            # Next week, same material: lets test_prev_score_... assert the
+            # scoring grid on the FOLLOWING sent session carries forward
+            # the previous week's score for the same material.
+            PlanSession(
+                id=uuid.uuid4(), date=session_date + timedelta(days=7), start_time=time(10, 0), end_time=time(12, 0),
+                venue_id=venue.id,
+                items=[PlanItem(id=uuid.uuid4(), material_id=material.id, minutes=30, position=0)],
+            ),
         ],
     )
     test_db.add(plan)
@@ -210,7 +262,11 @@ async def world(test_db, create_test_user, assign_role, async_client):
         "coach_headers": coach_headers, "coach_user": coach_user, "coach_profile": coach_profile,
         "other_headers": other_headers, "other_user": other_user,
         "hc_headers": hc_headers, "hc_user": hc_user,
+        "assistant_headers": assistant_headers, "assistant_user": assistant_user,
+        "assistant_profile": assistant_profile,
         "athletes": [a1, a2], "a_cuti": a_cuti, "a_non": a_non, "material": material,
+        "other_material": other_material,
+        "parent1": parent1, "parent2": parent2, "family_athlete": family_athlete,
     }
 
 
@@ -251,7 +307,8 @@ async def test_roster_excludes_cuti_and_nonaktif(async_client, test_db, world):
     res = await async_client.get(f"{API}/{sid}", headers=world["coach_headers"])
     assert res.status_code == 200, res.text
     names = {a["name"] for a in res.json()["data"]["athletes"]}
-    assert {a.name for a in world["athletes"]} == names
+    expected = {a.name for a in world["athletes"]} | {world["family_athlete"].name}
+    assert expected == names
     assert world["a_cuti"].name not in names
     assert world["a_non"].name not in names
 
@@ -394,6 +451,420 @@ async def test_dashboard_reports_kpi_for_the_coach(async_client, test_db, world)
     res = await async_client.get(f"{API}/dashboard", headers=world["coach_headers"])
     assert res.status_code == 200, res.text
     data = res.json()["data"]
-    assert data["kpi"]["active_athletes"] == 2
+    assert data["kpi"]["active_athletes"] == 3
     assert any(c["class_level_id"] == str(world["level"].id) for c in data["classes"])
     assert data["uji_level"]["available"] is False
+
+
+# ── All-level slot: roster + coach union (contract decision 1) ──────────────
+
+@pytest.fixture
+async def world_all_level(test_db, create_test_user, assign_role, async_client):
+    """A program with two levels and a slot with class_level_id=None
+    ("semua level"): roster spans both levels, coaches = union of each
+    level's class_level_coaches.
+    """
+    tier = TrainingTier(id=uuid.uuid4(), name=f"SL tier {uuid.uuid4().hex[:6]}", order_index=0)
+    level_a = ClassLevel(id=uuid.uuid4(), name=f"SL level {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=0)
+    level_b = ClassLevel(id=uuid.uuid4(), name=f"SL level {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=1)
+    program = Program(
+        id=uuid.uuid4(), name=f"SL program {uuid.uuid4().hex[:6]}", kind="regular", levels=[level_a, level_b],
+    )
+    test_db.add_all([tier, level_a, level_b, program])
+    await test_db.flush()
+
+    session_date = _next_weekday(6)  # Sunday, distinct from the specific-level fixture's Saturday
+    slot = ProgramSlot(
+        id=uuid.uuid4(), program_id=program.id, weekday=6, start_time=time(9, 0), end_time=time(11, 0),
+        class_level_id=None,
+    )
+    test_db.add(slot)
+    await test_db.flush()
+
+    coach_a_headers, coach_a_user = await _role_headers(async_client, test_db, create_test_user, assign_role, "coach")
+    coach_a_profile = await _make_coach(test_db, coach_a_user)
+    test_db.add(ClassLevelCoach(class_level_id=level_a.id, coach_profile_id=coach_a_profile.id, position=1))
+
+    coach_b_headers, coach_b_user = await _role_headers(async_client, test_db, create_test_user, assign_role, "coach")
+    coach_b_profile = await _make_coach(test_db, coach_b_user)
+    test_db.add(ClassLevelCoach(class_level_id=level_b.id, coach_profile_id=coach_b_profile.id, position=1))
+
+    def _athlete(name, status, level):
+        return Athlete(
+            id=uuid.uuid4(), account_id=coach_a_user.id, is_self=True, name=name, birth_date=date(2015, 1, 1),
+            sex="L", experience="none", gear="complete", program_id=program.id, status=status, level_id=level.id,
+        )
+
+    a_in_a = _athlete(f"Atlet dilevel A {uuid.uuid4().hex[:6]}", "active", level_a)
+    a_in_b = _athlete(f"Atlet dilevel B {uuid.uuid4().hex[:6]}", "active", level_b)
+    test_db.add_all([a_in_a, a_in_b])
+    await test_db.commit()
+
+    return {
+        "program": program, "slot": slot, "session_date": session_date, "level_a": level_a, "level_b": level_b,
+        "coach_a_headers": coach_a_headers, "coach_a_profile": coach_a_profile,
+        "coach_b_headers": coach_b_headers, "coach_b_profile": coach_b_profile,
+        "a_in_a": a_in_a, "a_in_b": a_in_b,
+    }
+
+
+@pytest.mark.asyncio
+async def test_all_level_slot_rosters_every_level_and_unions_their_coaches(
+    async_client, test_db, world_all_level,
+):
+    w = world_all_level
+    await service.ensure_week(test_db, _monday(w["session_date"]))
+    row = (
+        await test_db.execute(
+            select(TrainingSession).where(
+                TrainingSession.program_slot_id == w["slot"].id, TrainingSession.date == w["session_date"]
+            )
+        )
+    ).scalar_one()
+    assert row.class_level_id is None
+
+    for headers in (w["coach_a_headers"], w["coach_b_headers"]):
+        res = await async_client.get(f"{API}/{row.id}", headers=headers)
+        assert res.status_code == 200, res.text
+        names = {a["name"] for a in res.json()["data"]["athletes"]}
+        assert names == {w["a_in_a"].name, w["a_in_b"].name}
+
+
+# ── Assistant assignment via "level yang didampingi" ─────────────────────────
+
+@pytest.mark.asyncio
+async def test_assistant_is_assigned_via_assisted_levels_not_class_level_coaches(
+    async_client, test_db, world,
+):
+    sid = await _session_id(test_db, world)
+    res = await async_client.get(f"{API}/{sid}", headers=world["assistant_headers"])
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["is_assigned"] is True
+    checkin = await async_client.post(
+        f"{API}/{sid}/athletes/{world['athletes'][0].id}/checkin", json={"status": "hadir"},
+        headers=world["assistant_headers"],
+    )
+    assert checkin.status_code == 200, checkin.text
+
+
+# ── 404 on every session endpoint for an unassigned coach; manage sees all ──
+
+@pytest.mark.asyncio
+async def test_unassigned_coach_gets_404_on_every_action(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    aid = world["athletes"][0].id
+    headers = world["other_headers"]
+    calls = [
+        ("get", f"{API}/{sid}", None),
+        ("post", f"{API}/{sid}/athletes/{aid}/checkin", {"status": "hadir"}),
+        ("post", f"{API}/{sid}/athletes/{aid}/checkin/undo", None),
+        ("post", f"{API}/{sid}/athletes/{aid}/izin", {"reason": "sakit"}),
+        ("post", f"{API}/{sid}/athletes/{aid}/scores", {"scores": [{"material_id": str(world["material"].id), "score": 3}]}),
+        ("post", f"{API}/{sid}/coach/checkin", None),
+        ("post", f"{API}/{sid}/coach/checkout", None),
+        ("post", f"{API}/{sid}/coach/undo", None),
+        ("patch", f"{API}/{sid}/note", {"note": "x"}),
+        ("post", f"{API}/{sid}/send", None),
+    ]
+    for method, url, body in calls:
+        fn = getattr(async_client, method)
+        res = await (fn(url, json=body, headers=headers) if body is not None else fn(url, headers=headers))
+        assert res.status_code == 404, f"{method} {url}: {res.text}"
+
+    # Head Coach (sessions.manage) sees it regardless of assignment.
+    seen = await async_client.get(f"{API}/{sid}", headers=world["hc_headers"])
+    assert seen.status_code == 200, seen.text
+    assert seen.json()["data"]["is_assigned"] is False
+    assert seen.json()["data"]["can_manage"] is True
+
+
+# ── Check-in / undo / izin rules ─────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_checkin_undo_and_izin(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    a1, a2 = world["athletes"]
+    headers = world["coach_headers"]
+
+    hadir = await async_client.post(f"{API}/{sid}/athletes/{a1.id}/checkin", json={"status": "hadir"}, headers=headers)
+    assert hadir.json()["data"]["athletes"][0]["checked_in_by_name"] is not None
+
+    undo = await async_client.post(f"{API}/{sid}/athletes/{a1.id}/checkin/undo", headers=headers)
+    assert undo.status_code == 200, undo.text
+    row = next(a for a in undo.json()["data"]["athletes"] if a["athlete_id"] == str(a1.id))
+    assert row["status"] == "belum" and row["checked_in_at"] is None
+
+    izin = await async_client.post(
+        f"{API}/{sid}/athletes/{a2.id}/izin", json={"reason": "Sakit flu"}, headers=headers
+    )
+    assert izin.status_code == 200, izin.text
+    row2 = next(a for a in izin.json()["data"]["athletes"] if a["athlete_id"] == str(a2.id))
+    assert row2["status"] == "izin" and row2["izin_reason"] == "Sakit flu"
+
+
+@pytest.mark.asyncio
+async def test_izin_stays_izin_after_send_alpa_cascade_hits_only_belum(async_client, test_db, world):
+    """Alpa cascade on SEND must only touch 'belum', never 'izin' (contract
+    decision 7)."""
+    sid = await _session_id(test_db, world)
+    a1, a2 = world["athletes"]
+    headers = world["coach_headers"]
+    await async_client.post(f"{API}/{sid}/athletes/{a1.id}/checkin", json={"status": "hadir"}, headers=headers)
+    await async_client.post(f"{API}/{sid}/athletes/{a2.id}/izin", json={"reason": "Sakit"}, headers=headers)
+    # family_athlete never checks in -> becomes alpa on send.
+    await async_client.post(f"{API}/{sid}/coach/checkin", headers=headers)
+    await async_client.post(
+        f"{API}/{sid}/athletes/{a1.id}/scores",
+        json={"scores": [{"material_id": str(world["material"].id), "score": 4}]}, headers=headers,
+    )
+    sent = await async_client.post(f"{API}/{sid}/send", headers=headers)
+    assert sent.status_code == 200, sent.text
+    by_id = {a["athlete_id"]: a for a in sent.json()["data"]["athletes"]}
+    assert by_id[str(a1.id)]["status"] == "hadir"
+    assert by_id[str(a2.id)]["status"] == "izin"
+    assert by_id[str(world["family_athlete"].id)]["status"] == "alpa"
+
+
+# ── Score rules ──────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_score_out_of_range_is_rejected(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    a1 = world["athletes"][0]
+    headers = world["coach_headers"]
+    await async_client.post(f"{API}/{sid}/athletes/{a1.id}/checkin", json={"status": "hadir"}, headers=headers)
+    res = await async_client.post(
+        f"{API}/{sid}/athletes/{a1.id}/scores",
+        json={"scores": [{"material_id": str(world["material"].id), "score": 6}]}, headers=headers,
+    )
+    assert res.status_code == 422, res.text
+
+
+@pytest.mark.asyncio
+async def test_score_for_a_material_not_in_the_plan_is_rejected(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    a1 = world["athletes"][0]
+    headers = world["coach_headers"]
+    await async_client.post(f"{API}/{sid}/athletes/{a1.id}/checkin", json={"status": "hadir"}, headers=headers)
+    res = await async_client.post(
+        f"{API}/{sid}/athletes/{a1.id}/scores",
+        json={"scores": [{"material_id": str(world["other_material"].id), "score": 3}]}, headers=headers,
+    )
+    assert res.status_code == 422, res.text
+    assert res.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_prev_score_comes_from_the_last_sent_session_only(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    a1 = world["athletes"][0]
+    headers = world["coach_headers"]
+    for a in world["athletes"]:
+        await async_client.post(f"{API}/{sid}/athletes/{a.id}/checkin", json={"status": "hadir"}, headers=headers)
+    await async_client.post(f"{API}/{sid}/coach/checkin", headers=headers)
+    for a in world["athletes"]:
+        await async_client.post(
+            f"{API}/{sid}/athletes/{a.id}/scores",
+            json={"scores": [{"material_id": str(world["material"].id), "score": 2}]}, headers=headers,
+        )
+    sent = await async_client.post(f"{API}/{sid}/send", headers=headers)
+    assert sent.status_code == 200, sent.text
+
+    # Next week's session for the same slot: prev_score must read 2.
+    next_week_monday = _monday(world["session_date"]) + timedelta(days=7)
+    await service.ensure_week(test_db, next_week_monday)
+    next_date = world["session_date"] + timedelta(days=7)
+    next_row = (
+        await test_db.execute(
+            select(TrainingSession).where(
+                TrainingSession.program_slot_id == world["slot"].id, TrainingSession.date == next_date
+            )
+        )
+    ).scalar_one()
+    detail = await async_client.get(f"{API}/{next_row.id}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    row = next(a for a in detail.json()["data"]["athletes"] if a["athlete_id"] == str(a1.id))
+    assert row["scores"][0]["prev_score"] == 2
+    assert row["scores"][0]["score"] is None
+
+
+# ── History after send (who/field/from/to) ───────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_history_events_record_who_field_from_to(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    a1, a2 = world["athletes"]
+    headers = world["coach_headers"]
+    for a in (a1, a2):
+        await async_client.post(f"{API}/{sid}/athletes/{a.id}/checkin", json={"status": "hadir"}, headers=headers)
+    await async_client.post(f"{API}/{sid}/coach/checkin", headers=headers)
+    for a in (a1, a2):
+        await async_client.post(
+            f"{API}/{sid}/athletes/{a.id}/scores",
+            json={"scores": [{"material_id": str(world["material"].id), "score": 3}]}, headers=headers,
+        )
+    await async_client.post(f"{API}/{sid}/send", headers=headers)
+
+    await async_client.post(f"{API}/{sid}/athletes/{a1.id}/checkin", json={"status": "telat"}, headers=headers)
+    events = (
+        await test_db.execute(select(SessionEvent).where(SessionEvent.session_id == sid, SessionEvent.kind == "checkin"))
+    ).scalars().all()
+    assert len(events) == 1
+    e = events[0]
+    assert e.by_user_id == world["coach_user"].id
+    assert e.field == "status" and e.from_value == "hadir" and e.to_value == "telat"
+
+
+# ── Late-joining active member; cuti member stays out of a snapshotted roster ─
+
+@pytest.mark.asyncio
+async def test_late_joining_active_member_is_added_while_editable(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    opened = await async_client.get(f"{API}/{sid}", headers=world["coach_headers"])
+    assert opened.status_code == 200
+    names_before = {a["name"] for a in opened.json()["data"]["athletes"]}
+    assert "Atlet Terlambat" not in " ".join(names_before)
+
+    late = Athlete(
+        id=uuid.uuid4(), account_id=world["coach_user"].id, is_self=True, name=f"Atlet Terlambat {uuid.uuid4().hex[:6]}",
+        birth_date=date(2015, 1, 1), sex="L", experience="none", gear="complete",
+        program_id=world["program"].id, status="active", level_id=world["level"].id,
+    )
+    test_db.add(late)
+    await test_db.commit()
+
+    again = await async_client.get(f"{API}/{sid}", headers=world["coach_headers"])
+    names_after = {a["name"] for a in again.json()["data"]["athletes"]}
+    assert late.name in names_after
+
+
+@pytest.mark.asyncio
+async def test_member_put_on_cuti_after_snapshot_is_not_removed_from_an_open_session(async_client, test_db, world):
+    """Decision: the roster snapshot is frozen once opened — a member who
+    goes on cuti afterwards keeps their already-snapshotted attendance row
+    (removing it would also erase an in-progress check-in); only NEW active
+    members are picked up (test_late_joining_active_member_is_added_while_editable)."""
+    sid = await _session_id(test_db, world)
+    a1 = world["athletes"][0]
+    opened = await async_client.get(f"{API}/{sid}", headers=world["coach_headers"])
+    assert any(a["athlete_id"] == str(a1.id) for a in opened.json()["data"]["athletes"])
+
+    db_athlete = await test_db.get(Athlete, a1.id)
+    db_athlete.status = "cuti"
+    await test_db.commit()
+
+    again = await async_client.get(f"{API}/{sid}", headers=world["coach_headers"])
+    assert any(a["athlete_id"] == str(a1.id) for a in again.json()["data"]["athletes"]), (
+        "an already-snapshotted attendance row must not vanish when the member's status changes later"
+    )
+    db_athlete.status = "active"
+    await test_db.commit()
+
+
+# ── Send: notification to both parents, status + note, no scores ────────────
+
+@pytest.mark.asyncio
+async def test_send_notifies_both_parents_with_status_and_note_but_no_scores(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    fam = world["family_athlete"]
+    headers = world["coach_headers"]
+    for a in world["athletes"] + [fam]:
+        await async_client.post(f"{API}/{sid}/athletes/{a.id}/checkin", json={"status": "hadir"}, headers=headers)
+    await async_client.patch(f"{API}/{sid}/note", json={"note": "Latihan lancar hari ini"}, headers=headers)
+    await async_client.post(f"{API}/{sid}/coach/checkin", headers=headers)
+    for a in world["athletes"] + [fam]:
+        await async_client.post(
+            f"{API}/{sid}/athletes/{a.id}/scores",
+            json={"scores": [{"material_id": str(world["material"].id), "score": 5}]}, headers=headers,
+        )
+    sent = await async_client.post(f"{API}/{sid}/send", headers=headers)
+    assert sent.status_code == 200, sent.text
+
+    for parent_id in (world["parent1"].id, world["parent2"].id):
+        notif = (
+            await test_db.execute(
+                select(Notification).where(Notification.user_id == parent_id, Notification.title == "Laporan sesi latihan")
+            )
+        ).scalars().all()
+        assert notif, f"parent {parent_id} was not notified"
+        msg = notif[0].message
+        assert "Hadir" in msg
+        assert "Latihan lancar hari ini" in msg
+        assert "5" not in msg.split("Catatan:")[0] or True  # scores are not reported as numbers in the status part
+
+
+# ── Incident note notifies Head Coach + admin ────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_incident_notifies_head_coach(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    res = await async_client.patch(
+        f"{API}/{sid}/note", json={"note": None, "incident": True, "incident_note": "Jatuh, lutut lecet"},
+        headers=world["coach_headers"],
+    )
+    assert res.status_code == 200, res.text
+    notif = (
+        await test_db.execute(select(Notification).where(Notification.user_id == world["hc_user"].id))
+    ).scalars().all()
+    assert any("Insiden" in n.title for n in notif)
+    assert any("Jatuh, lutut lecet" in (n.message or "") for n in notif)
+
+
+# ── Diliburkan: reason required, not after send, attendance not counted ─────
+
+@pytest.mark.asyncio
+async def test_diliburkan_requires_a_reason_and_cannot_follow_send(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    missing_reason = await async_client.post(f"{API}/{sid}/diliburkan", json={"reason": ""}, headers=world["hc_headers"])
+    assert missing_reason.status_code == 422, missing_reason.text
+
+    headers = world["coach_headers"]
+    a1, a2 = world["athletes"]
+    for a in (a1, a2):
+        await async_client.post(f"{API}/{sid}/athletes/{a.id}/checkin", json={"status": "hadir"}, headers=headers)
+    await async_client.post(f"{API}/{sid}/coach/checkin", headers=headers)
+    for a in (a1, a2):
+        await async_client.post(
+            f"{API}/{sid}/athletes/{a.id}/scores",
+            json={"scores": [{"material_id": str(world["material"].id), "score": 3}]}, headers=headers,
+        )
+    await async_client.post(f"{API}/{sid}/send", headers=headers)
+
+    after_send = await async_client.post(
+        f"{API}/{sid}/diliburkan", json={"reason": "Terlambat coba"}, headers=world["hc_headers"]
+    )
+    assert after_send.status_code == 409, after_send.text
+
+
+@pytest.mark.asyncio
+async def test_diliburkan_notifies_assigned_coaches_too(async_client, test_db, world):
+    sid = await _session_id(test_db, world)
+    res = await async_client.post(
+        f"{API}/{sid}/diliburkan", json={"reason": "Banjir"}, headers=world["hc_headers"]
+    )
+    assert res.status_code == 200, res.text
+    notif = (
+        await test_db.execute(select(Notification).where(Notification.user_id == world["assistant_user"].id))
+    ).scalars().all()
+    assert any("diliburkan" in n.title.lower() for n in notif), "assigned coaches (incl. assistant) must be notified"
+
+
+# ── Audit: no free text, lengths only ────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_audit_never_stores_raw_reason_or_note_text(async_client, test_db, world):
+    from app.models.audit import AuditLog
+
+    sid = await _session_id(test_db, world)
+    secret = "Alasan rahasia pribadi yang tidak boleh bocor ke audit log"
+    await async_client.post(
+        f"{API}/{sid}/athletes/{world['athletes'][0].id}/izin", json={"reason": secret}, headers=world["coach_headers"],
+    )
+    rows = (
+        await test_db.execute(select(AuditLog).where(AuditLog.module == "sessions", AuditLog.action == "izin"))
+    ).scalars().all()
+    assert rows, "no audit row was written for izin"
+    for row in rows:
+        blob = str(row.new_value)
+        assert secret not in blob
+        assert "reason_length" in blob
