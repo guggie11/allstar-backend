@@ -143,6 +143,13 @@ SEED_PERMISSIONS = [
      "group": "Sessions",
      "description": "Lihat semua sesi (bukan hanya yang ditugaskan) dan liburkan sesi.",
      "is_dangerous": True},
+    # ── Keuangan Tahap 1 — Tarif (kontrak tarif.md) ──
+    {"slug": "finance.read", "name": "Lihat tarif", "module": "finance", "action": "read",
+     "group": "Finance", "description": "Lihat tarif iuran, riwayat, dan ringkasan tagihan."},
+    {"slug": "finance.update", "name": "Kelola tarif", "module": "finance", "action": "update",
+     "group": "Finance",
+     "description": "Jadwalkan tarif baru atau batalkan jadwal tarif yang belum berlaku.",
+     "is_dangerous": True},
 ]
 
 
@@ -167,13 +174,14 @@ MODULE_LABELS = {
     "profile": "Profile",
     "members": "Anggota",
     "sessions": "Sesi Latihan",
+    "finance": "Keuangan",
 }
 
 # Order the rows so the resources an admin touches most sit at the top.
 MODULE_ORDER = [
     "users", "roles", "permissions", "menu",
     "settings", "notifications", "category", "curriculum", "training", "registration", "members",
-    "sessions",
+    "sessions", "finance",
     "audit", "dashboard", "profile",
 ]
 
@@ -434,6 +442,11 @@ SEED_MENUS = [
      "parent": None, "order_index": -2, "required_permission": "sessions.read"},
     {"label": "Sesi latihan", "path": "/sesi-latihan", "icon": "CalendarCheck",
      "parent": None, "order_index": -1, "required_permission": "sessions.read"},
+    # Keuangan Tahap 1 — Tarif (kontrak tarif.md): only the Tarif tab exists
+    # so far, hence pointing straight at /keuangan/tarif rather than a
+    # Keuangan landing page with no other tab to show yet.
+    {"label": "Keuangan", "path": "/keuangan/tarif", "icon": "Wallet",
+     "parent": None, "order_index": 9, "required_permission": "finance.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",

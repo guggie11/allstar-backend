@@ -6,6 +6,7 @@ from app.api.v1.categories.router import router as categories_router
 from app.api.v1.curriculum.router import router as curriculum_router
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.family.router import router as family_router
+from app.api.v1.finance.router import router as finance_router
 from app.api.v1.members.router import router as members_router
 from app.api.v1.menus import router as menus_router
 from app.api.v1.notifications import router as notifications_router
@@ -38,3 +39,4 @@ router.include_router(admin_registrations_router)
 router.include_router(family_router)
 router.include_router(members_router)
 router.include_router(sessions_router)
+router.include_router(finance_router)

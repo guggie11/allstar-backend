@@ -251,6 +251,10 @@ class ScheduleOut(BaseModel):
 
 class ProgramResponse(ReferenceResponse):
     kind: str
+    #: Keuangan Tahap 1 — Tarif: whether the tariff matrix prices this
+    #: program at all (contract tarif.md, owner fix: "Latihan bersama semua
+    #: level" is regular but not billed separately).
+    billed_monthly: bool
     #: Classes that may join, in ladder order.
     level_ids: list[uuid.UUID] = []
     #: Raw slot rows (every level's slot, inactive ones included) — kept for
@@ -263,6 +267,10 @@ class ProgramResponse(ReferenceResponse):
 
 class ProgramCreate(_Create):
     kind: ProgramKind = "regular"
+    #: Omitted = derived from `kind` (regular/private -> True, else False —
+    #: contract tarif.md owner fix). Given = used as-is, e.g. to mark a new
+    #: "Latihan bersama" style regular program as not billed separately.
+    billed_monthly: bool | None = None
     level_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
     #: Design form shape (days/start/end/venue/together/overrides) — backend
     #: turns it into slots (kontrak kelola-pelatihan-v7.md §1). Omitted/the
@@ -280,7 +288,11 @@ class ProgramCreate(_Create):
 
 class ProgramUpdate(_Write):
     kind: ProgramKind | None = None
-    #: Omitted = untouched; a list replaces the set. A level added/removed
+    #: Omitted = untouched (Kelola pelatihan can toggle this later; contract
+    #: tarif.md owner fix — e.g. flip "Latihan bersama semua level" off, or
+    #: mark a new seasonal program as billed after all).
+    billed_monthly: bool | None = None
+    #: Omitted = untouched. A list replaces the set. A level added/removed
     #: here also adds/removes that level's slot automatically, following
     #: the program's current schedule (kontrak kelola-pelatihan-v7.md §1).
     level_ids: list[uuid.UUID] | None = Field(default=None, max_length=100)
