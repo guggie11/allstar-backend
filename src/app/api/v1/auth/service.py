@@ -33,7 +33,7 @@ def _reject_if_account_disabled(user: User) -> None:
     uses for family invites.
     """
     if user.status in ("inactive", "suspended"):
-        raise AppException("ACCOUNT_DISABLED", "Akun ini dinonaktifkan. Hubungi admin Allstar.", 403)
+        raise AppException("ACCOUNT_DISABLED", "Akun ini sedang dinonaktifkan. Hubungi pengurus klub.", 403)
 
 
 async def register_user(db: AsyncSession, name: str, email: str, password: str) -> tuple[User, str]:
