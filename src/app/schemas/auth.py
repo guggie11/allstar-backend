@@ -120,3 +120,15 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserBriefResponse
+
+
+class UserInvitationLookupOut(BaseModel):
+    """GET /auth/invitations/lookup — only what /accept-invitation needs to
+
+    show the invited email before the user sets a password (polesan-undangan
+    §3). Never includes the token or anything about which account it is.
+    """
+
+    email: str
+    name: str
+    expires_at: UTCDateTime
