@@ -244,7 +244,7 @@ async def delete_program(
     db: AsyncSession = Depends(get_db),
     user: dict = Depends(DELETE),
 ):
-    await service.delete_row(db, Program, row_id)
+    await service.delete_program(db, row_id)
     await _audit(db, request, user, "delete", "programs", row_id)
     return SuccessResponse(data={"deleted": True})
 

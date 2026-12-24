@@ -6,6 +6,7 @@ schedule.py), but the contract explicitly asks for PG coverage too.
     PG_CONCURRENCY_URL=postgresql+psycopg://postgres:***@127.0.0.1:55433/tkp_kp \\
         uv run pytest tests/test_training_schedule_pg.py -q -s
 """
+import asyncio
 import os
 import uuid
 from datetime import date, time, timedelta
@@ -194,3 +195,77 @@ async def test_level_leaving_a_program_from_the_level_side_deactivates_its_slot_
         assert slots[0].is_active is False
         program_row = await s.get(Program, row.id, populate_existing=True)
         assert level.id not in {lv.id for lv in program_row.levels}
+
+
+# ── M2 (review): program edit vs ensure_week, concurrently ─────────────────
+
+
+@pytest.mark.asyncio
+async def test_m2_concurrent_deactivate_vs_ensure_week_leaves_no_orphan_session(pg):
+    """The exact race review M2 flags: one request deactivates a slot's
+    schedule while another, concurrently, generates that same week's
+    sessions. Whichever interleaving actually happens, there must never be
+    a `terjadwal` session left sitting on an inactive slot afterwards —
+    `_apply_slots_safely`'s cleanup catches the case where ensure_week ran
+    first, and ensure_week's locked fresh recheck catches the case where
+    the edit is concurrent or wins the race.
+    """
+    Session, made = pg
+    async with Session() as setup:
+        tier = TrainingTier(id=uuid.uuid4(), name=f"KPV7pg tier {uuid.uuid4().hex[:6]}", order_index=0)
+        setup.add(tier)
+        await setup.flush()
+        venue = Venue(id=uuid.uuid4(), name=f"KPV7pg venue {uuid.uuid4().hex[:6]}", order_index=0)
+        level = ClassLevel(id=uuid.uuid4(), name=f"KPV7pg level {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=0)
+        setup.add_all([level, venue])
+        await setup.flush()
+        made["tier_ids"].append(tier.id)
+        made["level_ids"].append(level.id)
+        made["venue_ids"].append(venue.id)
+
+        weekday = 4
+        program = await training_service.create_program(
+            setup, ProgramCreate(
+                name=f"KPV7pg race {uuid.uuid4().hex[:6]}", level_ids=[level.id],
+                schedule=ScheduleIn(days=[weekday], start_time=time(10), end_time=time(12), venue_id=venue.id),
+            ),
+        )
+        await setup.commit()
+        program_id, slot_id = program.id, program.slots[0].id
+        made["program_ids"].append(program_id)
+        made["slot_ids"].append(slot_id)
+
+    monday = _next_weekday(weekday) - timedelta(days=weekday)
+
+    for _ in range(10):
+        # Make sure there is something active to race over this round.
+        async with Session() as reset:
+            await training_service.update_program(
+                reset, program_id,
+                ProgramUpdate(schedule=ScheduleIn(days=[weekday], start_time=time(10), end_time=time(12), venue_id=venue.id)),
+            )
+            await reset.commit()
+
+        async def _deactivate():
+            async with Session() as s:
+                await training_service.update_program(
+                    s, program_id, ProgramUpdate(schedule=ScheduleIn(days=[], start_time=None, end_time=None))
+                )
+                await s.commit()
+
+        async def _generate():
+            async with Session() as s:
+                await sessions_service.ensure_week(s, monday)
+
+        await asyncio.gather(_deactivate(), _generate())
+
+        async with Session() as check:
+            orphans = (
+                await check.execute(
+                    select(TrainingSession).where(
+                        TrainingSession.program_slot_id == slot_id, TrainingSession.date >= monday,
+                        TrainingSession.date <= monday + timedelta(days=6), TrainingSession.status == "terjadwal",
+                    )
+                )
+            ).scalars().all()
+            assert orphans == [], "a terjadwal session survived on a deactivated slot"

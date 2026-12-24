@@ -226,6 +226,27 @@ class ProgramSlot(Base, TimestampMixin):
     sessions of a month, so they are structured, not free text."""
 
     __tablename__ = "training_program_slots"
+    __table_args__ = (
+        # One active slot per (program, weekday, class level) — the pair
+        # SQLAlchemy keys the §0 upsert on (kontrak kelola-pelatihan-v7.md
+        # §B1, review REQUEST_CHANGES). Two active slots sharing a key
+        # would otherwise both keep generating sessions every week with no
+        # way to tell them apart. NULL (the combined "semua level" slot)
+        # needs its own index: a plain UNIQUE treats every NULL as distinct,
+        # so (program_id, weekday, NULL) duplicates would sail through.
+        Index(
+            "uq_program_slots_active_level", "program_id", "weekday", "class_level_id",
+            unique=True,
+            postgresql_where=text("is_active AND class_level_id IS NOT NULL"),
+            sqlite_where=text("is_active AND class_level_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_program_slots_active_combined", "program_id", "weekday",
+            unique=True,
+            postgresql_where=text("is_active AND class_level_id IS NULL"),
+            sqlite_where=text("is_active AND class_level_id IS NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     program_id: Mapped[uuid.UUID] = mapped_column(

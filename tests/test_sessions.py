@@ -970,17 +970,16 @@ async def test_roster_snapshot_uses_status_at_open_time_not_session_date(async_c
     on cuti in between is excluded even though they were active that week."""
     past_monday = _monday(world["session_date"]) - timedelta(days=28)
     past_date = past_monday + timedelta(days=world["slot"].weekday)
-    past_slot = ProgramSlot(
-        id=uuid.uuid4(), program_id=world["program"].id, weekday=world["slot"].weekday,
-        start_time=world["slot"].start_time, end_time=world["slot"].end_time, class_level_id=world["level"].id,
-    )
-    test_db.add(past_slot)
+    # One slot already covers every week whose weekday matches (no need for
+    # a second slot pinned to this particular past week) — and since this
+    # feature's safe upsert now keys slots on (program, weekday, class
+    # level), a second one here would just collide with `world["slot"]`.
     await test_db.commit()
 
     await service.ensure_week(test_db, past_monday)
     row = (
         await test_db.execute(
-            select(TrainingSession).where(TrainingSession.program_slot_id == past_slot.id, TrainingSession.date == past_date)
+            select(TrainingSession).where(TrainingSession.program_slot_id == world["slot"].id, TrainingSession.date == past_date)
         )
     ).scalar_one()
 
@@ -1269,16 +1268,13 @@ async def test_plan_matching_rules_preserved_in_bulk_lookup(async_client, test_d
 
     other_monday = _monday(world["session_date"]) + timedelta(days=70)
     other_date = other_monday + timedelta(days=world["slot"].weekday)
-    other_slot = ProgramSlot(
-        id=uuid.uuid4(), program_id=world["program"].id, weekday=world["slot"].weekday,
-        start_time=world["slot"].start_time, end_time=world["slot"].end_time, class_level_id=world["level"].id,
-    )
-    test_db.add(other_slot)
-    await test_db.commit()
+    # One slot already covers every matching week — no need for a second
+    # one pinned to this particular future week (it would collide with
+    # `world["slot"]` under this feature's one-active-slot-per-key index).
     await service.ensure_week(test_db, other_monday)
     other_row = (
         await test_db.execute(
-            select(TrainingSession).where(TrainingSession.program_slot_id == other_slot.id, TrainingSession.date == other_date)
+            select(TrainingSession).where(TrainingSession.program_slot_id == world["slot"].id, TrainingSession.date == other_date)
         )
     ).scalar_one()
     assert other_row.plan_session_id is None, "an unpublished plan must never match"

@@ -717,8 +717,18 @@ async def test_one_trial_choice_per_day_time_and_place(async_client, test_db, ac
     prog, swift, venue = await _program(test_db, weekday=5, start=time(10), end=time(12))
     swift.class_level_id = lv["Swift"].id
     for name in ("Sirius", "Canopus 1"):
-        test_db.add(ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(10),
-                                end_time=time(14), venue_id=venue.id, class_level_id=lv[name].id))
+        test_db.add(ProgramSlot(
+            id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(10),
+            end_time=time(14), venue_id=venue.id, class_level_id=lv[name].id,
+            # Sirius also has a distinct "late" slot below, same program/day:
+            # kelola-pelatihan-v7.md §B1 now keeps at most one ACTIVE slot
+            # per (program, weekday, class_level) for the weekly schedule
+            # engine, so this trial-slot-only row (never fed through
+            # ensure_week) is the one marked inactive instead — the trial
+            # grouping below reads ProgramSlot directly, not filtered by
+            # is_active, so this changes nothing it asserts.
+            is_active=(name != "Sirius"),
+        ))
     late = ProgramSlot(id=uuid.uuid4(), program_id=prog.id, weekday=5, start_time=time(15),
                        end_time=time(17), venue_id=venue.id, class_level_id=lv["Sirius"].id)
     test_db.add(late)

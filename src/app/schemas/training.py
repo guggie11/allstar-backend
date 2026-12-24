@@ -166,6 +166,22 @@ class SlotIn(BaseModel):
         return self
 
 
+def _assert_no_duplicate_slot_keys(slots: list[SlotIn]) -> None:
+    """kontrak kelola-pelatihan-v7.md §0/§B1: two slots sharing (weekday,
+    class_level_id) would both keep generating a session every week — the
+    upsert-in-place in `_apply_slots_safely` keys on exactly that pair and
+    has no way to tell them apart, so the loser never gets cleaned up."""
+    seen = set()
+    for s in slots:
+        key = (s.weekday, s.class_level_id)
+        if key in seen:
+            day = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"][s.weekday]
+            raise ValueError(
+                f"Ada dua slot untuk hari {day} dengan level yang sama — gabungkan atau hapus salah satunya"
+            )
+        seen.add(key)
+
+
 class SlotResponse(SlotIn):
     id: uuid.UUID
     is_active: bool = True
@@ -213,6 +229,11 @@ class ScheduleIn(BaseModel):
             raise ValueError("Jam selesai harus setelah jam mulai")
         if (self.start_time is None) != (self.end_time is None):
             raise ValueError("Jam mulai dan jam selesai harus diisi berdua, atau dikosongkan berdua")
+        seen = set()
+        for o in self.overrides:
+            if o.class_level_id in seen:
+                raise ValueError("Ada level yang punya lebih dari satu jam berbeda dalam satu permintaan")
+            seen.add(o.class_level_id)
         return self
 
 
@@ -251,6 +272,11 @@ class ProgramCreate(_Create):
     #: slots themselves; ignored when `schedule` is given.
     slots: list[SlotIn] = Field(default_factory=list, max_length=30)
 
+    @model_validator(mode="after")
+    def _no_duplicate_slot_keys(self):
+        _assert_no_duplicate_slot_keys(self.slots)
+        return self
+
 
 class ProgramUpdate(_Write):
     kind: ProgramKind | None = None
@@ -265,6 +291,12 @@ class ProgramUpdate(_Write):
     schedule: ScheduleIn | None = None
     #: Deprecated raw shape; ignored when `schedule` is given.
     slots: list[SlotIn] | None = Field(default=None, max_length=30)
+
+    @model_validator(mode="after")
+    def _no_duplicate_slot_keys(self):
+        if self.slots is not None:
+            _assert_no_duplicate_slot_keys(self.slots)
+        return self
 
 
 # ── Coaches (design v3, board 10) ──────────────────────────────────────────

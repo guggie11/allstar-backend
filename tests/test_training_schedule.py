@@ -7,7 +7,9 @@ import uuid
 from datetime import date, time, timedelta
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 
 from app.api.v1.sessions import service as sessions_service
 from app.api.v1.training import service as training_service
@@ -688,3 +690,218 @@ async def test_sabotage_a_naive_program_delete_guard_would_miss_inactive_members
     await test_db.commit()
     program_row = await test_db.get(Program, program.id, populate_existing=True)
     assert lv.id not in {level.id for level in program_row.levels}
+
+
+# ── Review REQUEST_CHANGES fixes ────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_b1_duplicate_slot_key_in_raw_payload_is_rejected(test_db):
+    """review B1: two raw slots for the same (weekday, class_level_id) would
+    both stay active forever — `_apply_slots_safely` keys its upsert on
+    exactly that pair and only ever sees the last one in the dict."""
+    from app.schemas.training import ProgramCreate, SlotIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    dup = [
+        SlotIn(weekday=1, start_time=time(16), end_time=time(18), venue_id=venue.id, class_level_id=lv.id),
+        SlotIn(weekday=1, start_time=time(19), end_time=time(21), venue_id=venue.id, class_level_id=lv.id),
+    ]
+    with pytest.raises(ValidationError) as exc_info:  # -> 422 at the API layer
+        ProgramCreate(name=_name("Dup"), level_ids=[lv.id], slots=dup)
+    assert "slot" in str(exc_info.value).lower()
+
+
+@pytest.mark.asyncio
+async def test_b1_duplicate_combined_slot_same_day_is_rejected(test_db):
+    """Two NULL-level (combined) slots on the same day are the same bug in
+    disguise — the partial unique index covers this key separately."""
+    from app.schemas.training import ProgramCreate, SlotIn
+
+    dup = [
+        SlotIn(weekday=2, start_time=time(18), end_time=time(19)),
+        SlotIn(weekday=2, start_time=time(20), end_time=time(21)),
+    ]
+    with pytest.raises(ValidationError):
+        ProgramCreate(name=_name("DupCombined"), slots=dup)
+
+
+@pytest.mark.asyncio
+async def test_sabotage_b1_db_index_refuses_a_duplicate_bypassing_the_app_check(test_db):
+    """If the schema-level dedupe check were ever bypassed (bug, or a
+    caller writing ORM rows directly like a migration backfill would), the
+    partial unique index must still refuse it at the database level."""
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    program = await _program(test_db, levels=[lv])
+    await test_db.commit()
+    test_db.add(ProgramSlot(
+        id=uuid.uuid4(), program_id=program.id, weekday=1, start_time=time(16), end_time=time(18),
+        venue_id=venue.id, class_level_id=lv.id, is_active=True,
+    ))
+    await test_db.commit()
+    test_db.add(ProgramSlot(
+        id=uuid.uuid4(), program_id=program.id, weekday=1, start_time=time(19), end_time=time(21),
+        venue_id=venue.id, class_level_id=lv.id, is_active=True,
+    ))
+    with pytest.raises(IntegrityError):
+        await test_db.commit()
+    await test_db.rollback()
+
+
+@pytest.mark.asyncio
+async def test_l6_duplicate_override_for_same_level_is_rejected(test_db):
+    """review L6: two overrides for the same level in one schedule payload
+    — the second would silently win with no signal to the caller."""
+    from app.schemas.training import ScheduleIn, ScheduleOverrideIn
+
+    lv = uuid.uuid4()
+    with pytest.raises(ValidationError) as exc_info:
+        ScheduleIn(
+            days=[5, 6], start_time=time(10), end_time=time(14),
+            overrides=[
+                ScheduleOverrideIn(class_level_id=lv, start_time=time(10), end_time=time(12)),
+                ScheduleOverrideIn(class_level_id=lv, start_time=time(11), end_time=time(13)),
+            ],
+        )
+    assert "level" in str(exc_info.value).lower()
+
+
+@pytest.mark.asyncio
+async def test_m3_deleting_a_program_with_members_and_history_has_a_specific_message(test_db):
+    from app.schemas.training import ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("InUse"), level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1], start_time=time(10), end_time=time(12), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    await _athlete(test_db, program, lv, status="active")
+    monday = _next_weekday(1) - timedelta(days=1)
+    await sessions_service.ensure_week(test_db, monday)
+    await test_db.commit()
+
+    from app.core.exceptions import AppException
+
+    with pytest.raises(AppException) as exc_info:
+        await training_service.delete_program(test_db, program.id)
+    assert exc_info.value.status_code == 409
+    assert "atlet" in exc_info.value.message and "riwayat sesi" in exc_info.value.message
+    assert program.name in exc_info.value.message
+
+    # Still there: the precheck must not have deleted anything.
+    assert await test_db.get(Program, program.id) is not None
+
+
+@pytest.mark.asyncio
+async def test_m3_usage_reflects_program_members_and_sessions(test_db):
+    from app.schemas.training import ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("Usage"), level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1], start_time=time(10), end_time=time(12), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    await _athlete(test_db, program, lv, status="active")
+    await test_db.commit()
+
+    usage = await training_service._usage(test_db, Program)
+    assert usage.get(program.id, 0) >= 1
+
+
+@pytest.mark.asyncio
+async def test_m4_switching_kind_to_private_without_a_schedule_clears_it(test_db):
+    from app.schemas.training import ProgramCreate, ProgramUpdate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("WasRegular"), kind="regular", level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1, 3], start_time=time(16), end_time=time(18), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    assert len(program.slots) > 0
+
+    row = await training_service.update_program(test_db, program.id, ProgramUpdate(kind="private"))
+    await test_db.commit()
+    assert row.kind == "private"
+    slots = (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == row.id, ProgramSlot.is_active.is_(True)))).scalars().all()
+    assert slots == []
+    out = training_service.program_out(row)
+    assert out["schedule_text"] == "Sesuai janji"
+
+
+@pytest.mark.asyncio
+async def test_m4_already_private_kind_unchanged_does_not_clobber_schedule(test_db):
+    """Only a kind CHANGE to private auto-clears; patching something else
+    on an already-private program must leave its (explicitly set) schedule
+    alone."""
+    from app.schemas.training import ProgramCreate, ProgramUpdate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("Privat"), kind="private", level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1], start_time=time(9), end_time=time(10), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    assert len(program.slots) == 1
+
+    row = await training_service.update_program(test_db, program.id, ProgramUpdate(description="catatan baru"))
+    await test_db.commit()
+    assert len(row.slots) == 1  # untouched
+
+
+@pytest.mark.asyncio
+async def test_l5_venue_usage_counts_only_active_slots(test_db):
+    from app.schemas.training import ProgramCreate, ProgramUpdate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("VenueUse"), level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1], start_time=time(10), end_time=time(12), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    monday = _next_weekday(1) - timedelta(days=1)
+    await sessions_service.ensure_week(test_db, monday)
+    await test_db.commit()
+    usage_before = await training_service._usage(test_db, Venue)
+    assert usage_before.get(venue.id, 0) == 1
+
+    # Deactivate the slot (schedule cleared) — the venue is free again even
+    # though the slot (with its session history) still references it.
+    await training_service.update_program(
+        test_db, program.id, ProgramUpdate(schedule=ScheduleIn(days=[], start_time=None, end_time=None))
+    )
+    await test_db.commit()
+    usage_after = await training_service._usage(test_db, Venue)
+    assert usage_after.get(venue.id, 0) == 0

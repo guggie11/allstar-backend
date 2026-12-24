@@ -20,7 +20,7 @@ from app.core.exceptions import AppException
 from app.models.coach import CoachProfile
 from app.models.curriculum import CurriculumMaterial, MaterialDiscipline
 from app.models.rbac import Role, UserRole
-from app.models.registration import Athlete
+from app.models.registration import Athlete, TrialSession
 from app.models.session import TrainingSession
 from app.models.training import (
     ClassLevel,
@@ -34,6 +34,7 @@ from app.models.training import (
     Venue,
 )
 from app.models.user import User
+from app.schemas.training import ScheduleIn
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +85,22 @@ async def _usage(db: AsyncSession, model) -> dict[uuid.UUID, int]:
                 usage[key] = usage.get(key, 0) + n
         return usage
     elif model is Venue:
-        stmt = (
+        # Active slots only (an inactive one no longer books the venue —
+        # kontrak kelola-pelatihan-v7.md §L5), plus slot khusus trial
+        # bookings (training_sessions.venue_id is SET NULL on delete, so it
+        # is informational only and not counted as blocking usage).
+        usage: dict[uuid.UUID, int] = {}
+        for stmt in (
             select(ProgramSlot.venue_id, func.count())
-            .where(ProgramSlot.venue_id.is_not(None))
-            .group_by(ProgramSlot.venue_id)
-        )
+            .where(ProgramSlot.venue_id.is_not(None), ProgramSlot.is_active.is_(True))
+            .group_by(ProgramSlot.venue_id),
+            select(TrialSession.venue_id, func.count())
+            .where(TrialSession.venue_id.is_not(None))
+            .group_by(TrialSession.venue_id),
+        ):
+            for key, n in (await db.execute(stmt)).all():
+                usage[key] = usage.get(key, 0) + n
+        return usage
     elif model is ClassLevel:
         # Programs that take the class, plus slots reserved for it.
         usage: dict[uuid.UUID, int] = {}
@@ -97,6 +109,19 @@ async def _usage(db: AsyncSession, model) -> dict[uuid.UUID, int]:
             select(ProgramSlot.class_level_id, func.count())
             .where(ProgramSlot.class_level_id.is_not(None))
             .group_by(ProgramSlot.class_level_id),
+        ):
+            for key, n in (await db.execute(stmt)).all():
+                usage[key] = usage.get(key, 0) + n
+        return usage
+    elif model is Program:
+        # Athletes currently in the program, plus its session history
+        # (both ondelete=RESTRICT — a hard delete would be refused anyway;
+        # this just gives the FE/delete-confirm a real number up front,
+        # kontrak kelola-pelatihan-v7.md §M3).
+        usage: dict[uuid.UUID, int] = {}
+        for stmt in (
+            select(Athlete.program_id, func.count()).where(Athlete.program_id.is_not(None)).group_by(Athlete.program_id),
+            select(TrainingSession.program_id, func.count()).group_by(TrainingSession.program_id),
         ):
             for key, n in (await db.execute(stmt)).all():
                 usage[key] = usage.get(key, 0) + n
@@ -206,6 +231,39 @@ async def delete_row(db: AsyncSession, model, row_id: uuid.UUID) -> str:
         raise _conflict(
             f"'{label}' masih dipakai data lain. Nonaktifkan saja agar riwayat tetap utuh."
         ) from None
+    return label
+
+
+async def delete_program(db: AsyncSession, row_id: uuid.UUID) -> str:
+    """Program delete, with a message that actually says what's using it
+    (review M3) instead of the generic one `delete_row` falls back to —
+    both athlete membership and session history are ondelete=RESTRICT, so
+    either one alone would otherwise surface as a bare IntegrityError."""
+    row = await get_row(db, Program, row_id)
+    label = row.name
+    members = (
+        await db.execute(
+            select(func.count()).select_from(Athlete).where(Athlete.program_id == row_id)
+        )
+    ).scalar_one()
+    sessions = (
+        await db.execute(
+            select(func.count()).select_from(TrainingSession).where(TrainingSession.program_id == row_id)
+        )
+    ).scalar_one()
+    if members or sessions:
+        bits = []
+        if members:
+            bits.append(f"{members} atlet")
+        if sessions:
+            bits.append("riwayat sesi")
+        raise _conflict(f"Program '{label}' masih dipakai {' dan punya '.join(bits)}. Nonaktifkan saja.")
+    try:
+        await db.delete(row)
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise _conflict(f"Program '{label}' masih dipakai data lain. Nonaktifkan saja.") from None
     return label
 
 
@@ -322,13 +380,20 @@ async def _set_level_programs(db: AsyncSession, level: ClassLevel, program_ids: 
         list((await db.execute(select(Program).where(Program.id.in_(joining_ids)))).scalars())
         if joining_ids else []
     )
+    # Lock every program this edit touches, in a consistent order (by id):
+    # a level leaving program A and joining program B at the same time must
+    # not deadlock against another request doing the reverse (review M2).
+    touched = sorted({p.id for p in leaving + joining})
+    if touched:
+        await db.execute(select(Program.id).where(Program.id.in_(touched)).order_by(Program.id).with_for_update())
+
     for p in leaving:
         p.levels = [lv for lv in p.levels if lv.id != level.id]
     for p in joining:
         p.levels = [*p.levels, level]
     await db.flush()
 
-    for p in leaving + joining:
+    for p in sorted(leaving + joining, key=lambda p: p.id):
         await _regenerate_program_slots_for_levels(db, p)
 
 
@@ -641,6 +706,17 @@ async def _apply_slots_safely(db: AsyncSession, program: Program, desired: list[
     existing = {(s.weekday, s.class_level_id): s for s in program.slots}
     desired_keys = {(d["weekday"], d["class_level_id"]) for d in desired}
 
+    if existing:
+        # Lock every slot this edit might touch before deciding anything —
+        # a consistent order (by id) so two edits racing for the same
+        # program's slots, or an edit racing `ensure_week`'s per-slot
+        # recheck below, can never deadlock each other (review M2).
+        await db.execute(
+            select(ProgramSlot.id)
+            .where(ProgramSlot.id.in_([s.id for s in existing.values()]))
+            .order_by(ProgramSlot.id)
+            .with_for_update()
+        )
     for key, slot in list(existing.items()):
         if key in desired_keys:
             continue
@@ -699,11 +775,19 @@ async def create_program(db: AsyncSession, payload) -> Program:
     row = Program(order_index=await _next_order(db, Program))
     _apply(row, payload, set(payload.model_fields_set) | {"name"}, skip=("slots", "level_ids", "schedule"))
 
-    if payload.schedule is not None:
+    # "Privat" (kontrak §M4): always "Sesuai janji" unless the caller sends
+    # its own schedule/slots explicitly — nobody picks fixed days for it in
+    # the design, and a brand-new Privat program must not silently inherit
+    # whatever `slots` default happened to come through.
+    schedule = payload.schedule
+    if schedule is None and payload.kind == "private" and "slots" not in payload.model_fields_set:
+        schedule = ScheduleIn(by_appointment=True)
+
+    if schedule is not None:
         levels = await _validated_levels(db, payload.level_ids, set())
         row.levels = levels
-        desired = await _resolve_schedule(db, payload.schedule, [lv.id for lv in levels], [])
-        row.schedule_by_appointment = payload.schedule.by_appointment
+        desired = await _resolve_schedule(db, schedule, [lv.id for lv in levels], [])
+        row.schedule_by_appointment = schedule.by_appointment
     else:
         slots_in = payload.slots or []
         levels = await _program_levels(db, payload.level_ids, slots_in, set())
@@ -718,21 +802,45 @@ async def create_program(db: AsyncSession, payload) -> Program:
     return await _reload(db, Program, row.id)
 
 
+async def _get_program_for_update(db: AsyncSession, row_id: uuid.UUID) -> Program:
+    """Lock the program row for the whole schedule/level-membership edit
+    (review M2) — two PATCHes of the same program (or a level join/leave
+    touching it from the Level side) must serialize, not interleave their
+    read-decide-write of `program.slots`."""
+    row = (
+        await db.execute(select(Program).where(Program.id == row_id).with_for_update())
+    ).scalar_one_or_none()
+    if row is None:
+        raise AppException(code="NOT_FOUND", message="Program tidak ditemukan", status_code=404)
+    return row
+
+
 async def update_program(db: AsyncSession, row_id: uuid.UUID, payload) -> Program:
-    row = await get_row(db, Program, row_id)
+    row = await _get_program_for_update(db, row_id)
     fields = set(payload.model_fields_set)
     if payload.name is not None and payload.name.strip().lower() != row.name.lower():
         await _assert_name_free(db, Program, payload.name.strip(), exclude=row.id)
     current_level_ids = {lv.id for lv in row.levels}
 
+    # "Privat" (kontrak §M4): switching kind to private with no schedule/
+    # slots of its own in the same request clears whatever schedule the
+    # program used to have, same reasoning as create_program above.
+    schedule = payload.schedule
+    effective_kind = payload.kind if payload.kind is not None else row.kind
+    if (
+        schedule is None and payload.slots is None and effective_kind == "private"
+        and effective_kind != row.kind
+    ):
+        schedule = ScheduleIn(by_appointment=True)
+
     levels = None
     desired: list[dict] | None = None
     by_appointment: bool | None = None
-    if payload.schedule is not None:
+    if schedule is not None:
         level_ids = payload.level_ids if payload.level_ids is not None else list(current_level_ids)
         levels = await _validated_levels(db, level_ids, current_level_ids)
-        desired = await _resolve_schedule(db, payload.schedule, [lv.id for lv in levels], row.slots)
-        by_appointment = payload.schedule.by_appointment
+        desired = await _resolve_schedule(db, schedule, [lv.id for lv in levels], row.slots)
+        by_appointment = schedule.by_appointment
     elif payload.slots is not None or payload.level_ids is not None:
         # Legacy raw-`slots` path (back-compat): either side may change, and
         # the pair is checked together as it will be saved — a slot kept
