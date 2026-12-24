@@ -99,71 +99,114 @@ async def _actor_coach_profile_id(db: AsyncSession, user_id: uuid.UUID) -> uuid.
 
 # ── Generation (contract decision 1) ─────────────────────────────────────────
 
-async def _match_plan_session(db: AsyncSession, slot: ProgramSlot, d: date) -> uuid.UUID | None:
-    """The published plan session this slot/date resolves to, if any.
+async def _plan_session_lookup(
+    db: AsyncSession, keys: set[tuple[uuid.UUID, uuid.UUID, date]],
+) -> dict[tuple[uuid.UUID, uuid.UUID, date, date, object], uuid.UUID]:
+    """Bulk version of the single-session plan match: one query for every
+    (class_level_id, program_id, month) a missing session might need,
+    keyed in Python afterwards by (level, program, month, date,
+    start_time) -> plan_session_id.
 
-    Only specific-level slots can match: a plan is per class level, and an
-    all-level slot ("semua level") has no single level to look one up for.
+    The three `IN` filters are a cross product, so a plan for a
+    (level, program, month) combo nobody asked for can still come back
+    (e.g. level A asked with month M1, level A also has an unrelated plan
+    for month M2 that matches program/month independently) — `keys` is
+    checked again in Python to drop anything not actually requested.
     """
-    if slot.class_level_id is None:
-        return None
-    month = d.replace(day=1)
-    plan = (
+    if not keys:
+        return {}
+    level_ids = {k[0] for k in keys}
+    program_ids = {k[1] for k in keys}
+    months = {k[2] for k in keys}
+    plans = (
         await db.execute(
             select(TrainingPlan).where(
-                TrainingPlan.class_level_id == slot.class_level_id,
-                TrainingPlan.program_id == slot.program_id,
-                TrainingPlan.month == month,
+                TrainingPlan.class_level_id.in_(level_ids),
+                TrainingPlan.program_id.in_(program_ids),
+                TrainingPlan.month.in_(months),
                 TrainingPlan.status == "published",
             )
         )
-    ).scalar_one_or_none()
-    if plan is None:
-        return None
-    match = next(
-        (s for s in plan.sessions if s.date == d and s.start_time == slot.start_time), None
-    )
-    return match.id if match is not None else None
+    ).scalars().all()
+    lookup: dict[tuple, uuid.UUID] = {}
+    for plan in plans:
+        pkey = (plan.class_level_id, plan.program_id, plan.month)
+        if pkey not in keys:
+            continue
+        for ps in plan.sessions:
+            lookup[(plan.class_level_id, plan.program_id, plan.month, ps.date, ps.start_time)] = ps.id
+    return lookup
 
 
 async def ensure_week(db: AsyncSession, monday: date) -> None:
     """Generate every missing session for [monday, monday+6] (idempotent,
     concurrency-safe: a clash on the unique (slot, date) constraint means
     another request already generated it — the desired state either way).
+
+    Bulk, not one query per (slot, day) + one plan lookup per new session:
+    one query for the week's existing (slot, date) pairs decides what is
+    missing, and — only if anything actually is — one more query fetches
+    every published plan a missing session might match, matched in Python.
+    A week that is already fully generated (the common case: week_list and
+    the dashboard call this on every request) costs exactly two queries
+    total, not one per slot.
     """
+    week_end = monday + timedelta(days=6)
     slots = (
         await db.execute(
             select(ProgramSlot).join(Program, Program.id == ProgramSlot.program_id)
             .where(Program.is_active.is_(True))
         )
     ).scalars().all()
+
+    candidates: list[tuple[ProgramSlot, date]] = []
     for slot in slots:
         for offset in range(7):
             d = monday + timedelta(days=offset)
-            if slot.weekday != d.weekday():
-                continue
-            exists = (
-                await db.execute(
-                    select(TrainingSession.id).where(
-                        TrainingSession.program_slot_id == slot.id, TrainingSession.date == d
-                    )
+            if slot.weekday == d.weekday():
+                candidates.append((slot, d))
+    if not candidates:
+        return
+
+    slot_ids = {slot.id for slot, _ in candidates}
+    existing_pairs = set(
+        (
+            await db.execute(
+                select(TrainingSession.program_slot_id, TrainingSession.date).where(
+                    TrainingSession.program_slot_id.in_(slot_ids),
+                    TrainingSession.date >= monday, TrainingSession.date <= week_end,
                 )
-            ).first()
-            if exists is not None:
-                continue
-            plan_session_id = await _match_plan_session(db, slot, d)
-            session = TrainingSession(
-                id=uuid.uuid4(), program_slot_id=slot.id, date=d, class_level_id=slot.class_level_id,
-                program_id=slot.program_id, start_time=slot.start_time, end_time=slot.end_time,
-                venue_id=slot.venue_id, plan_session_id=plan_session_id, status="terjadwal",
             )
-            try:
-                async with db.begin_nested():
-                    db.add(session)
-                    await db.flush()
-            except IntegrityError as exc:
-                if not is_unique_violation(exc):
-                    raise
+        ).all()
+    )
+    missing = [(slot, d) for slot, d in candidates if (slot.id, d) not in existing_pairs]
+    if not missing:
+        return
+
+    plan_keys = {
+        (slot.class_level_id, slot.program_id, d.replace(day=1))
+        for slot, d in missing if slot.class_level_id is not None
+    }
+    plan_lookup = await _plan_session_lookup(db, plan_keys)
+
+    for slot, d in missing:
+        plan_session_id = None
+        if slot.class_level_id is not None:
+            plan_session_id = plan_lookup.get(
+                (slot.class_level_id, slot.program_id, d.replace(day=1), d, slot.start_time)
+            )
+        session = TrainingSession(
+            id=uuid.uuid4(), program_slot_id=slot.id, date=d, class_level_id=slot.class_level_id,
+            program_id=slot.program_id, start_time=slot.start_time, end_time=slot.end_time,
+            venue_id=slot.venue_id, plan_session_id=plan_session_id, status="terjadwal",
+        )
+        try:
+            async with db.begin_nested():
+                db.add(session)
+                await db.flush()
+        except IntegrityError as exc:
+            if not is_unique_violation(exc):
+                raise
     await db.commit()
 
 
