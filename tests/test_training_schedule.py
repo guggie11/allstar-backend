@@ -494,3 +494,197 @@ async def test_sabotage_everyone_sharing_the_majority_time_shows_no_fake_overrid
     row = await training_service.create_program(test_db, create)
     out = training_service.program_out(row)
     assert out["schedule"]["overrides"] == []
+
+
+# ── Level "Program" toggles (owner decision 24 Des 2026) ────────────────────
+# A level joining/leaving a program from the LEVEL side (ClassLevelCreate/
+# Update.program_ids) must follow the same §0/§1 rules as the program side.
+
+
+async def _athlete(db, program, level, status="active"):
+    user = User(
+        id=uuid.uuid4(), name=_name("user"), email=f"{uuid.uuid4().hex[:10]}@example.com",
+        status="active", is_verified=True, password_hash=None,
+    )
+    db.add(user)
+    await db.flush()
+    a = Athlete(
+        id=uuid.uuid4(), account_id=user.id, is_self=True, name=_name("athlete"),
+        birth_date=date(2015, 1, 1), sex="L", experience="none", gear="complete",
+        program_id=program.id, status=status, level_id=level.id,
+    )
+    db.add(a)
+    await db.flush()
+    return a
+
+
+@pytest.mark.asyncio
+async def test_level_joining_a_program_from_the_level_side_gets_a_slot(test_db):
+    from app.schemas.training import ClassLevelCreate, ClassLevelUpdate, ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    existing_level = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("Join"), level_ids=[existing_level.id],
+            schedule=ScheduleIn(days=[0], start_time=time(16), end_time=time(18), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+
+    new_level = await training_service.create_level(
+        test_db, ClassLevelCreate(name=_name("NewJoiner"), tier_id=tier.id, program_ids=[program.id]),
+    )
+    await test_db.commit()
+    slots = (
+        await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program.id, ProgramSlot.is_active.is_(True)))
+    ).scalars().all()
+    assert {s.class_level_id for s in slots} == {existing_level.id, new_level.id}
+    new_slot = next(s for s in slots if s.class_level_id == new_level.id)
+    assert (new_slot.start_time, new_slot.end_time) == (time(16), time(18))  # program time, no override
+
+    # Leaving again (update path), no active members: just deactivated/removed.
+    await training_service.update_level(test_db, new_level.id, ClassLevelUpdate(program_ids=[]))
+    await test_db.commit()
+    slots = (
+        await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program.id, ProgramSlot.class_level_id == new_level.id))
+    ).scalars().all()
+    assert slots == []  # no sessions ever generated for it: hard deleted
+
+
+@pytest.mark.asyncio
+async def test_leaving_a_program_deactivates_slot_with_sessions_under_the_safety_rail(test_db):
+    from app.schemas.training import ClassLevelUpdate, ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("Leave"), level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1], start_time=time(10), end_time=time(12), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    monday = _next_weekday(1) - timedelta(days=1)
+    await sessions_service.ensure_week(test_db, monday)
+    await test_db.commit()
+
+    await training_service.update_level(test_db, lv.id, ClassLevelUpdate(program_ids=[]))
+    await test_db.commit()
+
+    slots = (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program.id))).scalars().all()
+    assert len(slots) == 1
+    assert slots[0].is_active is False  # kept: it already has a session
+    program_row = await test_db.get(Program, program.id, populate_existing=True)
+    assert lv.id not in {level.id for level in program_row.levels}
+
+
+@pytest.mark.asyncio
+async def test_leaving_a_program_with_active_members_is_refused(test_db):
+    from app.schemas.training import ClassLevelUpdate, ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("Members"), level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1], start_time=time(10), end_time=time(12), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    await _athlete(test_db, program, lv, status="active")
+    await test_db.commit()
+
+    from app.core.exceptions import AppException
+
+    with pytest.raises(AppException) as exc_info:
+        await training_service.update_level(test_db, lv.id, ClassLevelUpdate(program_ids=[]))
+    assert exc_info.value.status_code == 409
+    assert "atlet aktif" in exc_info.value.message
+    assert "Pindahkan atlet" in exc_info.value.message
+
+    # Nothing changed: the level is still in the program, with its slot intact.
+    program_row = await test_db.get(Program, program.id, populate_existing=True)
+    assert lv.id in {level.id for level in program_row.levels}
+    slots = (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program.id, ProgramSlot.is_active.is_(True)))).scalars().all()
+    assert len(slots) == 1
+
+
+@pytest.mark.asyncio
+async def test_leaving_is_allowed_once_members_are_inactive_or_moved(test_db):
+    """A cuti/nonaktif athlete does not block (member_counts/the join-guard
+    both only count status=='active')."""
+    from app.schemas.training import ClassLevelUpdate, ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("Cuti"), level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1], start_time=time(10), end_time=time(12), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    await _athlete(test_db, program, lv, status="cuti")
+    await test_db.commit()
+
+    await training_service.update_level(test_db, lv.id, ClassLevelUpdate(program_ids=[]))
+    await test_db.commit()
+    program_row = await test_db.get(Program, program.id, populate_existing=True)
+    assert lv.id not in {level.id for level in program_row.levels}
+
+
+@pytest.mark.asyncio
+async def test_level_response_exposes_program_ids(test_db):
+    from app.schemas.training import ClassLevelCreate, ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(name=_name("Expose"), schedule=ScheduleIn(by_appointment=True)),
+    )
+    await test_db.commit()
+    lv = await training_service.create_level(
+        test_db, ClassLevelCreate(name=_name("Exposed"), tier_id=tier.id, program_ids=[program.id]),
+    )
+    await test_db.commit()
+    ids = await training_service.level_program_ids(test_db, [lv.id])
+    assert ids[lv.id] == [program.id]
+
+
+@pytest.mark.asyncio
+async def test_sabotage_a_naive_program_delete_guard_would_miss_inactive_members(test_db):
+    """If the active-member guard were replaced with a bare `used` check (as
+    used elsewhere for hard-delete guards) instead of filtering
+    status=='active', an inactive/cuti member would wrongly block — or,
+    the reverse regression, an active member would wrongly NOT block. This
+    pins the exact status this guard must key off."""
+    from app.schemas.training import ClassLevelUpdate, ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    program = await training_service.create_program(
+        test_db, ProgramCreate(
+            name=_name("Sabotage"), level_ids=[lv.id],
+            schedule=ScheduleIn(days=[1], start_time=time(10), end_time=time(12), venue_id=venue.id),
+        ),
+    )
+    await test_db.commit()
+    await _athlete(test_db, program, lv, status="nonaktif")
+    await test_db.commit()
+
+    # An inactive member must NOT block leaving.
+    await training_service.update_level(test_db, lv.id, ClassLevelUpdate(program_ids=[]))
+    await test_db.commit()
+    program_row = await test_db.get(Program, program.id, populate_existing=True)
+    assert lv.id not in {level.id for level in program_row.levels}

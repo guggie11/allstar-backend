@@ -98,6 +98,9 @@ class ClassLevelResponse(ReferenceResponse):
     #: active program this level is in, with ITS OWN schedule text — a
     #: level with "Jam berbeda" shows its own time, not the program's.
     program_schedules: list["LevelProgramSchedule"] = []
+    #: Design "Program (bisa lebih dari satu)" toggles on the Level form —
+    #: every program (active or not) this level currently belongs to.
+    program_ids: list[uuid.UUID] = []
 
 
 class LevelProgramSchedule(BaseModel):
@@ -125,6 +128,10 @@ class ClassLevelCreate(_Create, _Promotion):
     #: Coach profile ids, in the order they should be given to this level.
     coach_ids: list[uuid.UUID] = []
     discipline_ids: list[uuid.UUID] = []
+    #: Design "Program" toggles: programs this level joins on creation.
+    #: Joining a schedule-managed program creates the level's slots (program
+    #: time, no override) — kontrak kelola-pelatihan-v7.md §1.
+    program_ids: list[uuid.UUID] = []
 
 
 class ClassLevelUpdate(_Write, _Promotion):
@@ -135,6 +142,11 @@ class ClassLevelUpdate(_Write, _Promotion):
     #: Omitted = untouched; a list replaces the full set, in the given order.
     coach_ids: list[uuid.UUID] | None = None
     discipline_ids: list[uuid.UUID] | None = None
+    #: Omitted = untouched; a list replaces the full set. Leaving a program
+    #: deactivates/deletes the level's slots there (kontrak §0 safety); it
+    #: is refused (409) while the level still has ACTIVE members in that
+    #: program — they must move program first.
+    program_ids: list[uuid.UUID] | None = None
 
 
 # ── Programs ───────────────────────────────────────────────────────────────

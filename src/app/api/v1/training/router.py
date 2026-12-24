@@ -145,9 +145,14 @@ async def list_coaches(db: AsyncSession = Depends(get_db), _: dict = Depends(REA
 async def list_levels(db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
     rows = await service.list_rows(db, ClassLevel)
     counts = await service.member_counts(db)
-    schedules = await service.level_program_schedules(db, [r.id for r in rows])
+    ids = [r.id for r in rows]
+    schedules = await service.level_program_schedules(db, ids)
+    program_ids = await service.level_program_ids(db, ids)
     return SuccessResponse(
-        data=[service.level_out(r, counts.get(r.id, 0), schedules.get(r.id, [])) for r in rows]
+        data=[
+            service.level_out(r, counts.get(r.id, 0), schedules.get(r.id, []), program_ids.get(r.id, []))
+            for r in rows
+        ]
     )
 
 
@@ -162,7 +167,8 @@ async def create_level(
 ):
     row = await service.create_level(db, payload)
     await _audit(db, request, user, "create", "class-levels", row.id, (row,))
-    return SuccessResponse(data=service.level_out(row))
+    program_ids = await service.level_program_ids(db, [row.id])
+    return SuccessResponse(data=service.level_out(row, program_ids=program_ids.get(row.id, [])))
 
 
 @router.patch("/class-levels/{row_id}", response_model=SuccessResponse[ClassLevelResponse])
@@ -177,8 +183,11 @@ async def update_level(
     await _audit(db, request, user, "update", "class-levels", row_id, (row,))
     counts = await service.member_counts(db, [row_id])
     schedules = await service.level_program_schedules(db, [row_id])
+    program_ids = await service.level_program_ids(db, [row_id])
     return SuccessResponse(
-        data=service.level_out(row, counts.get(row_id, 0), schedules.get(row_id, []))
+        data=service.level_out(
+            row, counts.get(row_id, 0), schedules.get(row_id, []), program_ids.get(row_id, [])
+        )
     )
 
 

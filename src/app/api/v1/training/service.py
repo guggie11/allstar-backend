@@ -269,6 +269,69 @@ async def _set_level_coaches(db: AsyncSession, level_id: uuid.UUID, coaches: lis
         db.add(ClassLevelCoach(class_level_id=level_id, coach_profile_id=c.id, position=i))
 
 
+async def _level_current_programs(db: AsyncSession, level_id: uuid.UUID) -> list[Program]:
+    return list(
+        (
+            await db.execute(
+                select(Program).join(ProgramLevel, ProgramLevel.program_id == Program.id)
+                .where(ProgramLevel.class_level_id == level_id)
+            )
+        ).scalars()
+    )
+
+
+async def _active_member_count(db: AsyncSession, program_id: uuid.UUID, level_id: uuid.UUID) -> int:
+    return (
+        await db.execute(
+            select(func.count()).select_from(Athlete).where(
+                Athlete.status == "active", Athlete.program_id == program_id, Athlete.level_id == level_id,
+            )
+        )
+    ).scalar_one()
+
+
+async def _set_level_programs(db: AsyncSession, level: ClassLevel, program_ids: list[uuid.UUID]) -> None:
+    """Design "Program" toggles on the Level form (kontrak
+    kelola-pelatihan-v7.md §1, owner decision 24 Des 2026): replace which
+    programs this level belongs to. Joining a schedule-managed program
+    creates that level's slots automatically (program time, no override);
+    leaving one deactivates/deletes its slots under the same §0 safety
+    rules. Leaving a program the level still has ACTIVE members in is
+    refused — they have to move program first, same spirit as every other
+    "masih dipakai" guard in this module.
+    """
+    unique = list(dict.fromkeys(program_ids))
+    current = await _level_current_programs(db, level.id)
+    current_ids = {p.id for p in current}
+    await _check_slot_refs(db, Program, set(unique), current_ids, "program")
+
+    leaving = [p for p in current if p.id not in unique]
+    blocked: list[tuple[Program, int]] = []
+    for p in leaving:
+        n = await _active_member_count(db, p.id, level.id)
+        if n:
+            blocked.append((p, n))
+    if blocked:
+        detail = ", ".join(f"'{p.name}' ({n} atlet)" for p, n in blocked)
+        raise _conflict(
+            f"'{level.name}' masih punya atlet aktif di {detail}. Pindahkan atlet ke program lain dulu."
+        )
+
+    joining_ids = [i for i in unique if i not in current_ids]
+    joining = (
+        list((await db.execute(select(Program).where(Program.id.in_(joining_ids)))).scalars())
+        if joining_ids else []
+    )
+    for p in leaving:
+        p.levels = [lv for lv in p.levels if lv.id != level.id]
+    for p in joining:
+        p.levels = [*p.levels, level]
+    await db.flush()
+
+    for p in leaving + joining:
+        await _regenerate_program_slots_for_levels(db, p)
+
+
 async def create_level(db: AsyncSession, payload) -> ClassLevel:
     name = payload.name.strip()
     await _assert_name_free(db, ClassLevel, name)
@@ -276,11 +339,16 @@ async def create_level(db: AsyncSession, payload) -> ClassLevel:
         db, payload.tier_id, payload.coach_ids, payload.discipline_ids
     )
     row = ClassLevel(order_index=await _next_order(db, ClassLevel))
-    _apply(row, payload, set(payload.model_fields_set) | {"name", "tier_id"}, skip=("discipline_ids", "coach_ids"))
+    _apply(
+        row, payload, set(payload.model_fields_set) | {"name", "tier_id"},
+        skip=("discipline_ids", "coach_ids", "program_ids"),
+    )
     row.disciplines = disciplines
     db.add(row)
     await db.flush()
     await _set_level_coaches(db, row.id, coaches)
+    if payload.program_ids:
+        await _set_level_programs(db, row, payload.program_ids)
     await _commit(db, ClassLevel, name)
     return await _reload(db, ClassLevel, row.id)
 
@@ -293,11 +361,13 @@ async def update_level(db: AsyncSession, row_id: uuid.UUID, payload) -> ClassLev
     disciplines, coaches = await _check_level_refs(
         db, payload.tier_id, payload.coach_ids, payload.discipline_ids
     )
-    _apply(row, payload, fields, skip=("discipline_ids", "coach_ids"))
+    _apply(row, payload, fields, skip=("discipline_ids", "coach_ids", "program_ids"))
     if payload.discipline_ids is not None:
         row.disciplines = disciplines
     if payload.coach_ids is not None:
         await _set_level_coaches(db, row.id, coaches)
+    if payload.program_ids is not None:
+        await _set_level_programs(db, row, payload.program_ids)
     await _commit(db, ClassLevel, row.name)
     return await _reload(db, ClassLevel, row_id)
 
@@ -496,6 +566,39 @@ async def level_program_schedules(db: AsyncSession, level_ids: list[uuid.UUID]) 
     return out
 
 
+async def level_program_ids(db: AsyncSession, level_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[uuid.UUID]]:
+    """Every program (active or not) a level currently belongs to — the
+    design Level form's "Program" toggles state."""
+    if not level_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(ProgramLevel.class_level_id, ProgramLevel.program_id)
+            .where(ProgramLevel.class_level_id.in_(level_ids))
+        )
+    ).all()
+    out: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for level_id, program_id in rows:
+        out.setdefault(level_id, []).append(program_id)
+    return out
+
+
+async def _regenerate_program_slots_for_levels(db: AsyncSession, program: Program) -> None:
+    """Recompute `program.slots` for `program.levels` as they stand right
+    now, following the program's CURRENT schedule (read back from its
+    active slots) — used when a level is added to/removed from a program
+    from the Level side's "Program" toggles (kontrak kelola-pelatihan-v7.md
+    §1, owner decision 24 Des 2026: slots follow either direction of the
+    toggle automatically, under the same §0 safety rules)."""
+    view = _program_schedule_view(program)
+    desired = _slots_from_schedule(
+        view["days"], view["start_time"], view["end_time"], view["venue_id"],
+        view["together"], view["by_appointment"], view["overrides"],
+        [lv.id for lv in program.levels],
+    )
+    await _apply_slots_safely(db, program, desired)
+
+
 async def _cancel_future_unopened_sessions(db: AsyncSession, slot_id: uuid.UUID, today: date) -> None:
     rows = (
         await db.execute(
@@ -670,11 +773,15 @@ def program_out(row: Program) -> dict:
     return data
 
 
-def level_out(row: ClassLevel, member_count: int = 0, program_schedules: list[dict] | None = None) -> dict:
+def level_out(
+    row: ClassLevel, member_count: int = 0, program_schedules: list[dict] | None = None,
+    program_ids: list[uuid.UUID] | None = None,
+) -> dict:
     data = {c.key: getattr(row, c.key) for c in ClassLevel.__table__.columns}
     data["used"] = getattr(row, "used", 0)
     data["discipline_ids"] = [d.id for d in row.disciplines]
     data["coaches"] = [{"id": c.id, "name": c.user.name} for c in row.coaches]
     data["member_count"] = member_count
     data["program_schedules"] = program_schedules or []
+    data["program_ids"] = program_ids or []
     return data

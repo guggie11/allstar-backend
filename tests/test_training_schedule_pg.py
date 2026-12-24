@@ -18,7 +18,7 @@ from app.api.v1.sessions import service as sessions_service
 from app.api.v1.training import service as training_service
 from app.models.session import SessionAttendance, TrainingSession, TrainingSessionCoach
 from app.models.training import ClassLevel, Program, ProgramSlot, TrainingTier, Venue
-from app.schemas.training import ProgramCreate, ProgramUpdate, ScheduleIn
+from app.schemas.training import ClassLevelUpdate, ProgramCreate, ProgramUpdate, ScheduleIn
 
 PG_URL = os.environ.get("PG_CONCURRENCY_URL")
 pytestmark = pytest.mark.skipif(
@@ -154,3 +154,43 @@ async def test_level_removed_from_program_deactivates_its_slot_under_pg(pg):
         slots = (await s.execute(select(ProgramSlot).where(ProgramSlot.program_id == row.id))).scalars().all()
         assert len(slots) == 1
         assert slots[0].is_active is False
+
+
+@pytest.mark.asyncio
+async def test_level_leaving_a_program_from_the_level_side_deactivates_its_slot_under_pg(pg):
+    Session, made = pg
+    async with Session() as s:
+        tier = TrainingTier(id=uuid.uuid4(), name=f"KPV7pg tier {uuid.uuid4().hex[:6]}", order_index=0)
+        s.add(tier)
+        await s.flush()
+        venue = Venue(id=uuid.uuid4(), name=f"KPV7pg venue {uuid.uuid4().hex[:6]}", order_index=0)
+        level = ClassLevel(id=uuid.uuid4(), name=f"KPV7pg level {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=0)
+        s.add_all([level, venue])
+        await s.flush()
+        made["tier_ids"].append(tier.id)
+        made["level_ids"].append(level.id)
+        made["venue_ids"].append(venue.id)
+
+        weekday = 2
+        row = await training_service.create_program(
+            s, ProgramCreate(
+                name=f"KPV7pg program {uuid.uuid4().hex[:6]}", level_ids=[level.id],
+                schedule=ScheduleIn(days=[weekday], start_time=time(10), end_time=time(12), venue_id=venue.id),
+            ),
+        )
+        await s.commit()
+        made["program_ids"].append(row.id)
+        made["slot_ids"].append(row.slots[0].id)
+
+        monday = _next_weekday(weekday) - timedelta(days=weekday)
+        await sessions_service.ensure_week(s, monday)
+        await s.commit()
+
+        await training_service.update_level(s, level.id, ClassLevelUpdate(program_ids=[]))
+        await s.commit()  # would IntegrityError under a blind replace
+
+        slots = (await s.execute(select(ProgramSlot).where(ProgramSlot.program_id == row.id))).scalars().all()
+        assert len(slots) == 1
+        assert slots[0].is_active is False
+        program_row = await s.get(Program, row.id, populate_existing=True)
+        assert level.id not in {lv.id for lv in program_row.levels}
