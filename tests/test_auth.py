@@ -261,6 +261,56 @@ class TestAcceptInvitation:
         assert updated.is_verified is True
         assert updated.password_hash is not None
 
+    async def test_accept_invitation_disabled_account_is_refused(self, async_client, test_db):
+        """Reviewer finding: an admin disabled the account after the invite
+
+        was sent — refuse before the password/activation change, invitation
+        stays unused.
+        """
+        user, raw_token = await self._create_pending_user_with_invitation(test_db)
+        user.status = "inactive"
+        await test_db.commit()
+
+        resp = await async_client.post(
+            "/api/v1/auth/accept-invitation",
+            json={"token": raw_token, "password": "NewP@ss123!"},
+        )
+        assert resp.status_code == 403
+        assert resp.json()["error"]["code"] == "ACCOUNT_DISABLED"
+
+        from sqlalchemy import select
+
+        from app.models.user import User, UserInvitation
+        updated = (await test_db.execute(select(User).where(User.id == user.id))).scalar_one()
+        assert updated.status == "inactive"
+        assert updated.password_hash is None
+        inv = (await test_db.execute(
+            select(UserInvitation).where(UserInvitation.user_id == user.id)
+        )).scalar_one()
+        assert inv.used_at is None
+
+    async def test_sabotage_skip_the_account_disabled_check_would_let_it_through(
+        self, async_client, test_db, monkeypatch
+    ):
+        """If accept_invitation stopped checking user.status, a disabled
+
+        account could still set a new password and become active — the test
+        above (test_accept_invitation_disabled_account_is_refused) is what
+        would catch it.
+        """
+        from app.api.v1.auth import service as auth_service
+
+        user, raw_token = await self._create_pending_user_with_invitation(test_db)
+        user.status = "inactive"
+        await test_db.commit()
+
+        monkeypatch.setattr(auth_service, "_reject_if_account_disabled", lambda u: None)
+        resp = await async_client.post(
+            "/api/v1/auth/accept-invitation",
+            json={"token": raw_token, "password": "NewP@ss123!"},
+        )
+        assert resp.status_code == 200, "sabotage should have let a disabled account through"
+
     async def test_accept_invitation_invalid_token(self, async_client, test_db):
         resp = await async_client.post(
             "/api/v1/auth/accept-invitation",

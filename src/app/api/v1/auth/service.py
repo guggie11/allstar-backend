@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core import exceptions as exc
+from app.core.exceptions import AppException
 from app.core.security import (
     create_access_token,
     create_raw_refresh_token,
@@ -21,6 +22,18 @@ from app.models.user import EmailVerification, PasswordHistory, PasswordReset, U
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _reject_if_account_disabled(user: User) -> None:
+    """Shared guard for both coach/pegawai invite-accept paths (password and
+
+    Google): an admin may have disabled the account between the invite being
+    sent and it being accepted — refuse before anything is touched, same
+    ACCOUNT_DISABLED code/status family/service.py's accept_google already
+    uses for family invites.
+    """
+    if user.status in ("inactive", "suspended"):
+        raise AppException("ACCOUNT_DISABLED", "Akun ini dinonaktifkan. Hubungi admin Allstar.", 403)
 
 
 async def register_user(db: AsyncSession, name: str, email: str, password: str) -> tuple[User, str]:
@@ -413,6 +426,8 @@ async def accept_invitation(db: AsyncSession, token: str, new_password: str) -> 
     if not user:
         raise exc.auth_user_not_found()
 
+    _reject_if_account_disabled(user)
+
     # Update user: set password, activate, verify
     user.password_hash = hash_password(new_password)
     user.status = "active"
@@ -471,6 +486,8 @@ async def accept_invitation_google(db: AsyncSession, invitation_id: uuid.UUID, e
         raise exc.auth_user_not_found()
     if email != user.email.strip().lower():
         raise InviteEmailMismatch(user.email)
+
+    _reject_if_account_disabled(user)
 
     user.status = "active"
     user.is_verified = True

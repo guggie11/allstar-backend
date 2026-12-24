@@ -296,6 +296,31 @@ async def test_account_invite_via_google_activates_and_uses_the_invitation(async
     assert inv.used_at is not None
 
 
+async def test_account_disabled_via_google_is_refused(async_client, test_db, google):
+    """An admin disabled the account after the invite was sent — refuse
+
+    before anything is touched (reviewer finding: the same gap accept_google
+    already closes for family invites).
+    """
+    user, inv, raw = await _account_invitation(test_db)
+    user.status = "inactive"
+    await test_db.commit()
+    start = await _start(async_client, "account", raw)
+    state = _state_from_start(start)
+    google(user.email, sub="g-acct-disabled")
+
+    resp = await async_client.get(f"/api/v1/auth/oauth/google/callback?code=c&state={state}")
+    assert _error(resp) == "disabled"
+    assert "refresh_token" not in resp.cookies
+
+    user_id = user.id
+    test_db.expire_all()
+    updated = await test_db.get(User, user_id)
+    assert updated.status == "inactive" and updated.oauth_id is None
+    await test_db.refresh(inv)
+    assert inv.used_at is None
+
+
 async def test_account_mismatched_email_changes_nothing(async_client, test_db, google):
     user, inv, raw = await _account_invitation(test_db)
     start = await _start(async_client, "account", raw)
@@ -314,6 +339,29 @@ async def test_account_mismatched_email_changes_nothing(async_client, test_db, g
 
 
 # ── 4. State replay / expiry (shared mechanism, invite-specific destination) ─
+
+# ── Sabotage: prove the ACCOUNT_DISABLED guard matters ──────────────────────
+
+async def test_sabotage_skip_the_account_disabled_check_would_let_it_through(async_client, test_db, google, monkeypatch):
+    """If accept_invitation_google stopped checking user.status, a disabled
+
+    coach/pegawai account could be reactivated via Google — the test above
+    (test_account_disabled_via_google_is_refused) is what would catch it.
+    """
+    from app.api.v1.auth import service as auth_service
+
+    user, inv, raw = await _account_invitation(test_db)
+    user.status = "inactive"
+    await test_db.commit()
+    start = await _start(async_client, "account", raw)
+    state = _state_from_start(start)
+    google(user.email, sub="g-acct-sabotage")
+
+    monkeypatch.setattr(auth_service, "_reject_if_account_disabled", lambda u: None)
+    resp = await async_client.get(f"/api/v1/auth/oauth/google/callback?code=c&state={state}")
+    assert _error(resp) is None, "sabotage should have let a disabled account through"
+    assert resp.cookies.get("refresh_token")
+
 
 async def test_invite_state_cannot_be_replayed(async_client, test_db, google):
     owner = await _owner(test_db)
