@@ -6,8 +6,9 @@ and never leaves except through the status actions here. Every mutation
 locks the athlete row (FOR UPDATE) before changing it, and writes an
 athlete_member_events row recording what changed — the member's history.
 """
+import calendar
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,7 @@ from app.models.registration import (
     AthleteMemberEvent,
     RegistrantProfile,
 )
+from app.models.session import SessionAttendance, TrainingSession
 from app.models.training import ClassLevel, ClassLevelCoach, Program
 from app.models.user import User
 
@@ -131,6 +133,7 @@ def _coach_ref(coach: CoachProfile | None) -> dict | None:
 
 def _list_item(
     a: Athlete, today, users_by_id: dict[uuid.UUID, User], profiles_by_id: dict[uuid.UUID, RegistrantProfile],
+    pct_by_id: dict[uuid.UUID, int | None],
 ) -> dict:
     parent_name = None if a.is_self else (users_by_id.get(a.account_id).name if users_by_id.get(a.account_id) else None)
     phone = None if a.is_self else (profiles_by_id.get(a.account_id).phone if profiles_by_id.get(a.account_id) else None)
@@ -139,7 +142,73 @@ def _list_item(
         "is_self": a.is_self, "parent_name": parent_name, "phone": phone,
         "level": _level_ref(a.level), "program": _program_ref(a.program), "coach": _coach_ref(a.coach_profile),
         "status": a.status, "since": a.decided_at or a.created_at,
+        "attendance_pct": pct_by_id.get(a.id),
     }
+
+
+def _months_ago(d: date, months: int) -> date:
+    """`d` minus `months` calendar months, clamping the day to the target
+    month's length (e.g. 31 Jan - 1 month -> 28/29 Feb... here -> 30 Dec)."""
+    month = d.month - months
+    year = d.year
+    while month <= 0:
+        month += 12
+        year -= 1
+    day = min(d.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+async def attendance_pct_map(
+    db: AsyncSession, athlete_ids: list[uuid.UUID], today: date | None = None,
+) -> dict[uuid.UUID, int | None]:
+    """Hadir% per athlete, last 3 months up to today (contract kontrak
+    anggota-hadir.md) — the ONE place this rule lives, called for both the
+    members list (one batched query for the whole page, never per-row) and
+    the member detail.
+
+    Window: sessions dated in [today - 3 months, today] (club_today(), WIB).
+    Only sessions whose report was sent/locked count — TrainingSession.status
+    == "terkirim" (a session is never both "terkirim" and "diliburkan", so
+    filtering on "terkirim" drops diliburkan/cancelled sessions for free,
+    along with still-open "terjadwal"/"berlangsung" ones). izin is excluded
+    entirely (excused absence, counts in neither side of the ratio); alpa
+    counts against the member. Percentage = (hadir + telat) /
+    (hadir + telat + alpa) * 100, rounded to the nearest integer. A member
+    with no countable session in the window gets null, not 0 — this
+    includes nonaktif members, who are computed the same as anyone else
+    here; it is the frontend's job to show "—" for them instead.
+    """
+    if not athlete_ids:
+        return {}
+    today = today or club_today()
+    window_start = _months_ago(today, 3)
+    rows = (
+        await db.execute(
+            select(SessionAttendance.athlete_id, SessionAttendance.status, func.count())
+            .join(TrainingSession, TrainingSession.id == SessionAttendance.session_id)
+            .where(
+                SessionAttendance.athlete_id.in_(athlete_ids),
+                TrainingSession.status == "terkirim",
+                TrainingSession.date >= window_start,
+                TrainingSession.date <= today,
+                SessionAttendance.status.in_(("hadir", "telat", "alpa")),
+            )
+            .group_by(SessionAttendance.athlete_id, SessionAttendance.status)
+        )
+    ).all()
+    counts: dict[uuid.UUID, dict[str, int]] = {}
+    for athlete_id, status, n in rows:
+        counts.setdefault(athlete_id, {})[status] = n
+    result: dict[uuid.UUID, int | None] = {}
+    for athlete_id in athlete_ids:
+        c = counts.get(athlete_id)
+        if not c:
+            result[athlete_id] = None
+            continue
+        present = c.get("hadir", 0) + c.get("telat", 0)
+        total = present + c.get("alpa", 0)
+        result[athlete_id] = round(present / total * 100) if total else None
+    return result
 
 
 #: contract §Anggota "Perlu tindakan": which MEMBER status an issue tab
@@ -253,7 +322,8 @@ async def list_members(
     rows = (await db.execute(stmt)).scalars().all()
     today = club_today()
     users_by_id, profiles_by_id = await _parent_map(db, rows)
-    items = [_list_item(a, today, users_by_id, profiles_by_id) for a in rows]
+    pct_by_id = await attendance_pct_map(db, [a.id for a in rows], today)
+    items = [_list_item(a, today, users_by_id, profiles_by_id, pct_by_id) for a in rows]
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
@@ -448,6 +518,7 @@ async def get_detail(db: AsyncSession, athlete_id: uuid.UUID) -> dict:
             ).scalars().all()
             coach_options = [_coach_ref(c) for c in profiles]
     history = await _events_out(db, athlete_id)
+    pct_by_id = await attendance_pct_map(db, [a.id])
     return {
         "id": a.id, "reg_no": a.reg_no, "name": a.name, "birth_date": a.birth_date,
         "age": age_on(a.birth_date, club_today()), "sex": a.sex, "is_self": a.is_self, "status": a.status,
@@ -457,6 +528,7 @@ async def get_detail(db: AsyncSession, athlete_id: uuid.UUID) -> dict:
         "cuti_note": a.decision_note if a.status == "cuti" else None,
         "nonaktif_reason": a.decision_reason if a.status == "nonaktif" else None,
         "history": history,
+        "attendance_pct": pct_by_id.get(a.id),
     }
 
 
