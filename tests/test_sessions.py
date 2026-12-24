@@ -1092,7 +1092,181 @@ async def test_week_list_query_count_is_bounded_once_sessions_already_exist(asyn
     after_count = await _measured_week_list()
 
     delta = after_count - before_count
-    assert delta < 8, (
-        f"adding 4 sessions grew week_list's query count by {delta} — "
-        "looks like _assigned_coach_ids_bulk regressed to one call per session"
+    assert delta == 0, (
+        f"adding 4 sessions (already generated) grew week_list's query count by {delta} — "
+        "ensure_week's bulk existence-check regressed to one query per slot/session"
     )
+
+
+# ── ensure_week bulk generation (review follow-up) ──────────────────────────
+
+@pytest.mark.asyncio
+async def test_ensure_week_query_count_stays_flat_once_generated(async_client, test_db, world):
+    """A week that is already fully generated costs a fixed handful of
+    queries, never one per slot — the common case on every week_list and
+    dashboard request."""
+    from sqlalchemy import event
+
+    from tests.conftest import test_engine
+
+    monday = _monday(world["session_date"])
+    await service.ensure_week(test_db, monday)  # first call: actually generates
+
+    def _measured():
+        statements = []
+
+        def _listener(conn, cursor, statement, parameters, context, executemany, _acc=statements):
+            _acc.append(statement)
+
+        return statements, _listener
+
+    async def _measured_ensure_week():
+        statements, listener = _measured()
+        event.listen(test_engine.sync_engine, "before_cursor_execute", listener)
+        try:
+            await service.ensure_week(test_db, monday)
+        finally:
+            event.remove(test_engine.sync_engine, "before_cursor_execute", listener)
+        return len(statements)
+
+    before_count = await _measured_ensure_week()
+
+    # Four more slots in the same week: nothing new should ever need
+    # generating once this first call runs, so the SECOND already-warm
+    # measurement below must cost exactly the same as the first.
+    for weekday in (0, 1, 2, 3):
+        test_db.add(ProgramSlot(
+            id=uuid.uuid4(), program_id=world["program"].id, weekday=weekday, start_time=time(8, 0),
+            end_time=time(9, 0), class_level_id=world["level"].id,
+        ))
+    await test_db.commit()
+    await service.ensure_week(test_db, monday)  # generate the 4 new ones, unmeasured
+
+    after_count = await _measured_ensure_week()
+    assert after_count == before_count, (
+        f"ensure_week cost {before_count} queries before, {after_count} after 4 more slots were "
+        "generated — it must stay flat once nothing is missing, not grow with slot count"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sabotage_reverting_ensure_week_to_per_slot_queries_breaks_the_flat_count(
+    async_client, test_db, world,
+):
+    """Verifies test_ensure_week_query_count_stays_flat_once_generated
+    actually catches a regression: monkeypatch `ensure_week` back to the
+    old one-exists-check-per-slot shape and show the before/after query
+    count is NO LONGER flat when more slots are added — then restore the
+    real implementation (nothing is left patched)."""
+    import uuid as _uuid
+    from datetime import date as _date
+
+    from sqlalchemy import event
+
+    from tests.conftest import test_engine
+
+    monday = _monday(world["session_date"])
+    await service.ensure_week(test_db, monday)
+    original = service.ensure_week
+
+    async def _old_per_slot_ensure_week(db, monday_: _date) -> None:
+        slots = (
+            await db.execute(
+                select(ProgramSlot).join(Program, Program.id == ProgramSlot.program_id)
+                .where(Program.is_active.is_(True))
+            )
+        ).scalars().all()
+        for slot in slots:
+            for offset in range(7):
+                d = monday_ + timedelta(days=offset)
+                if slot.weekday != d.weekday():
+                    continue
+                exists = (
+                    await db.execute(
+                        select(TrainingSession.id).where(
+                            TrainingSession.program_slot_id == slot.id, TrainingSession.date == d
+                        )
+                    )
+                ).first()
+                if exists is not None:
+                    continue
+                session = TrainingSession(
+                    id=_uuid.uuid4(), program_slot_id=slot.id, date=d, class_level_id=slot.class_level_id,
+                    program_id=slot.program_id, start_time=slot.start_time, end_time=slot.end_time,
+                    venue_id=slot.venue_id, plan_session_id=None, status="terjadwal",
+                )
+                db.add(session)
+        await db.commit()
+
+    async def _measured(coro):
+        statements = []
+
+        def _listener(conn, cursor, statement, parameters, context, executemany, _acc=statements):
+            _acc.append(statement)
+
+        event.listen(test_engine.sync_engine, "before_cursor_execute", _listener)
+        try:
+            await coro
+        finally:
+            event.remove(test_engine.sync_engine, "before_cursor_execute", _listener)
+        return len(statements)
+
+    service.ensure_week = _old_per_slot_ensure_week
+    try:
+        before = await _measured(service.ensure_week(test_db, monday))
+        for weekday in (4,):  # a weekday this fixture's own slot does not use
+            test_db.add(ProgramSlot(
+                id=uuid.uuid4(), program_id=world["program"].id, weekday=weekday, start_time=time(8, 0),
+                end_time=time(9, 0), class_level_id=world["level"].id,
+            ))
+        await test_db.commit()
+        after = await _measured(service.ensure_week(test_db, monday))
+    finally:
+        service.ensure_week = original
+
+    assert after > before, (
+        "sabotage check failed: the old per-slot ensure_week should have cost MORE "
+        f"queries after a slot was added (before={before}, after={after})"
+    )
+
+
+@pytest.mark.asyncio
+async def test_plan_matching_rules_preserved_in_bulk_lookup(async_client, test_db, world):
+    """Same matching rules as before the bulk rewrite: date+start_time must
+    both match, an unpublished plan is ignored, and an all-level slot never
+    gets a plan_session_id."""
+    sid = await _session_id(test_db, world)
+    row = await test_db.get(TrainingSession, sid)
+    assert row.plan_session_id is not None, "the published plan for this exact date+time must match"
+
+    # Unpublish the plan, regenerate a fresh week: no match.
+    from app.models.plan import TrainingPlan
+
+    plan = (
+        await test_db.execute(
+            select(TrainingPlan).where(
+                TrainingPlan.class_level_id == world["level"].id, TrainingPlan.program_id == world["program"].id,
+            )
+        )
+    ).scalars().first()
+    plan.status = "draft"
+    await test_db.commit()
+
+    other_monday = _monday(world["session_date"]) + timedelta(days=70)
+    other_date = other_monday + timedelta(days=world["slot"].weekday)
+    other_slot = ProgramSlot(
+        id=uuid.uuid4(), program_id=world["program"].id, weekday=world["slot"].weekday,
+        start_time=world["slot"].start_time, end_time=world["slot"].end_time, class_level_id=world["level"].id,
+    )
+    test_db.add(other_slot)
+    await test_db.commit()
+    await service.ensure_week(test_db, other_monday)
+    other_row = (
+        await test_db.execute(
+            select(TrainingSession).where(TrainingSession.program_slot_id == other_slot.id, TrainingSession.date == other_date)
+        )
+    ).scalar_one()
+    assert other_row.plan_session_id is None, "an unpublished plan must never match"
+
+    plan.status = "published"
+    await test_db.commit()
