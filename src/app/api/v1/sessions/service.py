@@ -828,9 +828,13 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
             "coach_profile_id": c.coach_profile_id,
             "name": c.coach_profile.user.name if c.coach_profile and c.coach_profile.user else "?",
             "masuk_at": c.masuk_at, "pulang_at": c.pulang_at,
+            "is_me": coach_profile_id is not None and c.coach_profile_id == coach_profile_id,
         }
         for c in session.coaches
     ]
+    my_coach_checked_in = any(
+        c["is_me"] and c["masuk_at"] is not None for c in coaches_out
+    )
 
     attendances = sorted(session.attendances, key=lambda x: x.athlete.name if x.athlete else "")
     prev_scores = await _prev_scores(db, session, [a.athlete_id for a in attendances], scored_ids)
@@ -883,6 +887,7 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
         "incident_note": session.incident_note, "sent_at": session.sent_at, "sent_by_name": sent_by_name,
         "editable_until": until, "is_locked": locked, "can_send": can_send_flag, "missing": missing,
         "cancel_reason": session.cancel_reason, "is_assigned": is_assigned, "can_manage": can_manage,
+        "my_coach_checked_in": my_coach_checked_in,
         "summary": summary,
     }
 

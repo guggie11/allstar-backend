@@ -37,6 +37,7 @@ class SessionCoachOut(BaseModel):
     name: str
     masuk_at: UTCDateTime | None
     pulang_at: UTCDateTime | None
+    is_me: bool
 
 
 class SessionMaterialOut(BaseModel):
@@ -90,6 +91,7 @@ class SessionDetailOut(BaseModel):
     cancel_reason: str | None
     is_assigned: bool
     can_manage: bool
+    my_coach_checked_in: bool
     summary: dict[str, int]
 
 
