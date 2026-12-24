@@ -129,6 +129,11 @@ async def seed_training(db: AsyncSession) -> None:
         rows.append(Program(
             name=name, kind=kind, description=desc, order_index=i,
             levels=[levels[n] for n in takes],
+            # "Sesuai janji" (design): Privat has no fixed days at all, as
+            # opposed to Fun Holiday/Street Rolling which simply have none
+            # chosen yet — both show no slots, but with different text
+            # (kontrak kelola-pelatihan-v7.md §1).
+            schedule_by_appointment=(name == "Privat"),
             slots=[
                 ProgramSlot(
                     weekday=day, start_time=start, end_time=end,

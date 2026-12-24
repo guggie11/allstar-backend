@@ -158,7 +158,7 @@ async def ensure_week(db: AsyncSession, monday: date) -> None:
     slots = (
         await db.execute(
             select(ProgramSlot).join(Program, Program.id == ProgramSlot.program_id)
-            .where(Program.is_active.is_(True))
+            .where(Program.is_active.is_(True), ProgramSlot.is_active.is_(True))
         )
     ).scalars().all()
 

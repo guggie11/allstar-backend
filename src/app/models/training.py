@@ -193,6 +193,13 @@ class Program(_Reference, Base, TimestampMixin):
         lazy="selectin",
         order_by="(ProgramSlot.weekday, ProgramSlot.start_time)",
     )
+    # "Sesuai janji" (Privat, Fun Holiday, Street Rolling): no slots, but a
+    # different blocking text than a program that simply has no days picked
+    # yet (kontrak kelola-pelatihan-v7.md §1) — with zero active slots there
+    # is nothing else left to tell the two apart by.
+    schedule_by_appointment: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
 
     @property
     def level_ids(self) -> list[uuid.UUID]:
@@ -244,5 +251,14 @@ class ProgramSlot(Base, TimestampMixin):
         nullable=True,
         index=True,
     )
+    # False = removed from the schedule but kept (not deleted) because it
+    # already generated sessions — training_sessions.program_slot_id is
+    # ondelete=RESTRICT, so a hard delete would be refused by the database
+    # anyway (kontrak kelola-pelatihan-v7.md §0). An inactive slot generates
+    # no new sessions (see ensure_week's query) but its history stays intact.
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
 
     program: Mapped["Program"] = relationship(back_populates="slots")
+    venue: Mapped["Venue | None"] = relationship(lazy="selectin")

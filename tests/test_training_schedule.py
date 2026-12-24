@@ -1,0 +1,496 @@
+"""Kelola pelatihan v7 Tahap 1 — program schedule (kontrak
+kelola-pelatihan-v7.md §0-1): safe upsert-in-place of a program's slots, and
+the design-form schedule shape (days/start/end/venue + per-level overrides +
+"Satu sesi bersama semua level").
+"""
+import uuid
+from datetime import date, time, timedelta
+
+import pytest
+from sqlalchemy import delete, select
+
+from app.api.v1.sessions import service as sessions_service
+from app.api.v1.training import service as training_service
+from app.api.v1.training.service import _format_days, _schedule_text, _slots_from_schedule
+from app.core.training_seed import seed_training
+from app.models.coach import CoachProfile
+from app.models.registration import Athlete
+from app.models.session import SessionAttendance, TrainingSession, TrainingSessionCoach
+from app.models.training import (
+    ClassLevel,
+    ClassLevelCoach,
+    Program,
+    ProgramSlot,
+    TrainingTier,
+    Venue,
+)
+from app.models.user import User
+
+API = "/api/v1/training"
+PASSWORD = "Str0ng@Pass1"
+ALL = ["training.read", "training.create", "training.update", "training.delete"]
+
+
+# ── Cleanup: this file creates its own levels/programs/venues ──────────────
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup(test_db):
+    yield
+    await test_db.rollback()
+    progs = [p.id for p in (await test_db.execute(select(Program).where(Program.name.like("KPV7 %")))).scalars()]
+    levels = [lv.id for lv in (await test_db.execute(select(ClassLevel).where(ClassLevel.name.like("KPV7 %")))).scalars()]
+    tiers = [t.id for t in (await test_db.execute(select(TrainingTier).where(TrainingTier.name.like("KPV7 %")))).scalars()]
+    venues = [v.id for v in (await test_db.execute(select(Venue).where(Venue.name.like("KPV7 %")))).scalars()]
+    athletes = [a.id for a in (await test_db.execute(select(Athlete).where(Athlete.name.like("KPV7 %")))).scalars()]
+    users = [u.id for u in (await test_db.execute(select(User).where(User.name.like("KPV7 %")))).scalars()]
+    slots = [s.id for s in (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id.in_(progs)))).scalars()]
+    sessions = [
+        s.id for s in (await test_db.execute(select(TrainingSession).where(TrainingSession.program_slot_id.in_(slots)))).scalars()
+    ]
+    await test_db.execute(delete(SessionAttendance).where(SessionAttendance.session_id.in_(sessions)))
+    await test_db.execute(delete(TrainingSessionCoach).where(TrainingSessionCoach.session_id.in_(sessions)))
+    await test_db.execute(delete(TrainingSession).where(TrainingSession.id.in_(sessions)))
+    await test_db.execute(delete(Athlete).where(Athlete.id.in_(athletes)))
+    await test_db.execute(delete(ClassLevelCoach).where(ClassLevelCoach.class_level_id.in_(levels)))
+    coach_ids = [c.id for c in (await test_db.execute(select(CoachProfile).where(CoachProfile.user_id.in_(users)))).scalars()]
+    await test_db.execute(delete(CoachProfile).where(CoachProfile.id.in_(coach_ids)))
+    await test_db.execute(delete(ProgramSlot).where(ProgramSlot.id.in_(slots)))
+    for prog in (await test_db.execute(select(Program).where(Program.id.in_(progs)))).scalars():
+        prog.levels = []
+        await test_db.delete(prog)
+    await test_db.flush()
+    await test_db.execute(delete(ClassLevel).where(ClassLevel.id.in_(levels)))
+    await test_db.execute(delete(TrainingTier).where(TrainingTier.id.in_(tiers)))
+    await test_db.execute(delete(Venue).where(Venue.id.in_(venues)))
+    await test_db.execute(delete(User).where(User.id.in_(users)))
+    await test_db.commit()
+
+
+def _name(prefix="X"):
+    return f"KPV7 {prefix} {uuid.uuid4().hex[:6]}"
+
+
+async def _tier(db):
+    t = TrainingTier(id=uuid.uuid4(), name=_name("tier"), order_index=0)
+    db.add(t)
+    await db.flush()
+    return t
+
+
+async def _level(db, tier, name=None):
+    lv = ClassLevel(id=uuid.uuid4(), name=name or _name("level"), tier_id=tier.id, order_index=0)
+    db.add(lv)
+    await db.flush()
+    return lv
+
+
+async def _venue(db, name=None):
+    v = Venue(id=uuid.uuid4(), name=name or _name("venue"), order_index=0)
+    db.add(v)
+    await db.flush()
+    return v
+
+
+async def _program(db, name=None, levels=None, kind="regular"):
+    p = Program(id=uuid.uuid4(), name=name or _name("program"), kind=kind, levels=levels or [], order_index=0)
+    db.add(p)
+    await db.flush()
+    return p
+
+
+# ── Pure mapping (kontrak §1) ────────────────────────────────────────────
+
+
+def test_no_days_or_by_appointment_means_no_slots():
+    assert _slots_from_schedule([], time(10), time(12), None, False, False, [], [uuid.uuid4()]) == []
+    assert _slots_from_schedule([5, 6], time(10), time(12), None, False, True, [], [uuid.uuid4()]) == []
+    assert _slots_from_schedule([5, 6], None, None, None, False, False, [], [uuid.uuid4()]) == []
+
+
+def test_together_makes_one_null_level_slot_per_day():
+    venue = uuid.uuid4()
+    lvl = uuid.uuid4()
+    out = _slots_from_schedule([2], time(18, 30), time(20, 30), venue, True, False, [], [lvl])
+    assert out == [{"weekday": 2, "class_level_id": None, "start_time": time(18, 30), "end_time": time(20, 30), "venue_id": venue}]
+
+
+def test_per_level_override_wins_over_program_time():
+    venue = uuid.uuid4()
+    swift, other = uuid.uuid4(), uuid.uuid4()
+    out = _slots_from_schedule(
+        [5, 6], time(10), time(14), venue, False, False,
+        [{"class_level_id": swift, "start_time": time(10), "end_time": time(12)}],
+        [swift, other],
+    )
+    by_level = {(s["weekday"], s["class_level_id"]): (s["start_time"], s["end_time"]) for s in out}
+    assert by_level[(5, swift)] == (time(10), time(12))
+    assert by_level[(6, swift)] == (time(10), time(12))
+    assert by_level[(5, other)] == (time(10), time(14))
+    assert len(out) == 4
+
+
+def test_format_days_matches_the_design_join_rule():
+    # design schedText: two days joined with " & ", three+ with ", ".
+    assert _format_days([5, 6]) == "Sab & Min"
+    assert _format_days([0, 3]) == "Sen & Kam"
+    assert _format_days([0, 1, 2]) == "Sen, Sel, Rab"
+
+
+def test_schedule_text_format():
+    assert _schedule_text([5, 6], time(10), time(14), "Lucky Square Lt. 5") == "Sab & Min \u00b7 10:00\u201314:00 \u00b7 Lucky Square Lt. 5"
+    assert _schedule_text([], None, None, None) == "Tanpa jadwal tetap"
+    assert _schedule_text([], None, None, None, by_appointment=True) == "Sesuai janji"
+
+
+# ── Dev-like data round-trips exactly (kontrak §1) ──────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_dev_seed_schedule_round_trips(test_db):
+    await seed_training(test_db)
+    programs = {p.name: p for p in (await test_db.execute(select(Program))).scalars()}
+    levels = {lv.name: lv for lv in (await test_db.execute(select(ClassLevel))).scalars()}
+
+    weekday = programs["Reguler Weekday"]
+    view = training_service._program_schedule_view(weekday)
+    assert view["text"] == "Sen & Kam \u00b7 16:00\u201318:00 \u00b7 Lucky Square Lt. 5"
+    # The seed stores Reguler Weekday as one combined (NULL-level) slot per
+    # day — every level happens to share the time, which round-trips to
+    # together=True; this is distinct from an *intentional* "Satu sesi
+    # bersama semua level" toggle, but the two are indistinguishable from
+    # the slots alone, which is exactly what §1's "read back from the
+    # slots themselves" rule implies.
+    assert view["together"] is True
+    assert view["overrides"] == []
+
+    weekend = programs["Reguler Weekend"]
+    view = training_service._program_schedule_view(weekend)
+    assert view["text"] == "Sab & Min \u00b7 10:00\u201314:00 \u00b7 Lucky Square Lt. 5"
+    assert view["overrides"] == [
+        {"class_level_id": levels["Swift"].id, "start_time": time(10), "end_time": time(12)}
+    ]
+    swift_text = training_service._level_schedule_text(weekend, levels["Swift"].id)
+    assert swift_text == "Sab & Min \u00b7 10:00\u201312:00 \u00b7 Lucky Square Lt. 5"
+    canopus_text = training_service._level_schedule_text(weekend, levels["Canopus 1"].id)
+    assert canopus_text == "Sab & Min \u00b7 10:00\u201314:00 \u00b7 Lucky Square Lt. 5"
+
+    bersama = programs["Latihan bersama semua level"]
+    view = training_service._program_schedule_view(bersama)
+    assert view["together"] is True
+    assert view["text"] == "Rab \u00b7 18:30\u201320:30 \u00b7 Parkir P2 Trans Studio Mall"
+
+    privat = programs["Privat"]
+    assert training_service._program_schedule_view(privat)["text"] == "Sesuai janji"
+    fun = programs["Fun Holiday"]
+    assert training_service._program_schedule_view(fun)["text"] == "Tanpa jadwal tetap"
+
+
+# ── Write path: schedule -> slots (kontrak §1) ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_create_program_with_schedule_reproduces_the_design_mapping(test_db):
+    tier = await _tier(test_db)
+    swift = await _level(test_db, tier, _name("Swift"))
+    other1 = await _level(test_db, tier, _name("Other1"))
+    other2 = await _level(test_db, tier, _name("Other2"))
+    venue = await _venue(test_db, _name("Lucky"))
+    await test_db.commit()
+
+    from app.schemas.training import ProgramCreate, ScheduleIn, ScheduleOverrideIn
+
+    create = ProgramCreate(
+        name=_name("Weekend"), kind="regular",
+        level_ids=[swift.id, other1.id, other2.id],
+        schedule=ScheduleIn(
+            days=[5, 6], start_time=time(10), end_time=time(14), venue_id=venue.id, together=False,
+            overrides=[ScheduleOverrideIn(class_level_id=swift.id, start_time=time(10), end_time=time(12))],
+        ),
+    )
+    row = await training_service.create_program(test_db, create)
+    out = training_service.program_out(row)
+    assert out["schedule_text"] == f"Sab & Min \u00b7 10:00\u201314:00 \u00b7 {venue.name}"
+    assert out["schedule"]["overrides"] == [
+        {"class_level_id": swift.id, "start_time": time(10), "end_time": time(12)}
+    ]
+    slots = (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == row.id))).scalars().all()
+    assert len(slots) == 6  # 2 days * 3 levels
+    assert all(s.is_active for s in slots)
+    assert {s.class_level_id for s in slots} == {swift.id, other1.id, other2.id}
+
+
+@pytest.mark.asyncio
+async def test_together_toggle_creates_a_combined_null_level_slot(test_db):
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    from app.schemas.training import ProgramCreate, ScheduleIn
+
+    create = ProgramCreate(
+        name=_name("Bersama"), level_ids=[lv.id],
+        schedule=ScheduleIn(days=[2], start_time=time(18, 30), end_time=time(20, 30), venue_id=venue.id, together=True),
+    )
+    row = await training_service.create_program(test_db, create)
+    slots = (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == row.id))).scalars().all()
+    assert len(slots) == 1
+    assert slots[0].class_level_id is None
+    out = training_service.program_out(row)
+    assert out["schedule"]["together"] is True
+
+
+@pytest.mark.asyncio
+async def test_by_appointment_program_has_no_slots_and_sesuai_janji_text(test_db):
+    from app.schemas.training import ProgramCreate, ScheduleIn
+
+    create = ProgramCreate(name=_name("Privat"), kind="private", schedule=ScheduleIn(by_appointment=True))
+    row = await training_service.create_program(test_db, create)
+    assert row.slots == []
+    out = training_service.program_out(row)
+    assert out["schedule_text"] == "Sesuai janji"
+
+
+# ── Section 0: safe upsert-in-place ─────────────────────────────────────────
+
+
+def _next_weekday(wd: int) -> date:
+    base = date.today() + timedelta(days=21)
+    return base + timedelta(days=(wd - base.weekday()) % 7)
+
+
+async def _program_with_generated_sessions(test_db, weekday=5):
+    """A schedule-managed program with one level, one slot, and a real
+    generated session for the coming `weekday` (so updating/removing the
+    slot must go through the safety rail, not a blind replace)."""
+    from app.schemas.training import ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+
+    create = ProgramCreate(
+        name=_name("Safety"), level_ids=[lv.id],
+        schedule=ScheduleIn(days=[weekday], start_time=time(10), end_time=time(12), venue_id=venue.id),
+    )
+    row = await training_service.create_program(test_db, create)
+    await test_db.commit()
+
+    monday = _next_weekday(weekday) - timedelta(days=weekday)
+    await sessions_service.ensure_week(test_db, monday)
+    await test_db.commit()
+    return row.id, lv.id, venue.id
+
+
+@pytest.mark.asyncio
+async def test_removing_a_day_deactivates_its_slot_instead_of_deleting(test_db):
+    """kontrak kelola-pelatihan-v7.md §0: a slot that already generated
+    sessions must survive a schedule update as an inactive row, not be
+    deleted (would hit training_sessions.program_slot_id ondelete=RESTRICT)."""
+    program_id, _lv, _venue = await _program_with_generated_sessions(test_db)
+    program = await test_db.get(Program, program_id, populate_existing=True)
+    old_slot_id = program.slots[0].id
+    assert len(program.slots) == 1
+
+    from app.schemas.training import ProgramUpdate, ScheduleIn
+
+    update = ProgramUpdate(schedule=ScheduleIn(days=[], start_time=None, end_time=None))
+    await training_service.update_program(test_db, program_id, update)
+    await test_db.commit()
+
+    program = await test_db.get(Program, program_id, populate_existing=True)
+    assert len(program.slots) == 1
+    assert program.slots[0].id == old_slot_id
+    assert program.slots[0].is_active is False
+    # ensure_week must not resurrect a session for the now-inactive slot.
+    before = (await test_db.execute(select(TrainingSession).where(TrainingSession.program_slot_id == old_slot_id))).scalars().all()
+    await sessions_service.ensure_week(test_db, date.today())
+    after = (await test_db.execute(select(TrainingSession).where(TrainingSession.program_slot_id == old_slot_id))).scalars().all()
+    assert len(before) == len(after)
+
+
+@pytest.mark.asyncio
+async def test_removing_a_day_cancels_future_unopened_sessions_but_keeps_opened_ones(test_db):
+    program_id, lv_id, venue_id = await _program_with_generated_sessions(test_db, weekday=5)
+    program = await test_db.get(Program, program_id, populate_existing=True)
+    slot_id = program.slots[0].id
+    sessions = (
+        await test_db.execute(select(TrainingSession).where(TrainingSession.program_slot_id == slot_id))
+    ).scalars().all()
+    assert len(sessions) == 1
+    future_unopened = sessions[0]
+    assert future_unopened.status == "terjadwal" and future_unopened.roster_opened_at is None
+
+    # A second, already-opened (hence immovable) session, dated in the past
+    # relative to "today" so the safety rail's date filter cannot just
+    # happen to skip it by accident.
+    opened = TrainingSession(
+        id=uuid.uuid4(), program_slot_id=slot_id, date=date.today() - timedelta(days=7),
+        class_level_id=lv_id, program_id=program_id, start_time=time(10), end_time=time(12),
+        venue_id=venue_id, status="berlangsung", roster_opened_at=date.today(),
+    )
+    test_db.add(opened)
+    await test_db.commit()
+
+    from app.schemas.training import ProgramUpdate, ScheduleIn
+
+    update = ProgramUpdate(schedule=ScheduleIn(days=[], start_time=None, end_time=None))
+    await training_service.update_program(test_db, program_id, update)
+    await test_db.commit()
+
+    remaining_ids = {
+        s.id for s in (await test_db.execute(select(TrainingSession).where(TrainingSession.program_slot_id == slot_id))).scalars()
+    }
+    assert future_unopened.id not in remaining_ids  # cancelled: terjadwal + unopened
+    assert opened.id in remaining_ids  # untouched: already opened
+
+
+@pytest.mark.asyncio
+async def test_time_change_updates_future_unopened_sessions_only(test_db):
+    program_id, lv_id, venue_id = await _program_with_generated_sessions(test_db, weekday=5)
+    program = await test_db.get(Program, program_id, populate_existing=True)
+    slot_id = program.slots[0].id
+    venue2 = await _venue(test_db)
+    await test_db.commit()
+
+    opened = TrainingSession(
+        id=uuid.uuid4(), program_slot_id=slot_id, date=date.today() - timedelta(days=7),
+        class_level_id=lv_id, program_id=program_id, start_time=time(10), end_time=time(12),
+        venue_id=venue_id, status="terkirim", roster_opened_at=date.today(),
+    )
+    test_db.add(opened)
+    await test_db.commit()
+
+    from app.schemas.training import ProgramUpdate, ScheduleIn
+
+    update = ProgramUpdate(
+        schedule=ScheduleIn(days=[5], start_time=time(11), end_time=time(13), venue_id=venue2.id)
+    )
+    await training_service.update_program(test_db, program_id, update)
+    await test_db.commit()
+
+    rows = {
+        s.id: s for s in (await test_db.execute(select(TrainingSession).where(TrainingSession.program_slot_id == slot_id))).scalars()
+    }
+    future = next(s for s in rows.values() if s.id != opened.id)
+    assert future.start_time == time(11) and future.end_time == time(13) and future.venue_id == venue2.id
+    sent = rows[opened.id]
+    assert sent.start_time == time(10) and sent.end_time == time(12) and sent.venue_id == venue_id
+
+
+@pytest.mark.asyncio
+async def test_slot_without_sessions_is_hard_deleted_not_deactivated(test_db):
+    """A slot nobody ever generated a session from is just removed: there
+    is no history to protect."""
+    from app.schemas.training import ProgramCreate, ProgramUpdate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    create = ProgramCreate(
+        name=_name("NoSessions"), level_ids=[lv.id],
+        schedule=ScheduleIn(days=[0, 3], start_time=time(16), end_time=time(18), venue_id=venue.id),
+    )
+    row = await training_service.create_program(test_db, create)
+    await test_db.commit()
+
+    await training_service.update_program(
+        test_db, row.id, ProgramUpdate(schedule=ScheduleIn(days=[0], start_time=time(16), end_time=time(18), venue_id=venue.id))
+    )
+    await test_db.commit()
+    slots = (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == row.id))).scalars().all()
+    assert len(slots) == 1
+    assert slots[0].weekday == 0
+    assert slots[0].is_active is True
+
+
+# ── Level add/remove follows the schedule (kontrak §1) ──────────────────────
+
+
+@pytest.mark.asyncio
+async def test_level_added_to_schedule_program_gets_a_slot_automatically(test_db):
+    from app.schemas.training import ProgramCreate, ProgramUpdate, ScheduleIn
+
+    tier = await _tier(test_db)
+    lv1 = await _level(test_db, tier)
+    lv2 = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    create = ProgramCreate(
+        name=_name("Grow"), level_ids=[lv1.id],
+        schedule=ScheduleIn(days=[0], start_time=time(16), end_time=time(18), venue_id=venue.id),
+    )
+    row = await training_service.create_program(test_db, create)
+    await test_db.commit()
+
+    row = await training_service.update_program(
+        test_db, row.id,
+        ProgramUpdate(level_ids=[lv1.id, lv2.id], schedule=ScheduleIn(days=[0], start_time=time(16), end_time=time(18), venue_id=venue.id)),
+    )
+    await test_db.commit()
+    slots = (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == row.id, ProgramSlot.is_active.is_(True)))).scalars().all()
+    assert {s.class_level_id for s in slots} == {lv1.id, lv2.id}
+    # The new level gets the program's default time, no override.
+    new_slot = next(s for s in slots if s.class_level_id == lv2.id)
+    assert (new_slot.start_time, new_slot.end_time) == (time(16), time(18))
+
+
+@pytest.mark.asyncio
+async def test_level_removed_from_schedule_program_deactivates_its_slot(test_db):
+    program_id, lv_id, venue_id = await _program_with_generated_sessions(test_db, weekday=1)
+    from app.schemas.training import ProgramUpdate, ScheduleIn
+
+    await training_service.update_program(
+        test_db, program_id,
+        ProgramUpdate(level_ids=[], schedule=ScheduleIn(days=[1], start_time=time(10), end_time=time(12), venue_id=venue_id)),
+    )
+    await test_db.commit()
+    slots = (await test_db.execute(select(ProgramSlot).where(ProgramSlot.program_id == program_id))).scalars().all()
+    assert len(slots) == 1
+    assert slots[0].is_active is False  # kept: it already has a session
+
+
+# ── Sabotage: a blind "row.slots = slots" replace must fail these ──────────
+
+
+@pytest.mark.asyncio
+async def test_sabotage_blind_slot_replace_would_violate_the_sessions_fk(test_db):
+    """If `_apply_slots_safely` regressed to the old `row.slots = slots`
+    blind replace, deleting a slot with a generated session would hit
+    training_sessions.program_slot_id ondelete=RESTRICT. This test commits
+    (not just flushes) after the schedule update specifically so a
+    regression surfaces as a real IntegrityError, not a lazily-deferred one.
+    """
+    program_id, _lv, _venue = await _program_with_generated_sessions(test_db)
+    from app.schemas.training import ProgramUpdate, ScheduleIn
+
+    # Drop the only day: under the safe path the slot is deactivated; a
+    # blind replace would try to delete it and raise IntegrityError here.
+    await training_service.update_program(
+        test_db, program_id, ProgramUpdate(schedule=ScheduleIn(days=[], start_time=None, end_time=None))
+    )
+    await test_db.commit()  # would raise under a blind replace
+
+
+@pytest.mark.asyncio
+async def test_sabotage_everyone_sharing_the_majority_time_shows_no_fake_overrides(test_db):
+    """If the majority-time tie-break or the override diff were wrong,
+    every level sharing the same time would spuriously show up as an
+    "override" (kontrak §1: overrides = levels that DIFFER)."""
+    from app.schemas.training import ProgramCreate, ScheduleIn
+
+    tier = await _tier(test_db)
+    a = await _level(test_db, tier)
+    b = await _level(test_db, tier)
+    c = await _level(test_db, tier)
+    venue = await _venue(test_db)
+    await test_db.commit()
+    create = ProgramCreate(
+        name=_name("Uniform"), level_ids=[a.id, b.id, c.id],
+        schedule=ScheduleIn(days=[0, 3], start_time=time(16), end_time=time(18), venue_id=venue.id),
+    )
+    row = await training_service.create_program(test_db, create)
+    out = training_service.program_out(row)
+    assert out["schedule"]["overrides"] == []

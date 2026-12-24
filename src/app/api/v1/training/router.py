@@ -145,7 +145,10 @@ async def list_coaches(db: AsyncSession = Depends(get_db), _: dict = Depends(REA
 async def list_levels(db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
     rows = await service.list_rows(db, ClassLevel)
     counts = await service.member_counts(db)
-    return SuccessResponse(data=[service.level_out(r, counts.get(r.id, 0)) for r in rows])
+    schedules = await service.level_program_schedules(db, [r.id for r in rows])
+    return SuccessResponse(
+        data=[service.level_out(r, counts.get(r.id, 0), schedules.get(r.id, [])) for r in rows]
+    )
 
 
 @router.post(
@@ -173,7 +176,10 @@ async def update_level(
     row = await service.update_level(db, row_id, payload)
     await _audit(db, request, user, "update", "class-levels", row_id, (row,))
     counts = await service.member_counts(db, [row_id])
-    return SuccessResponse(data=service.level_out(row, counts.get(row_id, 0)))
+    schedules = await service.level_program_schedules(db, [row_id])
+    return SuccessResponse(
+        data=service.level_out(row, counts.get(row_id, 0), schedules.get(row_id, []))
+    )
 
 
 @router.delete("/class-levels/{row_id}", response_model=SuccessResponse[dict])
@@ -193,7 +199,8 @@ async def delete_level(
 
 @router.get("/programs", response_model=SuccessResponse[list[ProgramResponse]])
 async def list_programs(db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
-    return SuccessResponse(data=await service.list_rows(db, Program))
+    rows = await service.list_rows(db, Program)
+    return SuccessResponse(data=[service.program_out(r) for r in rows])
 
 
 @router.post("/programs", response_model=SuccessResponse[ProgramResponse], status_code=201)
@@ -205,7 +212,7 @@ async def create_program(
 ):
     row = await service.create_program(db, payload)
     await _audit(db, request, user, "create", "programs", row.id, (row,))
-    return SuccessResponse(data=row)
+    return SuccessResponse(data=service.program_out(row))
 
 
 @router.patch("/programs/{row_id}", response_model=SuccessResponse[ProgramResponse])
@@ -218,7 +225,7 @@ async def update_program(
 ):
     row = await service.update_program(db, row_id, payload)
     await _audit(db, request, user, "update", "programs", row_id, (row,))
-    return SuccessResponse(data=row)
+    return SuccessResponse(data=service.program_out(row))
 
 
 @router.delete("/programs/{row_id}", response_model=SuccessResponse[dict])
