@@ -17,6 +17,11 @@ report too):
 - A concurrent same-cell score write is last-write-wins (contract
   §Concurrency note), implemented as upsert-by-select-then-update with the
   unique constraint as the real guarantee under a SAVEPOINT.
+- The roster snapshot (`_roster`) reflects active membership AT THE TIME
+  the session is first opened, not membership as of `session.date` — a
+  session opened late (e.g. the dashboard's "today" catching up on a
+  skipped week) rosters whoever is active right now, not who was active
+  back on that date.
 """
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -165,6 +170,16 @@ async def ensure_week(db: AsyncSession, monday: date) -> None:
 # ── Roster / assignment (contract decisions 1-2, 4) ──────────────────────────
 
 async def _roster(db: AsyncSession, session: TrainingSession) -> list[Athlete]:
+    """Active members of the session's level/program, read live.
+
+    Deliberately NOT "active as of session.date": called only at the
+    moment the session is opened/started or re-opened for a late-joiner
+    check (contract decision 2), this always reads the CURRENT status. A
+    session generated for a past date, opened only today, gets today's
+    roster — someone who went on cuti since then is excluded even though
+    they were active back on session.date (see
+    test_roster_snapshot_uses_status_at_open_time_not_session_date).
+    """
     stmt = select(Athlete).where(Athlete.status == "active", Athlete.program_id == session.program_id)
     if session.class_level_id is not None:
         stmt = stmt.where(Athlete.level_id == session.class_level_id)
@@ -216,6 +231,104 @@ async def _assigned_coach_ids(db: AsyncSession, session: TrainingSession) -> set
             ).scalars()
         )
     return out
+
+
+async def _assigned_coach_ids_bulk(
+    db: AsyncSession, sessions: list[TrainingSession],
+) -> dict[uuid.UUID, set[uuid.UUID]]:
+    """Same rule as `_assigned_coach_ids`, batched for a whole list of
+    sessions (week_list, coach_dashboard): a handful of queries total
+    instead of one call's worth per session (N+1 fixed per review)."""
+    if not sessions:
+        return {}
+
+    # Roster level(s) per session: specific-level sessions already know
+    # theirs; all-level sessions need one shared lookup of each distinct
+    # (program, level) with an active member, keyed by program.
+    level_ids_by_session: dict[uuid.UUID, set[uuid.UUID]] = {}
+    all_level_programs = {s.program_id for s in sessions if s.class_level_id is None}
+    program_to_levels: dict[uuid.UUID, set[uuid.UUID]] = {}
+    if all_level_programs:
+        rows = (
+            await db.execute(
+                select(Athlete.program_id, Athlete.level_id).where(
+                    Athlete.status == "active", Athlete.program_id.in_(all_level_programs),
+                    Athlete.level_id.is_not(None),
+                ).distinct()
+            )
+        ).all()
+        for program_id, level_id in rows:
+            program_to_levels.setdefault(program_id, set()).add(level_id)
+    for s in sessions:
+        if s.class_level_id is not None:
+            level_ids_by_session[s.id] = {s.class_level_id}
+        else:
+            level_ids_by_session[s.id] = program_to_levels.get(s.program_id, set())
+
+    all_level_ids = set().union(*level_ids_by_session.values()) if level_ids_by_session else set()
+
+    # Plan-session coaches, keyed by the matched plan session.
+    plan_session_ids = {s.plan_session_id for s in sessions if s.plan_session_id is not None}
+    plan_to_coaches: dict[uuid.UUID, set[uuid.UUID]] = {}
+    if plan_session_ids:
+        rows = (
+            await db.execute(
+                select(PlanSessionCoach.session_id, PlanSessionCoach.user_id).where(
+                    PlanSessionCoach.session_id.in_(plan_session_ids)
+                )
+            )
+        ).all()
+        plan_to_users: dict[uuid.UUID, set[uuid.UUID]] = {}
+        all_user_ids: set[uuid.UUID] = set()
+        for plan_session_id, user_id in rows:
+            plan_to_users.setdefault(plan_session_id, set()).add(user_id)
+            all_user_ids.add(user_id)
+        if all_user_ids:
+            coach_rows = (
+                await db.execute(select(CoachProfile.id, CoachProfile.user_id).where(CoachProfile.user_id.in_(all_user_ids)))
+            ).all()
+            user_to_coach = {user_id: coach_id for coach_id, user_id in coach_rows}
+            for plan_session_id, user_ids in plan_to_users.items():
+                plan_to_coaches[plan_session_id] = {
+                    user_to_coach[u] for u in user_ids if u in user_to_coach
+                }
+
+    # class_level_coaches and assisted-levels, keyed by level.
+    level_to_coaches: dict[uuid.UUID, set[uuid.UUID]] = {}
+    level_to_assistants: dict[uuid.UUID, set[uuid.UUID]] = {}
+    if all_level_ids:
+        rows = (
+            await db.execute(
+                select(ClassLevelCoach.class_level_id, ClassLevelCoach.coach_profile_id).where(
+                    ClassLevelCoach.class_level_id.in_(all_level_ids)
+                )
+            )
+        ).all()
+        for level_id, coach_id in rows:
+            level_to_coaches.setdefault(level_id, set()).add(coach_id)
+        rows = (
+            await db.execute(
+                select(CoachAssistedLevel.class_level_id, CoachAssistedLevel.coach_id).where(
+                    CoachAssistedLevel.class_level_id.in_(all_level_ids)
+                )
+            )
+        ).all()
+        for level_id, coach_id in rows:
+            level_to_assistants.setdefault(level_id, set()).add(coach_id)
+
+    result: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for s in sessions:
+        level_ids = level_ids_by_session[s.id]
+        out: set[uuid.UUID] = set()
+        if s.plan_session_id is not None:
+            out |= plan_to_coaches.get(s.plan_session_id, set())
+        if not out:
+            for lvl in level_ids:
+                out |= level_to_coaches.get(lvl, set())
+        for lvl in level_ids:
+            out |= level_to_assistants.get(lvl, set())
+        result[s.id] = out
+    return result
 
 
 async def _get_session_for_actor(
@@ -654,9 +767,17 @@ async def send(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID) -> N
     if session is None:
         raise _error("NOT_FOUND", "Sesi tidak ditemukan", 404)
     assigned = await _assigned_coach_ids(db, session)
+    can_manage = await _has_permission(db, user_id, "sessions.manage")
     coach_profile_id = await _actor_coach_profile_id(db, user_id)
-    if coach_profile_id is None or coach_profile_id not in assigned:
+    is_assigned = coach_profile_id is not None and coach_profile_id in assigned
+    if not can_manage and not is_assigned:
+        # Hidden entirely, same as every other row-level check (contract
+        # §Permissions): a coach with no view of the session at all.
         raise _error("NOT_FOUND", "Sesi tidak ditemukan", 404)
+    if not is_assigned:
+        # Visible (sessions.manage) but SEND is still only for coaches on
+        # duty — Head Coach/admin do not send someone else's report.
+        raise _error("FORBIDDEN", "Anda tidak bertugas di sesi ini.", 403)
     if session.status == "diliburkan":
         raise _error("SESSION_CANCELLED", "Sesi ini diliburkan.", 409)
     if session.status == "terkirim":
@@ -738,9 +859,10 @@ async def week_list(db: AsyncSession, user_id: uuid.UUID, monday: date, mine: bo
     ).scalars().all()
     can_manage = await _has_permission(db, user_id, "sessions.manage")
     coach_profile_id = await _actor_coach_profile_id(db, user_id)
+    assigned_map = await _assigned_coach_ids_bulk(db, sessions)
     out = []
     for s in sessions:
-        assigned = await _assigned_coach_ids(db, s)
+        assigned = assigned_map.get(s.id, set())
         is_mine = coach_profile_id is not None and coach_profile_id in assigned
         if not can_manage and not is_mine:
             continue
@@ -953,8 +1075,9 @@ async def coach_dashboard(db: AsyncSession, user_id: uuid.UUID) -> dict:
         )
     ).scalars().all()
     my_week = []
+    assigned_map = await _assigned_coach_ids_bulk(db, all_week)
     for s in all_week:
-        assigned = await _assigned_coach_ids(db, s)
+        assigned = assigned_map.get(s.id, set())
         if coach_profile_id in assigned:
             my_week.append(s)
 

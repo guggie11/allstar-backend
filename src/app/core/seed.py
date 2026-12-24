@@ -354,8 +354,11 @@ async def seed_role_permissions(db: AsyncSession) -> None:
         "parent": REGISTRANT_ROLE_PERMISSIONS,
         "athlete": REGISTRANT_ROLE_PERMISSIONS,
         # "admin" bila ada (contract pendaftaran-a-api.md): no such role is
-        # seeded by this app yet, so this is a no-op until one exists —
-        # the loop below skips any role_slug missing from `roles`.
+        # seeded by this app yet, so this is a no-op until one exists — the
+        # loop below skips any role_slug missing from `roles`. Today the
+        # "admin" capability is "super-admin", which bypasses every
+        # require_permission() check (see api/deps.py's checker) and so
+        # never needs entries here at all.
         "admin": ["registration.review", "members.read", "members.update", "sessions.manage"],
     }
 
