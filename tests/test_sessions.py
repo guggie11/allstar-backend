@@ -868,3 +868,231 @@ async def test_audit_never_stores_raw_reason_or_note_text(async_client, test_db,
         blob = str(row.new_value)
         assert secret not in blob
         assert "reason_length" in blob
+
+
+# ── M1 (review): manage-only (not assigned) sees/diliburkan, 403 on edits ───
+
+@pytest.mark.asyncio
+async def test_manage_only_user_can_view_and_diliburkan_but_not_edit(async_client, test_db, world):
+    """Head Coach / super-admin (sessions.manage) who is NOT one of the
+    session's assigned coaches: GET and POST diliburkan work (manage is a
+    view+cancel right), every other action is 403 FORBIDDEN (acting on duty
+    is still only for the assigned coaches)."""
+    sid = await _session_id(test_db, world)
+    aid = world["athletes"][0].id
+    headers = world["hc_headers"]
+
+    seen = await async_client.get(f"{API}/{sid}", headers=headers)
+    assert seen.status_code == 200, seen.text
+    assert seen.json()["data"]["can_manage"] is True
+    assert seen.json()["data"]["is_assigned"] is False
+
+    calls = [
+        ("post", f"{API}/{sid}/athletes/{aid}/checkin", {"status": "hadir"}),
+        ("post", f"{API}/{sid}/athletes/{aid}/checkin/undo", None),
+        ("post", f"{API}/{sid}/athletes/{aid}/izin", {"reason": "sakit"}),
+        ("post", f"{API}/{sid}/athletes/{aid}/scores", {"scores": [{"material_id": str(world["material"].id), "score": 3}]}),
+        ("post", f"{API}/{sid}/coach/checkin", None),
+        ("post", f"{API}/{sid}/coach/checkout", None),
+        ("post", f"{API}/{sid}/coach/undo", None),
+        ("patch", f"{API}/{sid}/note", {"note": "x"}),
+        ("post", f"{API}/{sid}/send", None),
+    ]
+    for method, url, body in calls:
+        fn = getattr(async_client, method)
+        res = await (fn(url, json=body, headers=headers) if body is not None else fn(url, headers=headers))
+        assert res.status_code == 403, f"{method} {url}: {res.text}"
+        assert res.json()["error"]["code"] == "FORBIDDEN"
+
+    cancelled = await async_client.post(f"{API}/{sid}/diliburkan", json={"reason": "Hujan"}, headers=headers)
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["data"]["status"] == "diliburkan"
+
+
+@pytest.mark.asyncio
+async def test_sabotage_removing_the_is_assigned_guard_breaks_the_manage_only_test(async_client, test_db, world):
+    """Verifies the guard in `_assigned_guard` actually does the work above
+    by removing it and checking the manage-only user's edit now succeeds
+    (it must not) — then restoring it."""
+    sid = await _session_id(test_db, world)
+    aid = world["athletes"][0].id
+    headers = world["hc_headers"]
+
+    original = service._assigned_guard
+
+    async def _unguarded(db, session_id, user_id):
+        sess, _can_manage, assigned, _cpid, _is_assigned = await service._get_session_for_actor(
+            db, session_id, user_id
+        )
+        service._check_editable(sess)
+        return sess, assigned
+
+    service._assigned_guard = _unguarded
+    try:
+        res = await async_client.post(
+            f"{API}/{sid}/athletes/{aid}/checkin", json={"status": "hadir"}, headers=headers
+        )
+        assert res.status_code == 200, (
+            "sabotage check failed: removing the is_assigned guard should have let "
+            f"the manage-only user check in, got {res.status_code} instead"
+        )
+    finally:
+        service._assigned_guard = original
+
+    # Restored: the same call is 403 again.
+    res_after = await async_client.post(
+        f"{API}/{sid}/athletes/{aid}/checkin/undo", headers=headers
+    )
+    assert res_after.status_code == 403, res_after.text
+
+
+# ── M2 (review): roster reflects status at open-time, not session.date ─────
+
+@pytest.mark.asyncio
+async def test_roster_snapshot_uses_status_at_open_time_not_session_date(async_client, test_db, world):
+    """A session dated last week, opened only today: the roster is who is
+    active TODAY, not who was active back on session.date — a member put
+    on cuti in between is excluded even though they were active that week."""
+    past_monday = _monday(world["session_date"]) - timedelta(days=28)
+    past_date = past_monday + timedelta(days=world["slot"].weekday)
+    past_slot = ProgramSlot(
+        id=uuid.uuid4(), program_id=world["program"].id, weekday=world["slot"].weekday,
+        start_time=world["slot"].start_time, end_time=world["slot"].end_time, class_level_id=world["level"].id,
+    )
+    test_db.add(past_slot)
+    await test_db.commit()
+
+    await service.ensure_week(test_db, past_monday)
+    row = (
+        await test_db.execute(
+            select(TrainingSession).where(TrainingSession.program_slot_id == past_slot.id, TrainingSession.date == past_date)
+        )
+    ).scalar_one()
+
+    a1 = world["athletes"][0]
+    db_athlete = await test_db.get(Athlete, a1.id)
+    assert db_athlete.status == "active"  # active back then AND right now, until the next line
+    db_athlete.status = "cuti"
+    await test_db.commit()
+
+    # First open happens only now (today), well after past_date.
+    res = await async_client.get(f"{API}/{row.id}", headers=world["coach_headers"])
+    assert res.status_code == 200, res.text
+    names = {a["name"] for a in res.json()["data"]["athletes"]}
+    assert a1.name not in names, "roster must use status at open-time, not status as of session.date"
+
+    db_athlete.status = "active"
+    await test_db.commit()
+
+
+# ── M3 (review): week_list / dashboard do not N+1 per session ──────────────
+
+@pytest.mark.asyncio
+async def test_assigned_coach_ids_bulk_query_count_does_not_grow_with_session_count(async_client, test_db, world):
+    """Isolates the fix from ensure_week's own (unrelated, O(slot count))
+    generation cost: compares `_assigned_coach_ids_bulk` alone against 1 vs
+    several already-generated sessions."""
+    from tests.conftest import test_engine
+
+    monday = _monday(world["session_date"])
+    await service.ensure_week(test_db, monday)
+
+    for weekday in (0, 1, 2, 3):
+        test_db.add(ProgramSlot(
+            id=uuid.uuid4(), program_id=world["program"].id, weekday=weekday, start_time=time(8, 0),
+            end_time=time(9, 0), class_level_id=None,  # all-level slots, to exercise that branch too
+        ))
+    await test_db.commit()
+    await service.ensure_week(test_db, monday)  # generate the extra slots' sessions up front, unmeasured
+
+    all_sessions = (
+        await test_db.execute(
+            select(TrainingSession).where(
+                TrainingSession.program_id == world["program"].id,
+                TrainingSession.date >= monday, TrainingSession.date <= monday + timedelta(days=6),
+            )
+        )
+    ).scalars().all()
+    assert len(all_sessions) >= 5, "need few-vs-many to actually differ"
+
+    # Both subsets must exercise the SAME query branches (a plan-matched
+    # specific-level session AND an all-level one) — otherwise "few" vs
+    # "many" differ because of which branches fire, not because of N+1.
+    specific = next(s for s in all_sessions if s.class_level_id == world["level"].id)
+    all_level = [s for s in all_sessions if s.class_level_id is None]
+    few_subset = [specific, all_level[0]]
+    many_subset = all_sessions
+
+    counts = {}
+    for label, subset in (("few", few_subset), ("many", many_subset)):
+        statements = []
+
+        def _count(conn, cursor, statement, parameters, context, executemany, _acc=statements):
+            _acc.append(statement)
+
+        from sqlalchemy import event
+
+        event.listen(test_engine.sync_engine, "before_cursor_execute", _count)
+        try:
+            await service._assigned_coach_ids_bulk(test_db, subset)
+        finally:
+            event.remove(test_engine.sync_engine, "before_cursor_execute", _count)
+        counts[label] = len(statements)
+
+    assert counts["few"] > 0
+    assert counts["many"] == counts["few"], (
+        f"query count grew with session count: {counts} — _assigned_coach_ids_bulk regressed to N+1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_week_list_query_count_is_bounded_once_sessions_already_exist(async_client, test_db, world):
+    """End-to-end check on week_list itself. Absolute counts are noisy (the
+    shared test DB can have other tests' active program slots lazily
+    generating sessions too), so this compares the DELTA from adding 4 more
+    real sessions to the SAME week — ensure_week's unrelated global
+    slot-scan cost is identical in both measurements, so a per-session
+    assigned-coach lookup leaking back in shows up as a large jump."""
+    from sqlalchemy import event
+
+    from tests.conftest import test_engine
+
+    monday = _monday(world["session_date"])
+    await service.ensure_week(test_db, monday)
+
+    async def _measured_week_list():
+        statements = []
+
+        def _listener(conn, cursor, statement, parameters, context, executemany, _acc=statements):
+            _acc.append(statement)
+
+        event.listen(test_engine.sync_engine, "before_cursor_execute", _listener)
+        try:
+            await service.week_list(test_db, world["coach_user"].id, monday, mine=False)
+        finally:
+            event.remove(test_engine.sync_engine, "before_cursor_execute", _listener)
+        return len(statements)
+
+    before_count = await _measured_week_list()
+
+    level2 = ClassLevel(
+        id=uuid.uuid4(), name=f"SL level {uuid.uuid4().hex[:6]}", tier_id=world["level"].tier_id, order_index=1,
+    )
+    test_db.add(level2)
+    await test_db.flush()
+    world["program"].levels = [*world["program"].levels, level2]
+    for weekday in (0, 1, 2, 3):
+        test_db.add(ProgramSlot(
+            id=uuid.uuid4(), program_id=world["program"].id, weekday=weekday, start_time=time(8, 0),
+            end_time=time(9, 0), class_level_id=level2.id,
+        ))
+    await test_db.commit()
+    await service.ensure_week(test_db, monday)  # generate the 4 new sessions, unmeasured
+
+    after_count = await _measured_week_list()
+
+    delta = after_count - before_count
+    assert delta < 8, (
+        f"adding 4 sessions grew week_list's query count by {delta} — "
+        "looks like _assigned_coach_ids_bulk regressed to one call per session"
+    )
