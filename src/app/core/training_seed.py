@@ -134,6 +134,13 @@ async def seed_training(db: AsyncSession) -> None:
             # chosen yet — both show no slots, but with different text
             # (kontrak kelola-pelatihan-v7.md §1).
             schedule_by_appointment=(name == "Privat"),
+            # Keuangan Tahap 1 — Tarif (kontrak tarif.md, owner fix): the
+            # tariff matrix only prices Weekday/Weekend/Privat. Fun Holiday
+            # and Street Rolling are per-participant "biaya lain" instead
+            # (kind seasonal/event already defaults to False); "Latihan
+            # bersama semua level" is `kind='regular'` but is explicitly
+            # NOT billed separately — it is part of Weekday/Weekend.
+            billed_monthly=(kind in ("regular", "private") and name != "Latihan bersama semua level"),
             all_slots=[
                 ProgramSlot(
                     weekday=day, start_time=start, end_time=end,

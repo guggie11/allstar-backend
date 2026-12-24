@@ -777,6 +777,13 @@ async def create_program(db: AsyncSession, payload) -> Program:
     row = Program(order_index=await _next_order(db, Program))
     _apply(row, payload, set(payload.model_fields_set) | {"name"}, skip=("slots", "level_ids", "schedule"))
 
+    # Keuangan Tahap 1 — Tarif (kontrak tarif.md, owner fix): derived from
+    # `kind` only when the caller did not say so explicitly — "regular" and
+    # "private" are billed monthly by default, "seasonal"/"event" (Fun
+    # Holiday, Street Rolling) are per-participant fees instead.
+    if "billed_monthly" not in payload.model_fields_set:
+        row.billed_monthly = row.kind in ("regular", "private")
+
     # "Privat" (kontrak §M4): always "Sesuai janji" unless the caller sends
     # its own schedule/slots explicitly — nobody picks fixed days for it in
     # the design, and a brand-new Privat program must not silently inherit

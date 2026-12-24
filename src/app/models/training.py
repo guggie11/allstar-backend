@@ -182,6 +182,15 @@ class Program(_Reference, Base, TimestampMixin):
     kind: Mapped[str] = mapped_column(
         String(20), default="regular", server_default="regular", nullable=False
     )
+    #: Keuangan Tahap 1 — Tarif (kontrak tarif.md, owner fix 25 Des 2026): a
+    #: program the monthly tariff matrix prices at all. "Latihan bersama
+    #: semua level" is `kind='regular'` but is NOT billed separately — it is
+    #: part of Weekday/Weekend — so this can't be derived from `kind` alone
+    #: at read time; it is its own flag, defaulted from `kind` only once, at
+    #: creation (service.create_program), and toggleable afterwards.
+    billed_monthly: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
 
     # Which classes may join. A slot without a class meets with all of them.
     levels: Mapped[list["ClassLevel"]] = relationship(

@@ -92,8 +92,12 @@ async def _level(test_db, *, name=None) -> ClassLevel:
     return lv
 
 
-async def _program(test_db, *, levels: list[ClassLevel], name=None) -> Program:
-    p = Program(id=uuid.uuid4(), name=name or _name("FinProg"), kind="regular", order_index=0)
+async def _program(test_db, *, levels: list[ClassLevel], name=None, kind="regular", billed_monthly=None) -> Program:
+    p = Program(id=uuid.uuid4(), name=name or _name("FinProg"), kind=kind, order_index=0)
+    # Mirror training/service.py's create_program default (not exercised
+    # here since this helper writes the ORM row directly, bypassing the
+    # service layer): regular/private billed by default, else not.
+    p.billed_monthly = billed_monthly if billed_monthly is not None else kind in ("regular", "private")
     test_db.add(p)
     await test_db.flush()
     for lv in levels:
@@ -627,3 +631,107 @@ async def test_seed_menu_has_keuangan_gated_on_finance_read(test_db):
     ).scalar_one_or_none()
     assert menu is not None
     assert menu.required_permission == "finance.read"
+
+
+# ── billed_monthly (owner fix 25 Des 2026) ──────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_seasonal_and_event_programs_are_excluded_by_default(test_db):
+    """Fun Holiday (seasonal) / Street Rolling (event): per-participant fee,
+    never in the monthly tariff matrix, with no explicit override needed."""
+    level = await _level(test_db)
+    seasonal = await _program(test_db, levels=[level], kind="seasonal", name=_name("FinProg funholiday"))
+    event = await _program(test_db, levels=[level], kind="event", name=_name("FinProg streetrolling"))
+
+    pairs = await finance_service._open_pairs(test_db)
+    ids = {p.id for p, _lv in pairs}
+    assert seasonal.id not in ids
+    assert event.id not in ids
+
+
+@pytest.mark.asyncio
+async def test_sabotage_a_regular_program_with_billed_monthly_false_is_excluded(test_db):
+    """Sabotage check: 'Latihan bersama semua level' is kind='regular' but
+    must stay OUT of the tariff matrix — billed_monthly, not kind, decides."""
+    level = await _level(test_db)
+    folded_in = await _program(
+        test_db, levels=[level], kind="regular", billed_monthly=False,
+        name=_name("FinProg latihan-bersama"),
+    )
+    billed_regular = await _program(test_db, levels=[level], kind="regular")
+
+    pairs = await finance_service._open_pairs(test_db)
+    ids = {p.id for p, _lv in pairs}
+    assert folded_in.id not in ids
+    assert billed_regular.id in ids
+
+
+@pytest.mark.asyncio
+async def test_private_program_is_billed_monthly_by_default(test_db):
+    level = await _level(test_db)
+    privat = await _program(test_db, levels=[level], kind="private")
+    pairs = await finance_service._open_pairs(test_db)
+    assert privat.id in {p.id for p, _lv in pairs}
+
+
+@pytest.mark.asyncio
+async def test_seed_training_sets_billed_monthly_per_program(test_db):
+    """The real prod program set (contract owner fix): Weekday/Weekend/
+    Privat billed, Fun Holiday/Street Rolling not, and 'Latihan bersama
+    semua level' explicitly folded into Weekday/Weekend despite being
+    kind='regular'."""
+    await seed_training(test_db)
+    rows = {p.name: p for p in (await test_db.execute(select(Program))).scalars().all()}
+
+    assert rows["Reguler Weekday"].billed_monthly is True
+    assert rows["Reguler Weekend"].billed_monthly is True
+    assert rows["Privat"].billed_monthly is True
+    assert rows["Fun Holiday"].billed_monthly is False
+    assert rows["Street Rolling"].billed_monthly is False
+    assert rows["Latihan bersama semua level"].billed_monthly is False
+    assert rows["Latihan bersama semua level"].kind == "regular"  # still regular, just not billed
+
+
+@pytest.mark.asyncio
+async def test_toggling_billed_monthly_via_training_update_endpoint(async_client, test_db, actor):
+    """Kelola pelatihan can flip the flag later (contract: 'expose it ...
+    so Kelola pelatihan can toggle it later')."""
+    from app.core.seed import seed_permissions, seed_roles
+    from app.models.rbac import Permission, RolePermission, UserRole
+
+    await seed_permissions(test_db)
+    await seed_roles(test_db)
+
+    headers, user = await actor(perms=("finance.read", "finance.update"))
+    # Give the same actor training.update too, so one session can both
+    # toggle the program and read the tariff matrix.
+    perm = (
+        await test_db.execute(select(Permission).where(Permission.slug == "training.update"))
+    ).scalar_one()
+    role_id = (
+        await test_db.execute(select(UserRole.role_id).where(UserRole.user_id == user.id))
+    ).scalar_one()
+    test_db.add(RolePermission(role_id=role_id, permission_id=perm.id))
+    await test_db.commit()
+
+    level = await _level(test_db)
+    program = await _program(test_db, levels=[level])  # billed_monthly=True by default
+    assert program.id in {p.id for p, _lv in (await finance_service._open_pairs(test_db))}
+
+    res = await async_client.patch(
+        f"/api/v1/training/programs/{program.id}", json={"billed_monthly": False}, headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["billed_monthly"] is False
+
+    pairs = await finance_service._open_pairs(test_db)
+    assert program.id not in {p.id for p, _lv in pairs}
+
+    res = await async_client.patch(
+        f"/api/v1/training/programs/{program.id}", json={"billed_monthly": True}, headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["billed_monthly"] is True
+    pairs = await finance_service._open_pairs(test_db)
+    assert program.id in {p.id for p, _lv in pairs}

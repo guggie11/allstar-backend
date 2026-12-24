@@ -115,8 +115,14 @@ def _classify(
 async def _open_pairs(db: AsyncSession) -> list[tuple[Program, ClassLevel]]:
     """(program, class level) pairs the program opens for (contract §Domain).
 
-    A pair is open iff the class level is one of the program's explicit
-    `levels` (training_program_levels) and both sides are active. An empty
+    A pair is open iff the program is billed monthly (contract tarif.md,
+    owner fix 25 Des 2026: only Weekday/Weekend/Privat belong in the
+    tariff matrix — Fun Holiday and Street Rolling are per-participant
+    "biaya lain", and "Latihan bersama semua level" is folded into
+    Weekday/Weekend, not billed on its own, despite being `kind='regular'`
+    — hence a dedicated `billed_monthly` flag rather than deriving from
+    `kind`), the class level is one of the program's explicit `levels`
+    (training_program_levels), and both sides are active. An empty
     `program.levels` means the program lists no classes at all — nothing is
     open for it; `training_program_levels` is the one explicit allow-list
     this schema has (ProgramSlot's NULL class_level_id is a different,
@@ -125,7 +131,9 @@ async def _open_pairs(db: AsyncSession) -> list[tuple[Program, ClassLevel]]:
     """
     programs = (
         await db.execute(
-            select(Program).where(Program.is_active.is_(True)).order_by(Program.order_index, Program.name)
+            select(Program)
+            .where(Program.is_active.is_(True), Program.billed_monthly.is_(True))
+            .order_by(Program.order_index, Program.name)
         )
     ).scalars().all()
     pairs: list[tuple[Program, ClassLevel]] = []
