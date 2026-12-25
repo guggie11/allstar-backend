@@ -442,10 +442,12 @@ SEED_MENUS = [
      "parent": None, "order_index": -2, "required_permission": "sessions.read"},
     {"label": "Sesi latihan", "path": "/sesi-latihan", "icon": "CalendarCheck",
      "parent": None, "order_index": -1, "required_permission": "sessions.read"},
-    # Keuangan Tahap 1 — Tarif (kontrak tarif.md): only the Tarif tab exists
-    # so far, hence pointing straight at /keuangan/tarif rather than a
-    # Keuangan landing page with no other tab to show yet.
-    {"label": "Keuangan", "path": "/keuangan/tarif", "icon": "Wallet",
+    # Keuangan Tahap 2 — Kelola iuran (kontrak kelola-iuran.md): the Tarif
+    # tab now has a sibling ("Iuran anggota"); the menu row points at the
+    # new default tab, same idempotent-by-path upsert as every other entry
+    # here (seed_menus below also patches an existing row's path — see its
+    # docstring).
+    {"label": "Keuangan", "path": "/keuangan/iuran", "icon": "Wallet",
      "parent": None, "order_index": 9, "required_permission": "finance.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
@@ -464,6 +466,16 @@ SEED_MENUS = [
 ]
 
 
+#: Paths renamed since an earlier release (kontrak kelola-iuran.md: "seed
+#: idempotent update of the existing menu row path"): an existing
+#: deployment's row is migrated in place (same id, same role grants —
+#: nothing else references a menu by id, only by path) rather than left
+#: behind as an orphan while a second row is inserted for the new path.
+SEED_MENU_RENAMES = {
+    "/keuangan/tarif": "/keuangan/iuran",
+}
+
+
 async def seed_menus(db: AsyncSession) -> None:
     """Create the default menu, matching on path so it never duplicates.
 
@@ -477,6 +489,18 @@ async def seed_menus(db: AsyncSession) -> None:
         for m in (await db.execute(select(Menu))).scalars().all()
         if m.path
     }
+
+    for old_path, new_path in SEED_MENU_RENAMES.items():
+        if new_path in existing:
+            continue
+        old_menu = existing.get(old_path)
+        if old_menu is None:
+            continue
+        old_menu.path = new_path
+        await db.commit()
+        await db.refresh(old_menu)
+        del existing[old_path]
+        existing[new_path] = old_menu
 
     # Parents first: a child cannot reference an id that does not exist yet.
     for entry in sorted(SEED_MENUS, key=lambda e: e["parent"] is not None):

@@ -1,12 +1,15 @@
 """Keuangan Tahap 1 — Tarif (kontrak tarif.md): request/response schemas."""
 import uuid
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from app.schemas.common import UTCDateTime
 
 MAX_PRICE = 100_000_000
+
+InvoiceStatus = Literal["belum", "lunas", "dispensasi"]
 
 
 class PriceIn(BaseModel):
@@ -95,3 +98,162 @@ class ScheduleResultOut(BaseModel):
 class CancelResultOut(BaseModel):
     id: uuid.UUID
     status: str
+
+
+# ── Keuangan Tahap 2 — Kelola iuran (kontrak kelola-iuran.md) ───────────────
+
+
+class InvoiceLevelRef(BaseModel):
+    id: uuid.UUID
+    name: str
+
+
+class InvoiceProgramRef(BaseModel):
+    id: uuid.UUID
+    name: str
+
+
+class InvoiceRowOut(BaseModel):
+    """One row of the status table (contract §API `GET /invoices`)."""
+
+    id: uuid.UUID
+    athlete_id: uuid.UUID
+    reg_no: str | None
+    name: str
+    initials: str
+    level: InvoiceLevelRef | None
+    program: InvoiceProgramRef | None
+    amount: int
+    status: InvoiceStatus
+    #: computed: status == 'belum' and club_today() > due_date.
+    overdue: bool
+    note: str
+    last_reminded_at: date | None
+
+
+class ArrearsRowOut(BaseModel):
+    """One \"Tunggakan\" row: an athlete with earlier months still `belum`
+    (contract: \"sorted months desc then amount desc\")."""
+
+    athlete_id: uuid.UUID
+    name: str
+    level: str | None
+    months: list[str]
+    amount: int
+
+
+class MonthlyRateOut(BaseModel):
+    month: date
+    label: str
+    lunas_pct: int
+    belum_pct: int
+
+
+class StatusCountsOut(BaseModel):
+    all: int
+    belum: int
+    lunas: int
+    dispensasi: int
+
+
+class InvoiceSummaryOut(BaseModel):
+    target: int
+    collected: int
+    pct: int
+    paid_count: int
+    unpaid_count: int
+    unpaid_amount: int
+    dispensasi_count: int
+    total_count: int
+    overdue: bool
+    due_date: date
+    arrears: list[ArrearsRowOut]
+    monthly_rates: list[MonthlyRateOut]
+
+
+class InvoiceListOut(BaseModel):
+    month: date
+    rows: list[InvoiceRowOut]
+    summary: InvoiceSummaryOut
+    months_available: list[date]
+    issuable_months: list[date]
+    status_counts: StatusCountsOut
+
+
+class InvoiceHistoryItemOut(BaseModel):
+    id: uuid.UUID
+    period_month: date
+    label: str
+    status: InvoiceStatus
+    amount: int
+    paid_at: date | None
+    paid_note: str | None
+    waived_reason: str | None
+
+
+class InvoiceDetailOut(BaseModel):
+    athlete_id: uuid.UUID
+    name: str
+    parent_name: str | None
+    phone: str | None
+    amount: int
+    period_month: date | None
+    history: list[InvoiceHistoryItemOut]
+
+
+class InvoicePatchIn(BaseModel):
+    status: InvoiceStatus
+    paid_at: date | None = None
+    paid_note: str | None = Field(default=None, max_length=100)
+    waived_reason: str | None = Field(default=None, max_length=300)
+
+    model_config = {"extra": "forbid"}
+
+
+class InvoiceOut(BaseModel):
+    id: uuid.UUID
+    athlete_id: uuid.UUID
+    period_month: date
+    amount: int
+    status: InvoiceStatus
+    paid_at: date | None
+    paid_note: str | None
+    waived_reason: str | None
+    due_date: date
+    last_reminded_at: date | None
+
+
+class BulkInvoiceIn(BaseModel):
+    ids: list[uuid.UUID] = Field(min_length=1, max_length=500)
+    action: Literal["lunas"]
+
+
+class BulkInvoiceSkip(BaseModel):
+    id: uuid.UUID
+    code: str
+    message: str
+
+
+class BulkInvoiceOut(BaseModel):
+    updated: int
+    skipped: list[BulkInvoiceSkip]
+
+
+class RemindInvoiceIn(BaseModel):
+    ids: list[uuid.UUID] = Field(min_length=1, max_length=500)
+
+
+class RemindInvoiceOut(BaseModel):
+    sent: int
+    skipped: int
+
+
+class IssueInvoicesIn(BaseModel):
+    month: date
+
+
+class IssueInvoicesOut(BaseModel):
+    created: int
+    existing: int
+    skipped_no_price: int
+    skipped_inactive: int

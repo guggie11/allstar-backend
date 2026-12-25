@@ -11,6 +11,10 @@ MemberStatus = Literal["active", "cuti", "nonaktif"]
 #: What an admin may set directly; "active" also covers "aktifkan lagi".
 StatusChange = Literal["active", "cuti", "nonaktif"]
 MemberEventKind = Literal["status", "level", "program", "coach"]
+#: Current-month iuran chip (kontrak kelola-iuran.md §API): "dibekukan" for
+#: cuti/nonaktif regardless of any invoice that may exist, "none" for an
+#: active member with no invoice this month (e.g. before February 2027).
+MemberInvoiceStatus = Literal["lunas", "belum", "terlambat", "dispensasi", "dibekukan", "none"]
 
 
 class MemberLevelRef(BaseModel):
@@ -47,6 +51,9 @@ class MemberListItem(BaseModel):
     #: the backend for every member including nonaktif — the frontend is the
     #: one that shows "—" for nonaktif/null, not this field.
     attendance_pct: int | None = None
+    #: This month's iuran chip (kontrak kelola-iuran.md §API), computed by
+    #: the backend — one batched query for the whole page.
+    invoice_status: MemberInvoiceStatus = "none"
 
 
 class MemberListOut(BaseModel):
@@ -154,6 +161,8 @@ class MemberDetailOut(BaseModel):
     #: there is no countable (sent) session yet. Computed for nonaktif too —
     #: the frontend shows "—" for nonaktif/null, not this field.
     attendance_pct: int | None = None
+    #: This month's iuran chip (kontrak kelola-iuran.md §API).
+    invoice_status: MemberInvoiceStatus = "none"
 
 
 class MemberMoveIn(BaseModel):
