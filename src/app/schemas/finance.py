@@ -129,6 +129,10 @@ class InvoiceRowOut(BaseModel):
     overdue: bool
     note: str
     last_reminded_at: date | None
+    #: Keuangan Tahap 3 (kontrak pembayaran.md): set while a parent/admin
+    #: proof submission for this invoice is `menunggu`; the row's display
+    #: status is "menunggu" even though `status` itself stays "belum".
+    pending_submission_id: uuid.UUID | None = None
 
 
 class ArrearsRowOut(BaseModel):
@@ -169,6 +173,8 @@ class InvoiceSummaryOut(BaseModel):
     due_date: date
     arrears: list[ArrearsRowOut]
     monthly_rates: list[MonthlyRateOut]
+    #: Keuangan Tahap 3: invoices currently locked by a `menunggu` submission.
+    pending_count: int = 0
 
 
 class InvoiceListOut(BaseModel):
@@ -267,3 +273,144 @@ class IssueInvoicesOut(BaseModel):
     existing: int
     skipped_no_price: int
     skipped_inactive: int
+
+
+# ── Keuangan Tahap 3 — Pembayaran orang tua (kontrak pembayaran.md) ─────────
+
+PaymentSubmissionStatus = Literal["menunggu", "diterima", "ditolak"]
+
+
+class BankAccountOut(BaseModel):
+    bank_name: str
+    account_number: str
+    account_holder: str
+
+
+class BankAccountIn(BaseModel):
+    bank_name: str = Field(min_length=1, max_length=60)
+    account_number: str = Field(min_length=1, max_length=40)
+    account_holder: str = Field(min_length=1, max_length=100)
+
+
+class PaymentKidOut(BaseModel):
+    """One child card in the parent payments page (contract §API)."""
+
+    athlete_id: uuid.UUID
+    name: str
+    initials: str
+    color: str
+    class_text: str | None
+    fee_month: int | None
+    status: str  # lunas|menunggu|terlambat|belum|dispensasi|none
+
+
+class PaymentSummaryOut(BaseModel):
+    total_unpaid: int
+    late_text: str
+    pending_count: int
+    pending_amount: int
+    next_due: date | None
+
+
+class ActiveBillOut(BaseModel):
+    invoice_id: uuid.UUID
+    athlete_id: uuid.UUID
+    athlete_name: str
+    athlete_initials: str
+    color: str
+    title: str  # "{Anak} · Iuran {Bulan} {Tahun}"
+    program_level_text: str
+    due_date: date
+    amount: int
+    status: str  # belum|menunggu|terlambat
+    reject_reason: str | None
+
+
+class PaymentHistoryItemOut(BaseModel):
+    submission_id: uuid.UUID
+    date: date
+    title: str
+    kids_text: str
+    kid_ids: list[uuid.UUID] = []
+    amount: int
+    status: PaymentSubmissionStatus
+    reject_reason: str | None
+    receipt_available: bool
+
+
+class RulePriceOut(BaseModel):
+    program_name: str
+    class_level_name: str
+    amount: int
+
+
+class PaymentRulesOut(BaseModel):
+    due_day: int
+    prices: list[RulePriceOut]
+    no_late_fee: bool = True
+    no_sibling_discount: bool = True
+
+
+class ParentPaymentsPageOut(BaseModel):
+    kids: list[PaymentKidOut]
+    summary: PaymentSummaryOut
+    active_bills: list[ActiveBillOut]
+    history: list[PaymentHistoryItemOut]
+    rules: PaymentRulesOut
+    bank_account: BankAccountOut | None
+    #: Design pre-fills the sender-name field with the logged-in user's own
+    #: name (contract: still editable — the sender may not be the account
+    #: holder, e.g. a grandparent transferring on the parent's behalf).
+    sender_name_default: str
+
+
+class SubmitPaymentOut(BaseModel):
+    id: uuid.UUID
+    status: PaymentSubmissionStatus
+    reference: str
+    total_amount: int
+
+
+class PaymentQueueLineOut(BaseModel):
+    invoice_id: uuid.UUID
+    athlete_name: str
+    period_month: date
+    amount: int
+
+
+class PaymentQueueItemOut(BaseModel):
+    id: uuid.UUID
+    family_root_user_id: uuid.UUID
+    sender_name: str
+    transfer_date: date
+    total_amount: int
+    reference: str
+    status: PaymentSubmissionStatus
+    created_at: UTCDateTime
+    lines: list[PaymentQueueLineOut]
+
+
+class PaymentQueueOut(BaseModel):
+    rows: list[PaymentQueueItemOut]
+    pending_count: int
+
+
+class PaymentDetailOut(PaymentQueueItemOut):
+    reject_reason: str | None
+    reviewed_at: UTCDateTime | None
+    receipt_no: str | None
+    proof_content_type: str
+
+
+class RejectPaymentIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=300)
+
+
+class AttachProofIn(BaseModel):
+    sender_name: str = Field(min_length=1, max_length=100)
+    transfer_date: date
+
+
+class DispensationRequestIn(BaseModel):
+    athlete_id: uuid.UUID | None = None
+    note: str | None = Field(default=None, max_length=500)

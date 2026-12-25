@@ -149,7 +149,98 @@ class FinanceInvoice(Base, TimestampMixin):
     updated_by: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
     )
+    #: Keuangan Tahap 3 (kontrak pembayaran.md): set the moment a parent's or
+    #: admin's proof submission is created for this invoice, cleared again on
+    #: accept/reject. This single column IS the "locked for the other
+    #: parent" mechanism and the concurrency guard (contract §Domain: "two
+    #: parents submitting the same invoice at once -> exactly one wins") —
+    #: submit_payment() takes a FOR UPDATE lock on every targeted invoice row
+    #: (sorted by id) and re-checks this column is still NULL before writing,
+    #: so the second racer blocks until the first commits and then sees it
+    #: already set. SET NULL (not RESTRICT/CASCADE): a submission is never
+    #: hard-deleted, but this column itself is cleared independently of the
+    #: submission row's own lifecycle on accept/reject.
+    pending_submission_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("finance_payment_submissions.id", ondelete="SET NULL"),
+        nullable=True, index=True,
+    )
 
     athlete = relationship("Athlete", lazy="selectin")
     program = relationship("Program", lazy="selectin")
     class_level = relationship("ClassLevel", lazy="selectin")
+
+
+#: finance_payment_submissions.status (kontrak pembayaran.md §Domain).
+PAYMENT_SUBMISSION_STATUSES = ("menunggu", "diterima", "ditolak")
+
+
+class FinancePaymentSubmission(Base, TimestampMixin):
+    """One parent (or admin-attached) transfer proof, possibly covering
+    several invoices/children at once (kontrak pembayaran.md §Domain).
+
+    Never deleted or edited after review except the fields review itself
+    sets (`status`, `reject_reason`, `reviewed_by`, `reviewed_at`,
+    `receipt_no`) — the proof file and the covered invoices are fixed at
+    submit time. The proof is private storage, same pattern as Profil anak
+    documents/gallery (app/core/storage.py), rooted under
+    PRIVATE_UPLOAD_DIR/payments/{submission_id}.{ext} rather than under an
+    athlete_id, since one submission can cover several athletes at once.
+    """
+
+    __tablename__ = "finance_payment_submissions"
+    __table_args__ = (
+        Index("ix_finance_payment_submissions_status", "status"),
+        Index("ix_finance_payment_submissions_family_root", "family_root_user_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # RESTRICT: a family's payment history cannot be deleted out from under it.
+    family_root_user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True,
+    )
+    # SET NULL: the specific submitter account may later be removed (the
+    # family root + submission history survive either way); an admin
+    # attach (kontrak §Domain) sets this to the admin's own id.
+    submitted_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    sender_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    transfer_date: Mapped[date] = mapped_column(Date, nullable=False)
+    total_amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    reference: Mapped[str] = mapped_column(String(60), nullable=False)
+    proof_content_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    proof_ext: Mapped[str] = mapped_column(String(10), nullable=False)
+    proof_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(10), default="menunggu", server_default="menunggu", nullable=False)
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # SET NULL: the reviewing admin may later be removed without erasing the review.
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    #: Format KW-YYYYMM-NNNN by review month (contract §Domain), set only on
+    #: `diterima`, unique and gap-free under concurrency — see
+    #: payments_service._next_receipt_no (pg_advisory_xact_lock per month).
+    receipt_no: Mapped[str | None] = mapped_column(String(20), unique=True, nullable=True)
+
+    invoices: Mapped[list["FinancePaymentSubmissionInvoice"]] = relationship(
+        back_populates="submission", cascade="all, delete-orphan", lazy="selectin",
+    )
+
+
+class FinancePaymentSubmissionInvoice(Base):
+    """Pivot: one submission may cover several invoices (several children's
+    bills paid in a single transfer, contract §Domain)."""
+
+    __tablename__ = "finance_payment_submission_invoices"
+
+    submission_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("finance_payment_submissions.id", ondelete="CASCADE"), primary_key=True,
+    )
+    # RESTRICT: an invoice referenced by submission history cannot be deleted out from under it.
+    invoice_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("finance_invoices.id", ondelete="RESTRICT"), primary_key=True, index=True,
+    )
+
+    submission: Mapped["FinancePaymentSubmission"] = relationship(back_populates="invoices")
+    invoice: Mapped["FinanceInvoice"] = relationship(lazy="selectin")

@@ -296,6 +296,17 @@ SEED_SETTINGS = [
     {"key": "primary_color", "value": "#D94F3D", "type": "string", "is_public": True, "is_secret": False},
     {"key": "logo_url", "value": "", "type": "string", "is_public": True, "is_secret": False},
     {"key": "favicon_url", "value": "", "type": "string", "is_public": True, "is_secret": False},
+    # Keuangan Tahap 3 — Pembayaran (kontrak pembayaran.md §Domain): "bank
+    # account details: owner-editable, NOT hardcoded". Blank by default —
+    # until an admin (finance.update) fills all three, the parent payment
+    # form shows "Rekening klub belum diatur" and cannot submit. Reused via
+    # the generic AppSetting key-value table, but read/written through
+    # dedicated /finance/bank-account endpoints gated on finance.update, not
+    # through /settings (which gates on settings.update — a different,
+    # narrower-purpose permission; see pembayaran.md §Bank account deviation).
+    {"key": "finance_bank_name", "value": "", "type": "string", "is_public": False, "is_secret": False},
+    {"key": "finance_bank_account_number", "value": "", "type": "string", "is_public": False, "is_secret": False},
+    {"key": "finance_bank_account_holder", "value": "", "type": "string", "is_public": False, "is_secret": False},
 ]
 
 

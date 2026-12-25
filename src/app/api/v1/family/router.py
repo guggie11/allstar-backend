@@ -18,6 +18,7 @@ from app.api.v1.auth import email as email_service
 from app.api.v1.auth.oauth import _issue_tokens
 from app.api.v1.auth.router import limiter  # one limiter: tests switch it off in one place
 from app.api.v1.family import service
+from app.api.v1.finance import payments_service
 from app.api.v1.registration.router import _me, _set_session
 from app.api.v1.registration.service import family_root_id
 from app.core import storage
@@ -55,6 +56,7 @@ from app.schemas.family import (
     RacesPageOut,
     RaceUpdateIn,
 )
+from app.schemas.finance import DispensationRequestIn, ParentPaymentsPageOut, SubmitPaymentOut
 
 router = APIRouter(prefix="/family", tags=["family"])
 
@@ -572,3 +574,54 @@ async def accept_login(
         new_value={}, request=request, refresh=(user,),
     )
     return _accept_response(user, access_token, raw_refresh, response)
+
+
+# ── Pembayaran, Keuangan Tahap 3 (kontrak pembayaran.md, Pembayaran.dc.html) ─
+
+
+@router.get("/payments", response_model=SuccessResponse[ParentPaymentsPageOut])
+async def get_payments(user: User = Depends(_me), db: AsyncSession = Depends(get_db)):
+    return SuccessResponse(data=await payments_service.get_parent_payments(db, user))
+
+
+@router.post("/payments", response_model=SuccessResponse[SubmitPaymentOut], status_code=201)
+@limiter.limit(_upload_rate_limit, key_func=_user_or_ip_key)
+async def submit_payment(
+    request: Request,
+    invoice_ids: list[uuid.UUID] = Form(...),
+    sender_name: str = Form(...),
+    transfer_date: date = Form(...),
+    file: UploadFile = File(...),
+    user: User = Depends(_me),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await payments_service.submit_payment(db, user, invoice_ids, sender_name, transfer_date, file)
+    await _audit(
+        db, request, user, "submit_payment", result.id,
+        {"invoice_count": len(invoice_ids), "reference": result.reference},
+    )
+    return SuccessResponse(data=result, message="Bukti transfer terkirim")
+
+
+@router.get("/payments/{submission_id}/receipt.pdf")
+async def get_payment_receipt(
+    submission_id: uuid.UUID, user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    pdf_bytes = await payments_service.receipt_authorized_for_family(db, submission_id, user)
+    return StreamingResponse(
+        iter([pdf_bytes]), media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": 'inline; filename="kuitansi.pdf"',
+            "Content-Security-Policy": "sandbox",
+        },
+    )
+
+
+@router.post("/payments/dispensation-request", response_model=SuccessResponse[None], status_code=201)
+async def dispensation_request(
+    body: DispensationRequestIn, request: Request, user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    await payments_service.request_dispensation(db, user, body.athlete_id, body.note)
+    await _audit(db, request, user, "dispensation_request", body.athlete_id or user.id, {"has_note": bool(body.note)})
+    return SuccessResponse(data=None, message="Admin akan menghubungi Anda.")

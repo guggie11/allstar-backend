@@ -590,6 +590,8 @@ def _initials(name: str) -> str:
 
 
 def _invoice_note(inv: FinanceInvoice, today: date) -> str:
+    if inv.pending_submission_id is not None:
+        return "Menunggu verifikasi"
     if inv.status == "lunas":
         base = f"Lunas {_fmt_day_month(inv.paid_at)}" if inv.paid_at else "Lunas"
         return f"{base} · {inv.paid_note}" if inv.paid_note else base
@@ -686,6 +688,7 @@ async def _invoice_summary(db: AsyncSession, target_month: date, today: date) ->
         dispensasi_count=sum(1 for i in invoices if i.status == "dispensasi"),
         total_count=len(invoices), overdue=today > due, due_date=due,
         arrears=await _arrears(db, target_month), monthly_rates=await _monthly_rates(db, target_month),
+        pending_count=sum(1 for i in invoices if i.pending_submission_id is not None),
     )
 
 
@@ -728,6 +731,7 @@ async def list_invoices(
                 amount=inv.amount, status=inv.status,
                 overdue=inv.status == "belum" and today > inv.due_date,
                 note=_invoice_note(inv, today), last_reminded_at=inv.last_reminded_at,
+                pending_submission_id=inv.pending_submission_id,
             )
             for inv in invoices
         ),
@@ -801,6 +805,15 @@ async def update_invoice_status(
     db: AsyncSession, invoice_id: uuid.UUID, payload, actor_id: uuid.UUID | None,
 ) -> FinanceInvoice:
     invoice = await _lock_invoice(db, invoice_id)
+    if invoice.pending_submission_id is not None:
+        # Keuangan Tahap 3 (kontrak pembayaran.md §Domain): a submission is
+        # `menunggu` review on this exact invoice — review that proof first
+        # instead of letting a manual status change race ahead of it.
+        raise AppException(
+            "PAYMENT_PENDING_REVIEW",
+            "Ada bukti transfer menunggu verifikasi untuk tagihan ini. Tinjau buktinya dulu.",
+            409,
+        )
     today = club_today()
     if payload.status == "dispensasi":
         if not (payload.waived_reason and payload.waived_reason.strip()):
@@ -836,6 +849,12 @@ async def bulk_mark_lunas(db: AsyncSession, ids: list[uuid.UUID], actor_id: uuid
             continue
         if invoice.status == "lunas":
             skipped.append({"id": invoice_id, "code": "ALREADY_LUNAS", "message": "Sudah lunas"})
+            continue
+        if invoice.pending_submission_id is not None:
+            skipped.append({
+                "id": invoice_id, "code": "PAYMENT_PENDING_REVIEW",
+                "message": "Ada bukti transfer menunggu verifikasi",
+            })
             continue
         invoice.status = "lunas"
         invoice.paid_at = today
@@ -915,7 +934,9 @@ async def invoice_status_map(
     ).scalars().all()
     out: dict[uuid.UUID, str] = {}
     for inv in rows:
-        if inv.status == "lunas":
+        if inv.pending_submission_id is not None:
+            out[inv.athlete_id] = "menunggu"
+        elif inv.status == "lunas":
             out[inv.athlete_id] = "lunas"
         elif inv.status == "dispensasi":
             out[inv.athlete_id] = "dispensasi"
