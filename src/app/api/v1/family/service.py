@@ -249,6 +249,32 @@ async def _family_member_ids(db: AsyncSession, root: uuid.UUID) -> set[uuid.UUID
     return {root, *linked}
 
 
+async def family_member_ids(db: AsyncSession, root: uuid.UUID) -> set[uuid.UUID]:
+    """Public wrapper around `_family_member_ids` for callers outside this
+    module (kontrak kelola-iuran.md owner fix: finance notifications must
+    reach "ayah dan ibu", not just the family owner account)."""
+    return await _family_member_ids(db, root)
+
+
+async def family_member_ids_map(db: AsyncSession, roots: list[uuid.UUID]) -> dict[uuid.UUID, set[uuid.UUID]]:
+    """Batched `family_member_ids`: one query for every root at once (owner
+    fix: "no per-athlete N+1 for many athletes"), instead of calling
+    `_family_member_ids` in a loop."""
+    roots = list(dict.fromkeys(roots))
+    if not roots:
+        return {}
+    linked = (
+        await db.execute(
+            select(RegistrantProfile.family_owner_id, RegistrantProfile.user_id)
+            .where(RegistrantProfile.family_owner_id.in_(roots))
+        )
+    ).all()
+    out: dict[uuid.UUID, set[uuid.UUID]] = {root: {root} for root in roots}
+    for owner_id, user_id in linked:
+        out[owner_id].add(user_id)
+    return out
+
+
 async def get_athlete_detail(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> AthleteDetailOut:
     athlete = await _own_athlete(db, user, athlete_id)
     profile = await _get_or_create_profile(db, athlete_id)

@@ -678,7 +678,7 @@ async def test_seed_menu_has_keuangan_gated_on_finance_read(test_db):
     await seed_menus(test_db)
 
     menu = (
-        await test_db.execute(select(Menu).where(Menu.path == "/keuangan/tarif"))
+        await test_db.execute(select(Menu).where(Menu.path == "/keuangan/iuran"))
     ).scalar_one_or_none()
     assert menu is not None
     assert menu.required_permission == "finance.read"

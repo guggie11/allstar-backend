@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.v1.family import service as family_service
+from app.api.v1.finance import service as finance_service
 from app.api.v1.registration.service import age_on, club_today
 from app.core.exceptions import AppException
 from app.models.coach import CoachProfile
@@ -133,7 +134,7 @@ def _coach_ref(coach: CoachProfile | None) -> dict | None:
 
 def _list_item(
     a: Athlete, today, users_by_id: dict[uuid.UUID, User], profiles_by_id: dict[uuid.UUID, RegistrantProfile],
-    pct_by_id: dict[uuid.UUID, int | None],
+    pct_by_id: dict[uuid.UUID, int | None], invoice_status_by_id: dict[uuid.UUID, str],
 ) -> dict:
     parent_name = None if a.is_self else (users_by_id.get(a.account_id).name if users_by_id.get(a.account_id) else None)
     phone = None if a.is_self else (profiles_by_id.get(a.account_id).phone if profiles_by_id.get(a.account_id) else None)
@@ -143,7 +144,25 @@ def _list_item(
         "level": _level_ref(a.level), "program": _program_ref(a.program), "coach": _coach_ref(a.coach_profile),
         "status": a.status, "since": a.decided_at or a.created_at,
         "attendance_pct": pct_by_id.get(a.id),
+        "invoice_status": invoice_status_by_id.get(a.id, "none"),
     }
+
+
+async def invoice_status_map(db: AsyncSession, athletes: list[Athlete], today: date | None = None) -> dict:
+    """Current-month `invoice_status` chip per athlete (kontrak
+    kelola-iuran.md §API): cuti/nonaktif is always "dibekukan" (design:
+    frozen regardless of any invoice that may exist), active members fall
+    back to "none" when no invoice exists yet for the month (e.g. before
+    February 2027 or a program not billed monthly) — one batched query for
+    the whole page, same pattern as attendance_pct_map.
+    """
+    today = today or club_today()
+    active_ids = [a.id for a in athletes if a.status == "active"]
+    by_active = await finance_service.invoice_status_map(db, active_ids, today)
+    out: dict[uuid.UUID, str] = {}
+    for a in athletes:
+        out[a.id] = "dibekukan" if a.status != "active" else by_active.get(a.id, "none")
+    return out
 
 
 def _months_ago(d: date, months: int) -> date:
@@ -323,7 +342,8 @@ async def list_members(
     today = club_today()
     users_by_id, profiles_by_id = await _parent_map(db, rows)
     pct_by_id = await attendance_pct_map(db, [a.id for a in rows], today)
-    items = [_list_item(a, today, users_by_id, profiles_by_id, pct_by_id) for a in rows]
+    invoice_status_by_id = await invoice_status_map(db, rows, today)
+    items = [_list_item(a, today, users_by_id, profiles_by_id, pct_by_id, invoice_status_by_id) for a in rows]
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
@@ -519,6 +539,7 @@ async def get_detail(db: AsyncSession, athlete_id: uuid.UUID) -> dict:
             coach_options = [_coach_ref(c) for c in profiles]
     history = await _events_out(db, athlete_id)
     pct_by_id = await attendance_pct_map(db, [a.id])
+    invoice_status_by_id = await invoice_status_map(db, [a])
     return {
         "id": a.id, "reg_no": a.reg_no, "name": a.name, "birth_date": a.birth_date,
         "age": age_on(a.birth_date, club_today()), "sex": a.sex, "is_self": a.is_self, "status": a.status,
@@ -529,6 +550,7 @@ async def get_detail(db: AsyncSession, athlete_id: uuid.UUID) -> dict:
         "nonaktif_reason": a.decision_reason if a.status == "nonaktif" else None,
         "history": history,
         "attendance_pct": pct_by_id.get(a.id),
+        "invoice_status": invoice_status_by_id.get(a.id, "none"),
     }
 
 
