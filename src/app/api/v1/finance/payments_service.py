@@ -271,11 +271,15 @@ async def get_parent_payments(db: AsyncSession, user: User) -> ParentPaymentsPag
     history: list[PaymentHistoryItemOut] = []
     for sub in submissions:
         months = sorted({piv.invoice.period_month for piv in sub.invoices})
-        kid_names = sorted({piv.invoice.athlete.name for piv in sub.invoices if piv.invoice.athlete})
+        kid_rows = sorted(
+            {(piv.invoice.athlete.id, piv.invoice.athlete.name) for piv in sub.invoices if piv.invoice.athlete},
+            key=lambda pair: pair[1],
+        )
         title = "Iuran " + ", ".join(_month_label(m) for m in months) if months else "Iuran"
         history.append(PaymentHistoryItemOut(
             submission_id=sub.id, date=sub.transfer_date, title=title,
-            kids_text=", ".join(kid_names), amount=sub.total_amount, status=sub.status,
+            kids_text=", ".join(name for _id, name in kid_rows), kid_ids=[kid_id for kid_id, _name in kid_rows],
+            amount=sub.total_amount, status=sub.status,
             reject_reason=sub.reject_reason, receipt_available=sub.status == "diterima",
         ))
 
@@ -284,7 +288,7 @@ async def get_parent_payments(db: AsyncSession, user: User) -> ParentPaymentsPag
 
     return ParentPaymentsPageOut(
         kids=kids, summary=summary, active_bills=active_bills, history=history,
-        rules=rules, bank_account=bank_account,
+        rules=rules, bank_account=bank_account, sender_name_default=user.name,
     )
 
 

@@ -172,6 +172,27 @@ async def _athlete(test_db, parent_id, program, level, name=None):
     return a
 
 
+async def _second_parent(test_db, create_test_user, owner_id, relation="Ibu") -> User:
+    """A second parent linked to `owner_id`'s family (contract owner fix:
+    bills/notifications/receipts go to both). Uses create_test_user so the
+    account can actually log in (password_hash set), then links it via
+    RegistrantProfile.family_owner_id — the only thing family_root_id checks."""
+    user = await create_test_user(email=f"pbparent-{uuid.uuid4().hex[:8]}@example.com", password=PASSWORD, name="Ortu Kedua")
+    test_db.add(RegistrantProfile(
+        user_id=user.id, kind="parent", phone="0813-kedua", relation=relation, family_owner_id=owner_id,
+    ))
+    await test_db.commit()
+    await test_db.refresh(user)
+    return user
+
+
+async def _login_existing(async_client, user):
+    res = await async_client.post("/api/v1/auth/login", json={"email": user.email, "password": PASSWORD})
+    assert res.status_code == 200, res.text
+    token = res.cookies.get("csrf_token", "")
+    return {"Authorization": f"Bearer {res.json()['data']['access_token']}", "X-CSRF-Token": token}
+
+
 async def _set_bank_account(async_client, admin_headers):
     res = await async_client.put(
         f"{FINANCE_API}/bank-account",
@@ -221,14 +242,16 @@ async def test_submit_payment_locks_invoice_and_admin_accept_flow(async_client, 
     await _set_bank_account(async_client, admin_headers)
 
     headers, user = await _login(async_client, create_test_user)
+    second_parent = await _second_parent(test_db, create_test_user, user.id)
     level, program = await _level_program(test_db)
     await _set_tariff(test_db, program, level, 350000)
     athlete = await _athlete(test_db, user.id, program, level)
     inv = await _invoice(test_db, athlete, program, level)
+    transfer_date = date.today()
 
     res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": transfer_date.isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -279,24 +302,38 @@ async def test_submit_payment_locks_invoice_and_admin_accept_flow(async_client, 
     detail = accept_res.json()["data"]
     assert detail["status"] == "diterima"
     assert detail["receipt_no"].startswith("KW-")
+    receipt_no = detail["receipt_no"]
 
     await test_db.refresh(inv)
     assert inv.status == "lunas"
     assert inv.pending_submission_id is None
     assert inv.paid_note == "transfer"
+    assert inv.paid_at == transfer_date
 
-    # Receipt PDF is downloadable by the parent and by finance.read admins.
+    # Receipt PDF is downloadable by the parent and by finance.read admins,
+    # and is a real PDF that actually carries the receipt number (not just
+    # a %PDF-prefixed blob).
     parent_receipt = await async_client.get(f"{FAMILY_API}/payments/{submission_id}/receipt.pdf", headers=headers, cookies=_csrf(headers))
     assert parent_receipt.status_code == 200
     assert parent_receipt.content[:4] == b"%PDF"
+    assert receipt_no.encode() in parent_receipt.content
     admin_receipt = await async_client.get(f"{FINANCE_API}/payments/{submission_id}/receipt.pdf", headers=admin_headers, cookies=_csrf(admin_headers))
     assert admin_receipt.status_code == 200
+    assert receipt_no.encode() in admin_receipt.content
 
-    # A notification reached the parent.
-    notif = (
-        await test_db.execute(select(Notification).where(Notification.user_id == user.id))
-    ).scalars().all()
-    assert any("Kuitansi" in (n.message or "") for n in notif)
+    # Both linked parents are notified (contract owner fix: ayah dan ibu).
+    for account in (user, second_parent):
+        notif = (
+            await test_db.execute(select(Notification).where(Notification.user_id == account.id))
+        ).scalars().all()
+        assert any("Kuitansi" in (n.message or "") for n in notif), f"{account.name} not notified"
+
+    # The second parent can also download the receipt and see the same bill history.
+    second_headers = await _login_existing(async_client, second_parent)
+    second_receipt = await async_client.get(
+        f"{FAMILY_API}/payments/{submission_id}/receipt.pdf", headers=second_headers, cookies=_csrf(second_headers),
+    )
+    assert second_receipt.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -304,6 +341,7 @@ async def test_reject_payment_unlocks_invoice_and_shows_reason(async_client, cre
     admin_headers, _ = admin
     await _set_bank_account(async_client, admin_headers)
     headers, user = await _login(async_client, create_test_user)
+    second_parent = await _second_parent(test_db, create_test_user, user.id)
     level, program = await _level_program(test_db)
     await _set_tariff(test_db, program, level, 350000)
     athlete = await _athlete(test_db, user.id, program, level)
@@ -331,6 +369,15 @@ async def test_reject_payment_unlocks_invoice_and_shows_reason(async_client, cre
     page = (await async_client.get(f"{FAMILY_API}/payments", headers=headers, cookies=_csrf(headers))).json()["data"]
     assert page["active_bills"][0]["reject_reason"] == "Nominal kurang Rp 50.000"
     assert page["history"][0]["status"] == "ditolak"
+    assert page["history"][0]["reject_reason"] == "Nominal kurang Rp 50.000"
+    assert page["history"][0]["kid_ids"] == [str(athlete.id)]
+
+    # Both linked parents are notified of the rejection, each with the reason.
+    for account in (user, second_parent):
+        notif = (
+            await test_db.execute(select(Notification).where(Notification.user_id == account.id))
+        ).scalars().all()
+        assert any("Nominal kurang Rp 50.000" in (n.message or "") for n in notif), f"{account.name} not notified"
 
 
 @pytest.mark.asyncio
@@ -417,3 +464,295 @@ async def test_bank_account_round_trip(async_client, admin):
 
     fetched = await async_client.get(f"{FINANCE_API}/bank-account", headers=admin_headers, cookies=_csrf(admin_headers))
     assert fetched.json()["data"]["account_number"] == "1234567890"
+
+
+# ── Cross-family ownership (403/404) ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_other_family_cannot_submit_invoice_not_theirs(async_client, create_test_user, admin, test_db):
+    admin_headers, _ = admin
+    await _set_bank_account(async_client, admin_headers)
+    owner_headers, owner = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    await _set_tariff(test_db, program, level, 350000)
+    athlete = await _athlete(test_db, owner.id, program, level)
+    inv = await _invoice(test_db, athlete, program, level)
+
+    stranger_headers, _stranger = await _login(async_client, create_test_user)
+    res = await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv.id)], "sender_name": "Orang Lain", "transfer_date": date.today().isoformat()},
+        files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
+        headers=stranger_headers, cookies=_csrf(stranger_headers),
+    )
+    assert res.status_code == 403, res.text
+    assert res.json()["error"]["code"] == "FORBIDDEN"
+
+    await test_db.refresh(inv)
+    assert inv.status == "belum"
+    assert inv.pending_submission_id is None
+
+
+@pytest.mark.asyncio
+async def test_other_family_cannot_download_a_receipt_not_theirs(async_client, create_test_user, admin, test_db):
+    admin_headers, _ = admin
+    await _set_bank_account(async_client, admin_headers)
+    owner_headers, owner = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    await _set_tariff(test_db, program, level, 350000)
+    athlete = await _athlete(test_db, owner.id, program, level)
+    inv = await _invoice(test_db, athlete, program, level)
+
+    submit_res = await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv.id)], "sender_name": owner.name, "transfer_date": date.today().isoformat()},
+        files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
+        headers=owner_headers, cookies=_csrf(owner_headers),
+    )
+    submission_id = submit_res.json()["data"]["id"]
+    accept_res = await async_client.post(
+        f"{FINANCE_API}/payments/{submission_id}/accept", headers=admin_headers, cookies=_csrf(admin_headers),
+    )
+    assert accept_res.status_code == 200, accept_res.text
+
+    stranger_headers, _stranger = await _login(async_client, create_test_user)
+    res = await async_client.get(
+        f"{FAMILY_API}/payments/{submission_id}/receipt.pdf", headers=stranger_headers, cookies=_csrf(stranger_headers),
+    )
+    assert res.status_code == 404, res.text
+    assert res.json()["error"]["code"] == "PAYMENT_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_history_only_shows_own_family_submissions(async_client, create_test_user, admin, test_db):
+    admin_headers, _ = admin
+    await _set_bank_account(async_client, admin_headers)
+    owner_a_headers, owner_a = await _login(async_client, create_test_user)
+    owner_b_headers, owner_b = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    await _set_tariff(test_db, program, level, 350000)
+    athlete_a = await _athlete(test_db, owner_a.id, program, level, name="Anak A")
+    athlete_b = await _athlete(test_db, owner_b.id, program, level, name="Anak B")
+    inv_a = await _invoice(test_db, athlete_a, program, level)
+    inv_b = await _invoice(test_db, athlete_b, program, level)
+
+    await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv_a.id)], "sender_name": owner_a.name, "transfer_date": date.today().isoformat()},
+        files={"file": ("a.jpg", _tiny_jpeg(), "image/jpeg")},
+        headers=owner_a_headers, cookies=_csrf(owner_a_headers),
+    )
+    await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv_b.id)], "sender_name": owner_b.name, "transfer_date": date.today().isoformat()},
+        files={"file": ("b.jpg", _tiny_jpeg(), "image/jpeg")},
+        headers=owner_b_headers, cookies=_csrf(owner_b_headers),
+    )
+
+    page_a = (await async_client.get(f"{FAMILY_API}/payments", headers=owner_a_headers, cookies=_csrf(owner_a_headers))).json()["data"]
+    assert len(page_a["history"]) == 1
+    assert page_a["history"][0]["kid_ids"] == [str(athlete_a.id)]
+
+    page_b = (await async_client.get(f"{FAMILY_API}/payments", headers=owner_b_headers, cookies=_csrf(owner_b_headers))).json()["data"]
+    assert len(page_b["history"]) == 1
+    assert page_b["history"][0]["kid_ids"] == [str(athlete_b.id)]
+
+
+@pytest.mark.asyncio
+async def test_second_parent_sees_same_bills_and_is_locked_out_after_first_submits(
+    async_client, create_test_user, admin, test_db,
+):
+    admin_headers, _ = admin
+    await _set_bank_account(async_client, admin_headers)
+    owner_headers, owner = await _login(async_client, create_test_user)
+    second_parent = await _second_parent(test_db, create_test_user, owner.id)
+    second_headers = await _login_existing(async_client, second_parent)
+    level, program = await _level_program(test_db)
+    await _set_tariff(test_db, program, level, 350000)
+    athlete = await _athlete(test_db, owner.id, program, level)
+    inv = await _invoice(test_db, athlete, program, level)
+
+    owner_page = (await async_client.get(f"{FAMILY_API}/payments", headers=owner_headers, cookies=_csrf(owner_headers))).json()["data"]
+    second_page = (await async_client.get(f"{FAMILY_API}/payments", headers=second_headers, cookies=_csrf(second_headers))).json()["data"]
+    assert owner_page["active_bills"][0]["invoice_id"] == second_page["active_bills"][0]["invoice_id"]
+
+    submit_res = await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv.id)], "sender_name": owner.name, "transfer_date": date.today().isoformat()},
+        files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
+        headers=owner_headers, cookies=_csrf(owner_headers),
+    )
+    assert submit_res.status_code == 201, submit_res.text
+
+    second_submit_res = await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv.id)], "sender_name": second_parent.name, "transfer_date": date.today().isoformat()},
+        files={"file": ("bukti2.jpg", _tiny_jpeg(), "image/jpeg")},
+        headers=second_headers, cookies=_csrf(second_headers),
+    )
+    assert second_submit_res.status_code == 409, second_submit_res.text
+    assert second_submit_res.json()["error"]["code"] == "INVOICE_LOCKED"
+
+
+# ── Permission gate on admin endpoints ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_non_finance_user_cannot_call_admin_endpoints(async_client, create_test_user, test_db):
+    headers, _user = await _login(async_client, create_test_user)
+
+    get_queue = await async_client.get(f"{FINANCE_API}/payments", headers=headers, cookies=_csrf(headers))
+    assert get_queue.status_code == 403, get_queue.text
+
+    get_bank = await async_client.get(f"{FINANCE_API}/bank-account", headers=headers, cookies=_csrf(headers))
+    assert get_bank.status_code == 403, get_bank.text
+
+    put_bank = await async_client.put(
+        f"{FINANCE_API}/bank-account",
+        json={"bank_name": "X", "account_number": "1", "account_holder": "Y"},
+        headers=headers, cookies=_csrf(headers),
+    )
+    assert put_bank.status_code == 403, put_bank.text
+
+    accept = await async_client.post(
+        f"{FINANCE_API}/payments/{uuid.uuid4()}/accept", headers=headers, cookies=_csrf(headers),
+    )
+    assert accept.status_code == 403, accept.text
+
+    reject = await async_client.post(
+        f"{FINANCE_API}/payments/{uuid.uuid4()}/reject", json={"reason": "x"},
+        headers=headers, cookies=_csrf(headers),
+    )
+    assert reject.status_code == 403, reject.text
+
+    attach = await async_client.post(
+        f"{FINANCE_API}/invoices/{uuid.uuid4()}/proof",
+        data={"sender_name": "X", "transfer_date": date.today().isoformat()},
+        files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
+        headers=headers, cookies=_csrf(headers),
+    )
+    assert attach.status_code == 403, attach.text
+
+
+# ── File validation ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_submit_payment_rejects_non_image_non_pdf_file(async_client, create_test_user, admin, test_db):
+    admin_headers, _ = admin
+    await _set_bank_account(async_client, admin_headers)
+    headers, user = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    await _set_tariff(test_db, program, level, 350000)
+    athlete = await _athlete(test_db, user.id, program, level)
+    inv = await _invoice(test_db, athlete, program, level)
+
+    res = await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        files={"file": ("bukti.exe", b"MZ\x90\x00this-is-not-an-image-or-pdf", "application/octet-stream")},
+        headers=headers, cookies=_csrf(headers),
+    )
+    assert res.status_code == 422, res.text
+    assert res.json()["error"]["code"] == "FILE_TYPE_INVALID"
+
+    await test_db.refresh(inv)
+    assert inv.status == "belum"
+    assert inv.pending_submission_id is None
+
+
+@pytest.mark.asyncio
+async def test_submit_payment_rejects_oversized_file(async_client, create_test_user, admin, test_db):
+    admin_headers, _ = admin
+    await _set_bank_account(async_client, admin_headers)
+    headers, user = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    await _set_tariff(test_db, program, level, 350000)
+    athlete = await _athlete(test_db, user.id, program, level)
+    inv = await _invoice(test_db, athlete, program, level)
+
+    oversized = b"%PDF-1.4\n" + (b"0" * (11 * 1024 * 1024))  # > storage.MAX_UPLOAD_BYTES (10 MB)
+    res = await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        files={"file": ("besar.pdf", oversized, "application/pdf")},
+        headers=headers, cookies=_csrf(headers),
+    )
+    assert res.status_code == 422, res.text
+    assert res.json()["error"]["code"] == "FILE_TOO_LARGE"
+
+
+@pytest.mark.asyncio
+async def test_submit_payment_accepts_a_real_pdf_proof(async_client, create_test_user, admin, test_db):
+    admin_headers, _ = admin
+    await _set_bank_account(async_client, admin_headers)
+    headers, user = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    await _set_tariff(test_db, program, level, 350000)
+    athlete = await _athlete(test_db, user.id, program, level)
+    inv = await _invoice(test_db, athlete, program, level)
+
+    res = await async_client.post(
+        f"{FAMILY_API}/payments",
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        files={"file": ("bukti.pdf", b"%PDF-1.4\nfake-but-valid-header\n%%EOF", "application/pdf")},
+        headers=headers, cookies=_csrf(headers),
+    )
+    assert res.status_code == 201, res.text
+
+
+# ── Upload rate limit (per-user, same limiter as documents/gallery) ────────
+
+
+@pytest.fixture
+def _enable_upload_limiter(monkeypatch):
+    from app.api.v1.auth.router import limiter as auth_limiter
+    from app.core.config import settings as app_settings
+
+    original_enabled = auth_limiter.enabled
+    original_limit = app_settings.UPLOAD_RATE_LIMIT
+    auth_limiter.enabled = True
+    monkeypatch.setattr(app_settings, "UPLOAD_RATE_LIMIT", "2/hour")
+    yield
+    auth_limiter.enabled = original_enabled
+    monkeypatch.setattr(app_settings, "UPLOAD_RATE_LIMIT", original_limit)
+    auth_limiter.reset()
+
+
+@pytest.mark.asyncio
+async def test_submit_payment_hits_429_after_the_upload_rate_limit(
+    async_client, create_test_user, admin, test_db, _enable_upload_limiter,
+):
+    admin_headers, _ = admin
+    await _set_bank_account(async_client, admin_headers)
+    headers, user = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    await _set_tariff(test_db, program, level, 350000)
+    athlete = await _athlete(test_db, user.id, program, level)
+    invoices = [await _invoice(test_db, athlete, program, level, period_month=date(2027, m, 1)) for m in (1, 2, 3)]
+
+    statuses = []
+    for inv in invoices:
+        res = await async_client.post(
+            f"{FAMILY_API}/payments",
+            data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+            files={"file": (f"bukti-{inv.id}.jpg", _tiny_jpeg(), "image/jpeg")},
+            headers=headers, cookies=_csrf(headers),
+        )
+        statuses.append(res.status_code)
+    assert statuses[:2] == [201, 201], statuses
+    assert statuses[2] == 429, statuses
+
+
+# ── sender_name_default ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_sender_name_default_is_the_logged_in_users_name(async_client, create_test_user, test_db):
+    headers, user = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    await _athlete(test_db, user.id, program, level)
+
+    page = (await async_client.get(f"{FAMILY_API}/payments", headers=headers, cookies=_csrf(headers))).json()["data"]
+    assert page["sender_name_default"] == user.name

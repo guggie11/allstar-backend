@@ -331,6 +331,7 @@ class PaymentHistoryItemOut(BaseModel):
     date: date
     title: str
     kids_text: str
+    kid_ids: list[uuid.UUID] = []
     amount: int
     status: PaymentSubmissionStatus
     reject_reason: str | None
@@ -357,6 +358,10 @@ class ParentPaymentsPageOut(BaseModel):
     history: list[PaymentHistoryItemOut]
     rules: PaymentRulesOut
     bank_account: BankAccountOut | None
+    #: Design pre-fills the sender-name field with the logged-in user's own
+    #: name (contract: still editable — the sender may not be the account
+    #: holder, e.g. a grandparent transferring on the parent's behalf).
+    sender_name_default: str
 
 
 class SubmitPaymentOut(BaseModel):

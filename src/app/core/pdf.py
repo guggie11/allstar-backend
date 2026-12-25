@@ -48,7 +48,10 @@ class ReceiptData:
 
 def render_receipt_pdf(data: ReceiptData) -> bytes:
     buf = BytesIO()
-    c = canvas.Canvas(buf, pagesize=A5)
+    # pageCompression=0: keeps the content stream uncompressed so the
+    # receipt no/amounts are plain text inside the PDF bytes — lets tests
+    # (and basic support tooling) grep the file without a PDF parser.
+    c = canvas.Canvas(buf, pagesize=A5, pageCompression=0)
     width, height = A5
     margin = 15 * mm
     y = height - margin
