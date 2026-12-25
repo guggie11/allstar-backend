@@ -178,6 +178,15 @@ async def get_parent_payments(db: AsyncSession, user: User) -> ParentPaymentsPag
         fee = None
         if a.program_id and a.level_id:
             fee = await finance_service.price_for(db, a.program_id, a.level_id, month)
+            if fee is None:
+                # No tariff in force yet (e.g. Dec 2026, first tariff starts Feb 2027):
+                # show the upcoming scheduled price instead of "—".
+                for ahead in (1, 2, 3):
+                    fee = await finance_service.price_for(
+                        db, a.program_id, a.level_id, finance_service._add_months(month, ahead)
+                    )
+                    if fee is not None:
+                        break
         class_text = None
         if a.level and a.program:
             class_text = f"{a.level.name} · {a.program.name}"
@@ -236,7 +245,7 @@ async def get_parent_payments(db: AsyncSession, user: User) -> ParentPaymentsPag
         active_bills.append(ActiveBillOut(
             invoice_id=inv.id, athlete_id=athlete.id, athlete_name=athlete.name,
             athlete_initials=_initials(athlete.name), color=color_by_athlete.get(athlete.id, _KID_COLORS[0]),
-            title=f"{athlete.name} · Iuran {_month_label(inv.period_month)}",
+            title=f"Iuran {_month_label(inv.period_month)}",
             program_level_text=f"{program_name} · {level_name}" if program_name or level_name else "",
             due_date=inv.due_date, amount=inv.amount, status=status,
             reject_reason=reject_reasons.get(inv.id),

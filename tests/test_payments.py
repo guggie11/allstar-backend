@@ -219,6 +219,30 @@ async def test_parent_payments_page_no_bank_account_set(async_client, create_tes
 
 
 @pytest.mark.asyncio
+async def test_parent_page_shows_upcoming_fee_and_plain_bill_title(async_client, create_test_user, test_db):
+    """Before the first tariff is in force (Dec 2026 → Feb 2027) the kid card shows the
+    scheduled price, and a bill title is just "Iuran <Bulan>" (the FE prefixes the name)."""
+    from app.api.v1.finance import service as finance_service
+    from app.api.v1.registration.service import club_today
+
+    headers, user = await _login(async_client, create_test_user)
+    level, program = await _level_program(test_db)
+    upcoming = finance_service._add_months(finance_service.month_start(club_today()), 2)
+    version = FinanceTariffVersion(id=uuid.uuid4(), effective_month=upcoming, notify_parents=False)
+    test_db.add(version)
+    await test_db.flush()
+    test_db.add(FinanceTariffPrice(version_id=version.id, program_id=program.id, class_level_id=level.id, amount=450000))
+    await test_db.commit()
+    athlete = await _athlete(test_db, user.id, program, level)
+    await _invoice(test_db, athlete, program, level, amount=450000, period_month=upcoming)
+
+    data = (await async_client.get(f"{FAMILY_API}/payments", headers=headers, cookies=_csrf(headers))).json()["data"]
+    assert data["kids"][0]["fee_month"] == 450000
+    assert data["active_bills"][0]["title"].startswith("Iuran ")
+    assert athlete.name not in data["active_bills"][0]["title"]
+
+
+@pytest.mark.asyncio
 async def test_submit_payment_requires_bank_account(async_client, create_test_user, test_db):
     headers, user = await _login(async_client, create_test_user)
     level, program = await _level_program(test_db)
