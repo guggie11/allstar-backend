@@ -229,6 +229,48 @@ def remove_athlete_dir(athlete_id: uuid.UUID) -> None:
         logger.exception("private upload dir cleanup failed athlete_id=%s", athlete_id)
 
 
+# ── Keuangan Tahap 3 — bukti transfer (kontrak pembayaran.md) ──────────────
+# A submission's proof is not owned by a single athlete (one transfer can
+# cover several children), so it is rooted at PRIVATE_UPLOAD_DIR/payments/
+# instead of under an athlete_id — everything else (atomic write, 0700/0600,
+# path-inside-root check) is identical to the athlete file helpers above.
+
+
+def payment_dir() -> Path:
+    return root_dir() / "payments"
+
+
+def payment_proof_path(submission_id: uuid.UUID, ext: str) -> Path:
+    return _resolve_inside_root(payment_dir() / f"{submission_id}.{ext}")
+
+
+def save_payment_proof_pdf(submission_id: uuid.UUID, raw: bytes) -> None:
+    _atomic_write(payment_proof_path(submission_id, "pdf"), raw)
+
+
+def save_payment_proof_image(submission_id: uuid.UUID, processed: "ProcessedImage") -> None:
+    _atomic_write(payment_proof_path(submission_id, "jpg"), processed.data)
+
+
+def remove_payment_proof(submission_id: uuid.UUID, ext: str) -> None:
+    unlink_quiet(payment_proof_path(submission_id, ext), athlete_id=submission_id, file_id=submission_id)
+
+
+def save_receipt_pdf(submission_id: uuid.UUID, data: bytes) -> Path:
+    """Receipts are generated on demand (contract §Domain: 'generated on
+    demand server-side') — this caches the bytes under the same private
+    root so repeat downloads don't regenerate a PDF that never changes
+    once a submission is `diterima`.
+    """
+    path = _resolve_inside_root(root_dir() / "receipts" / f"{submission_id}.pdf")
+    _atomic_write(path, data)
+    return path
+
+
+def receipt_path(submission_id: uuid.UUID) -> Path:
+    return _resolve_inside_root(root_dir() / "receipts" / f"{submission_id}.pdf")
+
+
 def size_bucket(size_bytes: int) -> str:
     """A coarse bucket for audit logs (contract: size bucket, never the raw size/content/names)."""
     if size_bytes < 1_000_000:

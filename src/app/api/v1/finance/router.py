@@ -7,15 +7,20 @@ and settings.manage).
 """
 import uuid
 from datetime import date
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.responses import StreamingResponse
 
 from app.api.deps import get_db, require_permission
-from app.api.v1.finance import service
+from app.api.v1.finance import payments_service, service
 from app.core.audit import audit_after_commit
+from app.core.exceptions import AppException
 from app.schemas.common import SuccessResponse
 from app.schemas.finance import (
+    BankAccountIn,
+    BankAccountOut,
     BulkInvoiceIn,
     BulkInvoiceOut,
     CancelResultOut,
@@ -25,6 +30,9 @@ from app.schemas.finance import (
     InvoicePatchIn,
     IssueInvoicesIn,
     IssueInvoicesOut,
+    PaymentDetailOut,
+    PaymentQueueOut,
+    RejectPaymentIn,
     RemindInvoiceIn,
     RemindInvoiceOut,
     ScheduleResultOut,
@@ -187,3 +195,124 @@ async def issue_invoices(
         new_value=result.model_dump(mode="json"),
     )
     return SuccessResponse(data=result)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Keuangan Tahap 3 — Pembayaran (kontrak pembayaran.md), admin side
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _serve_private(path: Path, content_type: str, filename: str) -> StreamingResponse:
+    """Same private/no-store/nosniff/inline headers as family/router.py's
+    `_serve_file` — duplicated rather than imported to keep the finance
+    package free of a reverse dependency on the family package.
+    """
+    if not path.exists():
+        raise AppException("FILE_NOT_FOUND", "Berkas tidak ditemukan.", 404)
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'inline; filename="{filename}"',
+    }
+    if content_type == "application/pdf":
+        headers["Content-Security-Policy"] = "sandbox"
+
+    def _iter():
+        with open(path, "rb") as f:
+            yield from iter(lambda: f.read(65536), b"")
+
+    return StreamingResponse(_iter(), media_type=content_type, headers=headers)
+
+
+@router.get("/bank-account", response_model=SuccessResponse[BankAccountOut | None])
+async def get_bank_account(db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
+    return SuccessResponse(data=await payments_service.get_bank_account(db))
+
+
+@router.put("/bank-account", response_model=SuccessResponse[BankAccountOut])
+async def put_bank_account(
+    payload: BankAccountIn, request: Request, db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE),
+):
+    result = await payments_service.update_bank_account(db, payload, _actor(user))
+    await audit_after_commit(
+        db, user_id=user.get("sub"), action="update", module="finance-bank-account",
+        entity_id="bank_account", request=request, new_value={"bank_name": result.bank_name},
+    )
+    return SuccessResponse(data=result, message="Rekening pembayaran disimpan")
+
+
+@router.get("/payments", response_model=SuccessResponse[PaymentQueueOut])
+async def get_payment_queue(status: str | None = None, db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
+    return SuccessResponse(data=await payments_service.list_payment_queue(db, status))
+
+
+@router.get("/payments/{submission_id}", response_model=SuccessResponse[PaymentDetailOut])
+async def get_payment_detail(
+    submission_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(READ),
+):
+    return SuccessResponse(data=await payments_service.get_payment_detail(db, submission_id))
+
+
+@router.get("/payments/{submission_id}/proof")
+async def get_payment_proof(
+    submission_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(READ),
+):
+    sub, path = await payments_service.get_proof_file(db, submission_id)
+    return _serve_private(path, sub.proof_content_type, f"bukti-transfer.{sub.proof_ext}")
+
+
+@router.get("/payments/{submission_id}/receipt.pdf")
+async def get_payment_receipt(
+    submission_id: uuid.UUID, db: AsyncSession = Depends(get_db), _: dict = Depends(READ),
+):
+    pdf_bytes = await payments_service.render_receipt(db, submission_id)
+    return StreamingResponse(
+        iter([pdf_bytes]), media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": 'inline; filename="kuitansi.pdf"',
+            "Content-Security-Policy": "sandbox",
+        },
+    )
+
+
+@router.post("/payments/{submission_id}/accept", response_model=SuccessResponse[PaymentDetailOut])
+async def accept_payment(
+    submission_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE),
+):
+    sub = await payments_service.accept_payment(db, submission_id, _actor(user))
+    await audit_after_commit(
+        db, user_id=user.get("sub"), action="accept", module="finance-payment",
+        entity_id=str(sub.id), request=request, new_value={"receipt_no": sub.receipt_no},
+    )
+    return SuccessResponse(data=await payments_service.get_payment_detail(db, submission_id), message="Pembayaran diterima")
+
+
+@router.post("/payments/{submission_id}/reject", response_model=SuccessResponse[PaymentDetailOut])
+async def reject_payment(
+    submission_id: uuid.UUID, payload: RejectPaymentIn, request: Request,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE),
+):
+    sub = await payments_service.reject_payment(db, submission_id, payload.reason, _actor(user))
+    await audit_after_commit(
+        db, user_id=user.get("sub"), action="reject", module="finance-payment",
+        entity_id=str(sub.id), request=request, new_value={"reason": sub.reject_reason},
+    )
+    return SuccessResponse(data=await payments_service.get_payment_detail(db, submission_id), message="Pembayaran ditolak")
+
+
+@router.post("/invoices/{invoice_id}/proof", response_model=SuccessResponse[PaymentDetailOut], status_code=201)
+async def attach_invoice_proof(
+    invoice_id: uuid.UUID, request: Request,
+    sender_name: str = Form(...), transfer_date: date = Form(...), file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE),
+):
+    from app.models.user import User
+
+    actor = await db.get(User, uuid.UUID(str(user.get("sub"))))
+    sub = await payments_service.attach_proof(db, invoice_id, sender_name, transfer_date, file, actor)
+    await audit_after_commit(
+        db, user_id=user.get("sub"), action="attach_proof", module="finance-payment",
+        entity_id=str(sub.id), request=request, new_value={"invoice_id": str(invoice_id), "receipt_no": sub.receipt_no},
+    )
+    return SuccessResponse(data=await payments_service.get_payment_detail(db, sub.id), message="Bukti dilampirkan")
