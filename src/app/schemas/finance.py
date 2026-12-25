@@ -191,11 +191,21 @@ class InvoiceHistoryItemOut(BaseModel):
     waived_reason: str | None
 
 
+class OtherParentOut(BaseModel):
+    """Second linked parent (kontrak kelola-iuran.md owner fix: design
+    sends bills/pengingat/kuitansi to "ayah dan ibu"). Empty when the
+    athlete is a self-registered adult or has only one parent account."""
+
+    name: str
+    phone: str | None
+
+
 class InvoiceDetailOut(BaseModel):
     athlete_id: uuid.UUID
     name: str
     parent_name: str | None
     phone: str | None
+    other_parents: list[OtherParentOut] = []
     amount: int
     period_month: date | None
     history: list[InvoiceHistoryItemOut]

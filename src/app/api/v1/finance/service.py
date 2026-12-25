@@ -16,6 +16,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.v1.family import service as family_service
 from app.api.v1.registration.service import club_today
 from app.core.exceptions import AppException
 from app.models.finance import (
@@ -42,6 +43,7 @@ from app.schemas.finance import (
     IssueInvoicesOut,
     KpiOut,
     MonthlyRateOut,
+    OtherParentOut,
     PairOut,
     StatusCountsOut,
     TariffScheduleIn,
@@ -291,9 +293,12 @@ async def _lock_schedule(db: AsyncSession) -> None:
 async def _notify_affected_families(
     db: AsyncSession, changed: dict[tuple[uuid.UUID, uuid.UUID], tuple[int | None, int]], effective_month: date,
 ) -> int:
-    """One notification per family whose active athlete's pair price
-    changed (contract §Domain): lists the child + old -> new + effective
-    month. Returns the number of distinct families notified.
+    """One notification per family ACCOUNT whose active athlete's pair price
+    changed (contract §Domain), reaching both "ayah dan ibu" — the design's
+    bills/pengingat/kuitansi go to every linked parent account, not only the
+    family owner that registered the child. Each account in a family gets
+    the same lines (the child + old -> new + effective month). Returns the
+    number of distinct ACCOUNTS notified (not families).
     """
     if not changed:
         return 0
@@ -305,7 +310,7 @@ async def _notify_affected_families(
         )
     ).scalars().all()
 
-    by_account: dict[uuid.UUID, list[str]] = {}
+    by_root: dict[uuid.UUID, list[str]] = {}
     for a in rows:
         key = (a.program_id, a.level_id)
         if key not in changed:
@@ -313,15 +318,26 @@ async def _notify_affected_families(
         old_price, new_price = changed[key]
         old_text = f"Rp {old_price:,}".replace(",", ".") if old_price is not None else "belum ada"
         new_text = f"Rp {new_price:,}".replace(",", ".")
-        by_account.setdefault(a.account_id, []).append(f"{a.name}: {old_text} -> {new_text}")
+        by_root.setdefault(a.account_id, []).append(f"{a.name}: {old_text} -> {new_text}")
+
+    if not by_root:
+        return 0
+
+    # Batched (owner fix: "no per-athlete N+1 for many athletes") — one
+    # query for every affected family's root, not one per family in a loop.
+    member_map = await family_service.family_member_ids_map(db, list(by_root.keys()))
 
     month_text = _month_label(effective_month)
-    for account_id, lines in by_account.items():
-        db.add(Notification(
-            id=uuid.uuid4(), user_id=account_id, title="Tarif iuran berubah",
-            message=f"Mulai {month_text}: " + "; ".join(lines), type="info", link=None,
-        ))
-    return len(by_account)
+    notified = 0
+    for root, lines in by_root.items():
+        message = f"Mulai {month_text}: " + "; ".join(lines)
+        for account_id in member_map.get(root, {root}):
+            db.add(Notification(
+                id=uuid.uuid4(), user_id=account_id, title="Tarif iuran berubah",
+                message=message, type="info", link=None,
+            ))
+            notified += 1
+    return notified
 
 
 async def schedule_tariff(
@@ -731,11 +747,24 @@ async def get_invoice_detail(db: AsyncSession, athlete_id: uuid.UUID) -> Invoice
         raise _invoice_not_found()
 
     parent_name = phone = None
+    other_parents: list[OtherParentOut] = []
     if not athlete.is_self:
         account = await db.get(User, athlete.account_id)
         profile = await db.get(RegistrantProfile, athlete.account_id)
         parent_name = account.name if account else None
         phone = profile.phone if profile else None
+
+        # Owner fix: design sends bills/pengingat/kuitansi to "ayah dan
+        # ibu" — surface the second linked parent too (owner stays primary).
+        family_ids = await family_service.family_member_ids(db, athlete.account_id)
+        for other_id in sorted(family_ids - {athlete.account_id}, key=str):
+            other_user = await db.get(User, other_id)
+            if other_user is None:
+                continue
+            other_profile = await db.get(RegistrantProfile, other_id)
+            other_parents.append(
+                OtherParentOut(name=other_user.name, phone=other_profile.phone if other_profile else None)
+            )
 
     history_rows = (
         await db.execute(
@@ -753,6 +782,7 @@ async def get_invoice_detail(db: AsyncSession, athlete_id: uuid.UUID) -> Invoice
     latest = history_rows[0] if history_rows else None
     return InvoiceDetailOut(
         athlete_id=athlete.id, name=athlete.name, parent_name=parent_name, phone=phone,
+        other_parents=other_parents,
         amount=latest.amount if latest else 0, period_month=latest.period_month if latest else None,
         history=history,
     )
@@ -818,14 +848,15 @@ async def bulk_mark_lunas(db: AsyncSession, ids: list[uuid.UUID], actor_id: uuid
 
 
 async def remind_invoices(db: AsyncSession, ids: list[uuid.UUID]) -> dict:
-    """In-app notification to the athlete's account (contract §API: "same
-    family resolution as tariff notifications" — tariff's
-    `_notify_affected_families` also targets `Athlete.account_id`, not every
-    linked family account). Only `belum`, at most once per invoice per day.
+    """In-app notification to every account in the athlete's family — owner
+    fix: design sends bills/pengingat/kuitansi to "ayah dan ibu", not only
+    `Athlete.account_id` (the family owner who registered the child). Only
+    `belum`, at most once per invoice per day; `sent` still counts invoices
+    reminded, not individual notifications fired.
     """
     today = club_today()
-    sent = 0
     skipped = 0
+    due_invoices: list[FinanceInvoice] = []
     for invoice_id in sorted(dict.fromkeys(ids)):
         invoice = (
             await db.execute(
@@ -834,24 +865,31 @@ async def remind_invoices(db: AsyncSession, ids: list[uuid.UUID]) -> dict:
                 .with_for_update()
             )
         ).scalar_one_or_none()
-        if invoice is None or invoice.status != "belum":
+        if invoice is None or invoice.status != "belum" or invoice.last_reminded_at == today:
             skipped += 1
             continue
-        if invoice.last_reminded_at == today:
-            skipped += 1
-            continue
-        athlete = invoice.athlete
-        amount_text = f"Rp {invoice.amount:,}".replace(",", ".")
-        db.add(Notification(
-            id=uuid.uuid4(), user_id=athlete.account_id, title="Pengingat iuran",
-            message=(
+        due_invoices.append(invoice)
+
+    sent = 0
+    if due_invoices:
+        # Batched (owner fix: "no per-athlete N+1 for many athletes") — one
+        # query for every invoice's family root at once.
+        roots = [inv.athlete.account_id for inv in due_invoices]
+        member_map = await family_service.family_member_ids_map(db, roots)
+        for invoice in due_invoices:
+            athlete = invoice.athlete
+            amount_text = f"Rp {invoice.amount:,}".replace(",", ".")
+            message = (
                 f"Iuran {_month_label(invoice.period_month)} {athlete.name} {amount_text} belum dibayar. "
                 f"Jatuh tempo {_fmt_day_month(invoice.due_date)}."
-            ),
-            type="warning", link=None,
-        ))
-        invoice.last_reminded_at = today
-        sent += 1
+            )
+            for account_id in member_map.get(athlete.account_id, {athlete.account_id}):
+                db.add(Notification(
+                    id=uuid.uuid4(), user_id=account_id, title="Pengingat iuran",
+                    message=message, type="warning", link=None,
+                ))
+            invoice.last_reminded_at = today
+            sent += 1
     await db.commit()
     return {"sent": sent, "skipped": skipped}
 

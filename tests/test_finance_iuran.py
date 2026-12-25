@@ -135,6 +135,23 @@ async def _member(
     return a
 
 
+async def _second_parent(test_db, owner_id, name="Ortu Kedua", relation="Ibu") -> User:
+    """A second parent linked to `owner_id`'s family (contract owner fix:
+    design sends bills/pengingat/kuitansi to "ayah dan ibu")."""
+    user = User(
+        id=uuid.uuid4(), name=name, email=f"iuparent-{uuid.uuid4().hex[:8]}@example.com",
+        status="active", is_verified=True, password_hash=None,
+    )
+    test_db.add(user)
+    await test_db.flush()
+    test_db.add(RegistrantProfile(
+        user_id=user.id, kind="parent", phone="0813-kedua", relation=relation, family_owner_id=owner_id,
+    ))
+    await test_db.commit()
+    await test_db.refresh(user)
+    return user
+
+
 async def _schedule_price(test_db, program, level, amount, effective_month):
     pairs = await finance_service._open_pairs(test_db)
     prices = [
@@ -474,3 +491,107 @@ async def test_read_only_cannot_issue_or_patch(async_client, test_db, actor):
     headers, _user = await actor(perms=("finance.read",))
     res = await async_client.post(f"{API}/invoices/issue", json={"month": "2027-02-01"}, headers=headers)
     assert res.status_code == 403
+
+
+# ── Owner fix: bills/reminders/receipts reach "ayah dan ibu" ────────────────
+
+
+@pytest.mark.asyncio
+async def test_remind_notifies_both_linked_parents(test_db):
+    level = await _level(test_db)
+    program = await _program(test_db, levels=[level])
+    await _schedule_price(test_db, program, level, 350000, FEB_2027)
+    member = await _member(test_db, level=level, program=program)
+    second_parent = await _second_parent(test_db, member.account_id)
+    await finance_service.issue_invoices(test_db, FEB_2027)
+    invoice = (
+        await test_db.execute(select(FinanceInvoice).where(FinanceInvoice.athlete_id == member.id))
+    ).scalar_one()
+
+    result = await finance_service.remind_invoices(test_db, [invoice.id])
+    assert result == {"sent": 1, "skipped": 0}
+
+    notifs = (
+        await test_db.execute(
+            select(Notification).where(Notification.user_id.in_([member.account_id, second_parent.id]))
+        )
+    ).scalars().all()
+    assert {n.user_id for n in notifs} == {member.account_id, second_parent.id}
+    assert len(notifs) == 2
+    assert all("belum dibayar" in n.message for n in notifs)
+
+    # Still at most once per invoice per day, regardless of family size.
+    again = await finance_service.remind_invoices(test_db, [invoice.id])
+    assert again == {"sent": 0, "skipped": 1}
+
+
+@pytest.mark.asyncio
+async def test_sabotage_remind_without_family_lookup_misses_second_parent(test_db, monkeypatch):
+    """Sabotage: if remind_invoices ever goes back to notifying only
+    Athlete.account_id, the second linked parent gets nothing — prove the
+    test catches that, then revert."""
+    level = await _level(test_db)
+    program = await _program(test_db, levels=[level])
+    await _schedule_price(test_db, program, level, 350000, FEB_2027)
+    member = await _member(test_db, level=level, program=program)
+    second_parent = await _second_parent(test_db, member.account_id)
+    await finance_service.issue_invoices(test_db, FEB_2027)
+    invoice = (
+        await test_db.execute(select(FinanceInvoice).where(FinanceInvoice.athlete_id == member.id))
+    ).scalar_one()
+
+    async def _owner_only_map(db, roots):
+        return {r: {r} for r in roots}
+
+    monkeypatch.setattr(finance_service.family_service, "family_member_ids_map", _owner_only_map)
+    await finance_service.remind_invoices(test_db, [invoice.id])
+
+    notifs = (
+        await test_db.execute(select(Notification).where(Notification.user_id == second_parent.id))
+    ).scalars().all()
+    assert notifs == [], "sabotage expected to prove the bug — second parent must get nothing here"
+    # (reverted automatically: monkeypatch only applies inside this test)
+
+
+@pytest.mark.asyncio
+async def test_tariff_schedule_notifies_both_linked_parents(test_db):
+    level = await _level(test_db)
+    program = await _program(test_db, levels=[level])
+    member = await _member(test_db, level=level, program=program)
+    second_parent = await _second_parent(test_db, member.account_id)
+
+    today = club_today()
+    options = finance_service.effective_options(today, has_version=False)
+    target_month = options[0]
+    pairs = await finance_service._open_pairs(test_db)
+    prices = [PriceIn(program_id=p.id, class_level_id=lv.id, amount=200000) for p, lv in pairs]
+
+    version = await finance_service.schedule_tariff(
+        test_db,
+        TariffScheduleIn(effective_month=target_month, prices=prices, fees=FeesIn(), notify_parents=True),
+        None,
+    )
+    assert version.notified_count == 2
+
+    notifs = (
+        await test_db.execute(
+            select(Notification).where(Notification.user_id.in_([member.account_id, second_parent.id]))
+        )
+    ).scalars().all()
+    assert {n.user_id for n in notifs} == {member.account_id, second_parent.id}
+    assert len(notifs) == 2
+
+
+@pytest.mark.asyncio
+async def test_invoice_detail_lists_other_parent(test_db):
+    level = await _level(test_db)
+    program = await _program(test_db, levels=[level])
+    await _schedule_price(test_db, program, level, 350000, FEB_2027)
+    member = await _member(test_db, level=level, program=program, name=_name("DuaOrtu"))
+    await _second_parent(test_db, member.account_id, name="Ibu Dua")
+    await finance_service.issue_invoices(test_db, FEB_2027)
+
+    detail = await finance_service.get_invoice_detail(test_db, member.id)
+    assert detail.parent_name == "Ortu Iuran"
+    assert [p.name for p in detail.other_parents] == ["Ibu Dua"]
+    assert detail.other_parents[0].phone == "0813-kedua"
