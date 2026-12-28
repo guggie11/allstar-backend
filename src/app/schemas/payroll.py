@@ -144,3 +144,111 @@ class ContractSummaryOut(BaseModel):
     scheme: Literal["CAMPURAN", "GAJI TETAP", "PER SESI", "PER EVENT", "BELUM DIATUR"]
     kind: ContractKind | None
     contract_until: date | None
+
+
+# ── Honor Tahap 2: payroll periods (kontrak honor-tahap2.md) ──────────────
+
+RunStatus = Literal["draf", "diajukan", "disetujui"]
+ManualKind = Literal["lembur", "bonus", "kasbon", "potongan", "komponen"]
+
+
+class SlipLineOut(BaseModel):
+    type: str
+    code: str | None
+    name: str
+    qty: int | None
+    rate: int | None
+    amount: int
+    calc: str
+    no_checkin: bool = False
+
+
+class SessionRowOut(BaseModel):
+    date: date
+    program: str
+    duration_minutes: int
+    no_checkin: bool
+
+
+class PersonSummaryOut(BaseModel):
+    person_type: PersonType
+    id: uuid.UUID
+    name: str
+    role: str
+    scheme: Literal["CAMPURAN", "GAJI TETAP", "PER SESI", "PER EVENT", "BELUM DIATUR"]
+    component_summary: str
+    total: int
+    status: str
+    no_checkin_count: int
+
+
+class PeriodKpisOut(BaseModel):
+    total: int
+    honor_coach: int
+    gaji_pegawai: int
+    bonus: int
+    potongan: int
+
+
+class PeriodOut2(BaseModel):
+    """`GET /payroll/periods/current` and `/{period_start}` (contract §API)."""
+
+    period: PeriodOut
+    status: RunStatus
+    kpis: PeriodKpisOut
+    people: list[PersonSummaryOut]
+    can_submit: bool
+    submit_reason: str | None
+    returned_note: str | None
+
+
+class ManualLineOut(BaseModel):
+    id: uuid.UUID
+    kind: ManualKind
+    code: str | None
+    qty: int | None
+    base_amount: int | None
+    amount: int
+    note: str
+    calc: str
+    created_at: UTCDateTime
+
+
+class PersonDetailOut(BaseModel):
+    person_type: PersonType
+    id: uuid.UUID
+    name: str
+    role: str
+    scheme: Literal["CAMPURAN", "GAJI TETAP", "PER SESI", "PER EVENT", "BELUM DIATUR"]
+    status: str
+    lines: list[SlipLineOut]
+    manual_lines: list[ManualLineOut]
+    total: int
+    no_checkin_count: int
+    sessions: list[SessionRowOut]
+    bank_name: str | None
+    bank_account_number: str | None
+    bank_account_holder: str | None
+    locked: bool
+
+
+class ManualLineIn(BaseModel):
+    kind: ManualKind
+    #: Required for kind='komponen' (pv/as/emas/perak/perunggu/pa/tr/ev).
+    code: str | None = None
+    #: Jam (lembur) or quantity (komponen).
+    qty: int | None = Field(default=None, ge=1)
+    #: pv only: the rupiah base the percent is applied to.
+    base_amount: int | None = Field(default=None, ge=0, le=MAX_RUPIAH)
+    note: str = Field(min_length=1, max_length=300)
+
+
+class ReturnRunIn(BaseModel):
+    note: str = Field(min_length=1, max_length=500)
+
+
+class PeriodListRowOut(BaseModel):
+    start: date
+    end: date
+    status: RunStatus
+    total: int | None
