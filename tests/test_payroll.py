@@ -593,6 +593,10 @@ class TestBankNumberOmittedField:
         assert "bank_account_number" not in payload
         res = await async_client.put(contracts_api("coach", coach.id), json=payload, headers=headers)
         assert res.status_code == 200, res.text
+        # The PUT response itself must not reveal the full number to an
+        # editor without payroll.bank.read.
+        assert "1234567890" not in res.text
+        assert res.json()["data"]["scheduled"]["bank_account_number"].endswith("7890")
 
         bank_reader = await create_test_user(email="bn1-bankreader@example.com")
         bank_role = await create_role("payroll-bank-reader-bn1", permissions=["payroll.read", "payroll.bank.read"])
@@ -658,7 +662,8 @@ class TestBankNumberOmittedField:
         }
         res = await async_client.put(contracts_api("coach", coach.id), json=payload, headers=headers)
         assert res.status_code == 200, res.text
-        assert res.json()["data"]["scheduled"]["bank_account_number"] == "1234567890"
+        # Editor lacks payroll.bank.read: the PUT response is masked too.
+        assert res.json()["data"]["scheduled"]["bank_account_number"] == "····7890"
 
         # Masking (contract §Permissions) is unaffected by this fix: a plain
         # payroll.read viewer still only sees the masked number on a GET.

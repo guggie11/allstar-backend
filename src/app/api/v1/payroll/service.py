@@ -504,6 +504,7 @@ def _validate_component(
 
 async def update_contract(
     db: AsyncSession, person_type: str, person_id: uuid.UUID, payload: ContractIn, actor_id: uuid.UUID | None,
+    *, show_bank: bool = False,
 ) -> ContractOut:
     person = await _get_person(db, person_type, person_id)
     position = person.position if person_type == "coach" else None
@@ -558,7 +559,7 @@ async def update_contract(
         db.add(PayrollContractComponent(contract_id=row.id, code=comp_in.code, amount=comp_in.amount))
     await db.commit()
 
-    return await get_contract(db, person_type, person_id, show_bank=True)
+    return await get_contract(db, person_type, person_id, show_bank=show_bank)
 
 
 async def list_contract_summaries(db: AsyncSession, person_type: str) -> list[ContractSummaryOut]:

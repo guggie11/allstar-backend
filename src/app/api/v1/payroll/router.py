@@ -119,7 +119,11 @@ async def put_contract(
     person_type: PersonType, person_id: uuid.UUID, payload: ContractIn, request: Request,
     db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE),
 ):
-    result = await service.update_contract(db, person_type, person_id, payload, _actor(user))
+    actor = _actor_required(user)
+    show_bank = await service.is_self(db, actor, person_type, person_id) or await service.has_permission(
+        db, actor, "payroll.bank.read",
+    )
+    result = await service.update_contract(db, person_type, person_id, payload, actor, show_bank=show_bank)
     await audit_after_commit(
         db, user_id=user.get("sub"), action="update", module="payroll-contract",
         entity_id=str(person_id), request=request,
