@@ -57,6 +57,11 @@ async def lifespan(app: FastAPI):
             from app.core.training_seed import seed_training
 
             await seed_training(db)
+            # Honor Tahap 1 (kontrak honor-tahap1.md): the 15 catalog codes,
+            # insert-missing-only so an admin's default_rate edits survive.
+            from app.core.payroll_seed import seed_payroll_components
+
+            await seed_payroll_components(db)
     except Exception as exc:
         # Startup must still succeed without a database (tests, or a first
         # boot before the DB is healthy). But swallowing this silently gave a

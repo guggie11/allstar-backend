@@ -150,6 +150,20 @@ SEED_PERMISSIONS = [
      "group": "Finance",
      "description": "Jadwalkan tarif baru atau batalkan jadwal tarif yang belum berlaku.",
      "is_dangerous": True},
+    # ── Honor Tahap 1 — Kontrak & honor (kontrak honor-tahap1.md) ──
+    {"slug": "payroll.read", "name": "Lihat honor", "module": "payroll", "action": "read",
+     "group": "Finance", "description": "Lihat kontrak, komponen honor, dan pengaturan siklus semua orang."},
+    {"slug": "payroll.update", "name": "Kelola honor", "module": "payroll", "action": "update",
+     "group": "Finance",
+     "description": "Ubah kontrak, tarif bawaan komponen, dan pengaturan siklus bayar.",
+     "is_dangerous": True},
+    # Seeded now, used starting Tahap 2 (persetujuan Owner atas hasil hitung honor).
+    {"slug": "payroll.approve", "name": "Setujui honor", "module": "payroll", "action": "approve",
+     "group": "Finance", "description": "Menyetujui hasil hitung honor sebelum dibayarkan (Tahap 2)."},
+    {"slug": "payroll.bank.read", "name": "Lihat nomor rekening penuh", "module": "payroll",
+     "action": "bank.read", "group": "Finance",
+     "description": "Lihat nomor rekening gaji orang lain secara penuh, bukan hanya 4 digit terakhir.",
+     "is_dangerous": True},
 ]
 
 
@@ -175,13 +189,14 @@ MODULE_LABELS = {
     "members": "Anggota",
     "sessions": "Sesi Latihan",
     "finance": "Keuangan",
+    "payroll": "Honor & Gaji",
 }
 
 # Order the rows so the resources an admin touches most sit at the top.
 MODULE_ORDER = [
     "users", "roles", "permissions", "menu",
     "settings", "notifications", "category", "curriculum", "training", "registration", "members",
-    "sessions", "finance",
+    "sessions", "finance", "payroll",
     "audit", "dashboard", "profile",
 ]
 
@@ -460,6 +475,12 @@ SEED_MENUS = [
     # docstring).
     {"label": "Keuangan", "path": "/keuangan/iuran", "icon": "Wallet",
      "parent": None, "order_index": 9, "required_permission": "finance.read"},
+    # Honor Tahap 1 (kontrak honor-tahap1.md): a sibling tab under the same
+    # Keuangan section, gated on payroll.read instead of finance.read so a
+    # user with only payroll rights still gets a menu entry into the module
+    # (router.py routes /keuangan straight to /keuangan/honor for them).
+    {"label": "Honor & gaji", "path": "/keuangan/honor", "icon": "Wallet",
+     "parent": None, "order_index": 10, "required_permission": "payroll.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",
