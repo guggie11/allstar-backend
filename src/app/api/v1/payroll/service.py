@@ -513,8 +513,6 @@ async def update_contract(
     for comp_in in payload.components:
         _validate_component(comp_in, catalog, person_type, position, seen)
 
-    if payload.bank_account_number is not None and not (5 <= len(payload.bank_account_number) <= 30):
-        raise _validation("Nomor rekening harus 5-30 digit.")
     if payload.bank_account_holder is not None and len(payload.bank_account_holder) > 100:
         raise _validation("Nama pemilik rekening maksimal 100 karakter.")
 
@@ -523,6 +521,24 @@ async def update_contract(
     is_first = not versions
     target_from = settings.current_period.start if is_first else settings.next_period_start
 
+    # `bank_account_number` is full-replace like every other field — EXCEPT
+    # when the client omits it entirely from the request body, which only
+    # happens when the editor cannot see the full number (payroll.update
+    # without payroll.bank.read, FE ContractCard): in that case we must not
+    # let an absent field wipe out the stored number, so we carry it over
+    # from the person's latest existing version (the one effective now, or
+    # else the newest one). An explicit `null` still clears it; an explicit
+    # value still replaces it (contract review finding: data-loss bug).
+    if "bank_account_number" in payload.model_fields_set:
+        bank_account_number = payload.bank_account_number
+        if bank_account_number is not None and not (5 <= len(bank_account_number) <= 30):
+            raise _validation("Nomor rekening harus 5-30 digit.")
+    else:
+        today_start = settings.current_period.start
+        current_version = next((v for v in versions if v.effective_from <= today_start), None)
+        latest_version = current_version or (versions[0] if versions else None)
+        bank_account_number = latest_version.bank_account_number if latest_version else None
+
     existing_same = next((v for v in versions if v.effective_from == target_from), None)
     if existing_same is not None:
         await db.delete(existing_same)
@@ -530,7 +546,7 @@ async def update_contract(
 
     row = PayrollContract(
         id=uuid.uuid4(), kind=payload.kind, contract_until=payload.contract_until,
-        bank_name=payload.bank_name, bank_account_number=payload.bank_account_number,
+        bank_name=payload.bank_name, bank_account_number=bank_account_number,
         bank_account_holder=payload.bank_account_holder, note=payload.note,
         effective_from=target_from, created_by=actor_id,
         coach_profile_id=person_id if person_type == "coach" else None,

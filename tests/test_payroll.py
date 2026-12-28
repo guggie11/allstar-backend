@@ -548,3 +548,122 @@ class TestPermissionMatrix:
             headers=await hdrs(async_client, reader),
         )
         assert res.status_code == 403
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Review fix: PUT is full-replace, but an omitted bank_account_number must
+# not wipe out the stored number for an editor who cannot see it (editor
+# has payroll.update without payroll.bank.read, so FE omits the field).
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestBankNumberOmittedField:
+    async def _seed_contract_with_bank(self, async_client, test_db, create_test_user, create_role, assign_role, email):
+        admin = await create_test_user(email=f"{email}-admin@example.com")
+        admin_role = await create_role(f"payroll-admin-{email}", permissions=["payroll.update", "payroll.bank.read"])
+        await assign_role(admin, admin_role)
+        _, coach = await _make_coach(test_db, create_test_user, f"{email}-coach@example.com")
+        await async_client.put(
+            contracts_api("coach", coach.id),
+            json={
+                "kind": "tetap", "bank_name": "BCA", "bank_account_number": "1234567890",
+                "bank_account_holder": "Budi", "components": [{"code": "gp", "amount": 1_000_000}],
+            },
+            headers=await hdrs(async_client, admin),
+        )
+        return coach
+
+    async def test_omitted_field_keeps_existing_bank_number(
+        self, async_client, seeded, test_db, create_test_user, create_role, assign_role,
+    ):
+        coach = await self._seed_contract_with_bank(
+            async_client, test_db, create_test_user, create_role, assign_role, "bn1",
+        )
+        editor = await create_test_user(email="bn1-editor@example.com")
+        editor_role = await create_role("payroll-editor-no-bank1", permissions=["payroll.update"])
+        await assign_role(editor, editor_role)
+        headers = await hdrs(async_client, editor)
+
+        # The editor cannot see the bank number, so the FE omits the key
+        # entirely (no `bank_account_number` in the body at all).
+        payload = {
+            "kind": "tetap", "bank_name": "BCA", "bank_account_holder": "Budi",
+            "components": [{"code": "gp", "amount": 1_200_000}],
+        }
+        assert "bank_account_number" not in payload
+        res = await async_client.put(contracts_api("coach", coach.id), json=payload, headers=headers)
+        assert res.status_code == 200, res.text
+
+        bank_reader = await create_test_user(email="bn1-bankreader@example.com")
+        bank_role = await create_role("payroll-bank-reader-bn1", permissions=["payroll.read", "payroll.bank.read"])
+        await assign_role(bank_reader, bank_role)
+        check = await async_client.get(contracts_api("coach", coach.id), headers=await hdrs(async_client, bank_reader))
+        # Second save schedules for next period -> check the "scheduled" version.
+        assert check.json()["data"]["scheduled"]["bank_account_number"] == "1234567890"
+
+    async def test_explicit_null_still_clears_bank_number(
+        self, async_client, seeded, test_db, create_test_user, create_role, assign_role,
+    ):
+        coach = await self._seed_contract_with_bank(
+            async_client, test_db, create_test_user, create_role, assign_role, "bn2",
+        )
+        bank_editor = await create_test_user(email="bn2-editor@example.com")
+        editor_role = await create_role("payroll-editor-bank2", permissions=["payroll.update", "payroll.bank.read"])
+        await assign_role(bank_editor, editor_role)
+        headers = await hdrs(async_client, bank_editor)
+
+        payload = {
+            "kind": "tetap", "bank_name": "BCA", "bank_account_holder": "Budi",
+            "bank_account_number": None,
+            "components": [{"code": "gp", "amount": 1_200_000}],
+        }
+        res = await async_client.put(contracts_api("coach", coach.id), json=payload, headers=headers)
+        assert res.status_code == 200, res.text
+        assert res.json()["data"]["scheduled"]["bank_account_number"] is None
+
+    async def test_explicit_value_replaces_bank_number(
+        self, async_client, seeded, test_db, create_test_user, create_role, assign_role,
+    ):
+        coach = await self._seed_contract_with_bank(
+            async_client, test_db, create_test_user, create_role, assign_role, "bn3",
+        )
+        bank_editor = await create_test_user(email="bn3-editor@example.com")
+        editor_role = await create_role("payroll-editor-bank3", permissions=["payroll.update", "payroll.bank.read"])
+        await assign_role(bank_editor, editor_role)
+        headers = await hdrs(async_client, bank_editor)
+
+        payload = {
+            "kind": "tetap", "bank_name": "BCA", "bank_account_holder": "Budi",
+            "bank_account_number": "9999988888",
+            "components": [{"code": "gp", "amount": 1_200_000}],
+        }
+        res = await async_client.put(contracts_api("coach", coach.id), json=payload, headers=headers)
+        assert res.status_code == 200, res.text
+        assert res.json()["data"]["scheduled"]["bank_account_number"] == "9999988888"
+
+    async def test_omitted_field_masking_unchanged_on_a_later_read(
+        self, async_client, seeded, test_db, create_test_user, create_role, assign_role, auth_headers,
+    ):
+        coach = await self._seed_contract_with_bank(
+            async_client, test_db, create_test_user, create_role, assign_role, "bn4",
+        )
+        editor = await create_test_user(email="bn4-editor@example.com")
+        editor_role = await create_role("payroll-editor-no-bank4", permissions=["payroll.update"])
+        await assign_role(editor, editor_role)
+        headers = await hdrs(async_client, editor)
+
+        payload = {
+            "kind": "tetap", "bank_name": "BCA", "bank_account_holder": "Budi",
+            "components": [{"code": "gp", "amount": 1_200_000}],
+        }
+        res = await async_client.put(contracts_api("coach", coach.id), json=payload, headers=headers)
+        assert res.status_code == 200, res.text
+        assert res.json()["data"]["scheduled"]["bank_account_number"] == "1234567890"
+
+        # Masking (contract §Permissions) is unaffected by this fix: a plain
+        # payroll.read viewer still only sees the masked number on a GET.
+        reader = await create_test_user(email="bn4-reader@example.com")
+        reader_role = await create_role("payroll-reader-bn4", permissions=["payroll.read"])
+        await assign_role(reader, reader_role)
+        check = await async_client.get(contracts_api("coach", coach.id), headers=auth_headers(reader))
+        assert check.json()["data"]["scheduled"]["bank_account_number"] == "····7890"
