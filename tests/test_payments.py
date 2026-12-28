@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import delete, select
 
 from app.api.v1.finance import service as finance_service
+from app.api.v1.registration.service import club_today
 from app.core.training_seed import seed_training
 from app.models.audit import AppSetting
 from app.models.finance import (
@@ -252,7 +253,7 @@ async def test_submit_payment_requires_bank_account(async_client, create_test_us
 
     res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -271,7 +272,7 @@ async def test_submit_payment_locks_invoice_and_admin_accept_flow(async_client, 
     await _set_tariff(test_db, program, level, 350000)
     athlete = await _athlete(test_db, user.id, program, level)
     inv = await _invoice(test_db, athlete, program, level)
-    transfer_date = date.today()
+    transfer_date = club_today()
 
     res = await async_client.post(
         f"{FAMILY_API}/payments",
@@ -287,7 +288,7 @@ async def test_submit_payment_locks_invoice_and_admin_accept_flow(async_client, 
     # The same invoice cannot be submitted again while menunggu.
     res2 = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": club_today().isoformat()},
         files={"file": ("bukti2.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -373,7 +374,7 @@ async def test_reject_payment_unlocks_invoice_and_shows_reason(async_client, cre
 
     res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -415,7 +416,7 @@ async def test_admin_attach_proof_creates_accepted_submission(async_client, crea
 
     res = await async_client.post(
         f"{FINANCE_API}/invoices/{inv.id}/proof",
-        data={"sender_name": "Via WhatsApp", "transfer_date": date.today().isoformat()},
+        data={"sender_name": "Via WhatsApp", "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=admin_headers, cookies=_csrf(admin_headers),
     )
@@ -438,7 +439,7 @@ async def test_submit_payment_rejects_future_transfer_date_and_missing_sender(as
     athlete = await _athlete(test_db, user.id, program, level)
     inv = await _invoice(test_db, athlete, program, level)
 
-    future = (date.today() + timedelta(days=1)).isoformat()
+    future = (club_today() + timedelta(days=1)).isoformat()
     res = await async_client.post(
         f"{FAMILY_API}/payments",
         data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": future},
@@ -450,7 +451,7 @@ async def test_submit_payment_rejects_future_transfer_date_and_missing_sender(as
 
     res2 = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": "  ", "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": "  ", "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -506,7 +507,7 @@ async def test_other_family_cannot_submit_invoice_not_theirs(async_client, creat
     stranger_headers, _stranger = await _login(async_client, create_test_user)
     res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": "Orang Lain", "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": "Orang Lain", "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=stranger_headers, cookies=_csrf(stranger_headers),
     )
@@ -530,7 +531,7 @@ async def test_other_family_cannot_download_a_receipt_not_theirs(async_client, c
 
     submit_res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": owner.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": owner.name, "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=owner_headers, cookies=_csrf(owner_headers),
     )
@@ -563,13 +564,13 @@ async def test_history_only_shows_own_family_submissions(async_client, create_te
 
     await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv_a.id)], "sender_name": owner_a.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv_a.id)], "sender_name": owner_a.name, "transfer_date": club_today().isoformat()},
         files={"file": ("a.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=owner_a_headers, cookies=_csrf(owner_a_headers),
     )
     await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv_b.id)], "sender_name": owner_b.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv_b.id)], "sender_name": owner_b.name, "transfer_date": club_today().isoformat()},
         files={"file": ("b.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=owner_b_headers, cookies=_csrf(owner_b_headers),
     )
@@ -603,7 +604,7 @@ async def test_second_parent_sees_same_bills_and_is_locked_out_after_first_submi
 
     submit_res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": owner.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": owner.name, "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=owner_headers, cookies=_csrf(owner_headers),
     )
@@ -611,7 +612,7 @@ async def test_second_parent_sees_same_bills_and_is_locked_out_after_first_submi
 
     second_submit_res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": second_parent.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": second_parent.name, "transfer_date": club_today().isoformat()},
         files={"file": ("bukti2.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=second_headers, cookies=_csrf(second_headers),
     )
@@ -652,7 +653,7 @@ async def test_non_finance_user_cannot_call_admin_endpoints(async_client, create
 
     attach = await async_client.post(
         f"{FINANCE_API}/invoices/{uuid.uuid4()}/proof",
-        data={"sender_name": "X", "transfer_date": date.today().isoformat()},
+        data={"sender_name": "X", "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.jpg", _tiny_jpeg(), "image/jpeg")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -674,7 +675,7 @@ async def test_submit_payment_rejects_non_image_non_pdf_file(async_client, creat
 
     res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.exe", b"MZ\x90\x00this-is-not-an-image-or-pdf", "application/octet-stream")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -699,7 +700,7 @@ async def test_submit_payment_rejects_oversized_file(async_client, create_test_u
     oversized = b"%PDF-1.4\n" + (b"0" * (11 * 1024 * 1024))  # > storage.MAX_UPLOAD_BYTES (10 MB)
     res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": club_today().isoformat()},
         files={"file": ("besar.pdf", oversized, "application/pdf")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -719,7 +720,7 @@ async def test_submit_payment_accepts_a_real_pdf_proof(async_client, create_test
 
     res = await async_client.post(
         f"{FAMILY_API}/payments",
-        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+        data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": club_today().isoformat()},
         files={"file": ("bukti.pdf", b"%PDF-1.4\nfake-but-valid-header\n%%EOF", "application/pdf")},
         headers=headers, cookies=_csrf(headers),
     )
@@ -760,7 +761,7 @@ async def test_submit_payment_hits_429_after_the_upload_rate_limit(
     for inv in invoices:
         res = await async_client.post(
             f"{FAMILY_API}/payments",
-            data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": date.today().isoformat()},
+            data={"invoice_ids": [str(inv.id)], "sender_name": user.name, "transfer_date": club_today().isoformat()},
             files={"file": (f"bukti-{inv.id}.jpg", _tiny_jpeg(), "image/jpeg")},
             headers=headers, cookies=_csrf(headers),
         )
