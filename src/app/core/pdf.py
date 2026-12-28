@@ -100,3 +100,88 @@ def render_receipt_pdf(data: ReceiptData) -> bytes:
     c.showPage()
     c.save()
     return buf.getvalue()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Honor Tahap 2 (kontrak honor-tahap2.md): slip honor PDF
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@dataclass
+class SlipPdfLine:
+    name: str
+    calc: str
+    amount: int
+
+
+@dataclass
+class SlipPdfData:
+    club_name: str
+    period_label: str
+    payday: date
+    name: str
+    role: str
+    lines: list[SlipPdfLine]
+    total: int
+    is_draft: bool
+
+
+def _latin1_safe(text: str) -> str:
+    """reportlab's base-14 fonts (Helvetica) are Latin-1 only — a name with
+    e.g. CJK or emoji must not crash PDF generation (contract §Tests: "PDF
+    renders non-Latin names without crashing"). Unsupported characters are
+    dropped rather than raising.
+    """
+    return text.encode("latin-1", "replace").decode("latin-1").replace("?", "·")
+
+
+def render_payroll_slip_pdf(data: SlipPdfData) -> bytes:
+    buf = BytesIO()
+    c = canvas.Canvas(buf, pagesize=A5, pageCompression=0)
+    width, height = A5
+    margin = 15 * mm
+    y = height - margin
+
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(margin, y, _latin1_safe(data.club_name))
+    y -= 8 * mm
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(margin, y, "SLIP HONOR" if not data.is_draft else "SLIP HONOR (DRAF)")
+    y -= 7 * mm
+
+    c.setFont("Helvetica", 10)
+    c.drawString(margin, y, f"Periode: {data.period_label}")
+    c.drawRightString(width - margin, y, f"Dibayar: {_date_id(data.payday)}")
+    y -= 6 * mm
+    c.drawString(margin, y, f"Nama: {_latin1_safe(data.name)}")
+    y -= 5 * mm
+    c.drawString(margin, y, f"Peran: {_latin1_safe(data.role)}")
+    y -= 10 * mm
+
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(margin, y, "Rincian")
+    y -= 6 * mm
+    c.setFont("Helvetica", 9)
+    for line in data.lines:
+        c.drawString(margin, y, _latin1_safe(line.name))
+        c.drawRightString(width - margin, y, _rupiah(line.amount))
+        y -= 5 * mm
+        c.setFont("Helvetica-Oblique", 8)
+        c.drawString(margin, y, _latin1_safe(line.calc))
+        c.setFont("Helvetica", 9)
+        y -= 6 * mm
+        if y < margin + 20 * mm:
+            c.showPage()
+            y = height - margin
+            c.setFont("Helvetica", 9)
+
+    y -= 2 * mm
+    c.line(margin, y, width - margin, y)
+    y -= 7 * mm
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(margin, y, "Diterima bersih")
+    c.drawRightString(width - margin, y, _rupiah(data.total))
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
