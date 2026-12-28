@@ -54,6 +54,7 @@ async def create_tables():
     import app.models.family  # noqa: F401
     import app.models.finance  # noqa: F401
     import app.models.menu  # noqa: F401
+    import app.models.payroll  # noqa: F401
     import app.models.rbac  # noqa: F401
     import app.models.registration  # noqa: F401
     import app.models.token  # noqa: F401

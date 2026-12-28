@@ -10,6 +10,7 @@ from app.api.v1.finance.router import router as finance_router
 from app.api.v1.members.router import router as members_router
 from app.api.v1.menus import router as menus_router
 from app.api.v1.notifications import router as notifications_router
+from app.api.v1.payroll.router import router as payroll_router
 from app.api.v1.permissions import router as permissions_router
 from app.api.v1.profile import router as profile_router
 from app.api.v1.registration.admin_router import router as admin_registrations_router
@@ -40,3 +41,4 @@ router.include_router(family_router)
 router.include_router(members_router)
 router.include_router(sessions_router)
 router.include_router(finance_router)
+router.include_router(payroll_router)
