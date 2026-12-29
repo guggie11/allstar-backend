@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.core.payroll_seed import seed_payroll_components
 from app.models.notification import Notification
-from app.models.payroll import PayrollManualLine
+from app.models.payroll import PayrollManualLine, PayrollRun
 from tests.test_payroll_periods import (
     PAST_START,
     _assign_coach,
@@ -126,6 +126,30 @@ class TestMe:
         )
         assert correction.status_code == 200, correction.text
 
+    async def test_get_me_does_not_create_runs_for_past_periods(
+        self, seeded, test_db, create_test_user, async_client,
+    ):
+        """GET /payroll/me lists the current period + up to 12 previous ones
+        (contract §Who/access). Only the CURRENT period may be created
+        lazily (same rule as the admin period view) — a GET must never
+        persist a `payroll_runs` row for a past period just because it was
+        listed (period_service.get_me / _transient_run).
+        """
+        coach_user, coach = await _make_coach(test_db, create_test_user, "gm1-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"gp": 1_000_000}, effective_from=date(2020, 1, 1))
+        headers = await hdrs(async_client, coach_user)
+
+        before = set((await test_db.execute(select(PayrollRun.period_start))).scalars().all())
+        res = await async_client.get(ME_API, headers=headers)
+        assert res.status_code == 200, res.text
+        after = set((await test_db.execute(select(PayrollRun.period_start))).scalars().all())
+
+        periods = res.json()["data"]["periods"]
+        assert len(periods) > 1  # otherwise this test proves nothing
+        current_start = date.fromisoformat(periods[0]["start"])
+        new_rows = after - before
+        assert new_rows <= {current_start}, f"GET /payroll/me created payroll_runs rows for past periods: {new_rows - {current_start}}"
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Corrections: create/limits/state guards
@@ -230,6 +254,67 @@ class TestCorrectionCreate:
         )
         assert res11.status_code == 422
         assert res11.json()["error"]["code"] == "PAYROLL_CORRECTION_LIMIT"
+
+
+class TestSessionLink:
+    """SessionRowOut carries `session_id` so the FE correction form can send
+    the real session picked from the list (kontrak honor-tahap3.md
+    §Corrections) — and CorrectionOut echoes that session's date/program so
+    the admin KOREKSI block can show it without re-parsing `session_label`.
+    """
+
+    async def test_session_id_listed_and_correction_echoes_session_info(
+        self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
+    ):
+        admin = await create_test_user(email="sl1-admin@example.com")
+        role = await create_role("payroll-admin-sl1", permissions=["payroll.update", "payroll.read"])
+        await assign_role(admin, role)
+        coach_user, coach = await _make_coach(test_db, create_test_user, "sl1-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"s2": 90000}, effective_from=PAST_START)
+        program, slot = await _program(test_db)
+        session = await _session(test_db, slot, program, day=PAST_START + timedelta(days=2))
+        await _assign_coach(test_db, session, coach.id)
+
+        self_headers = await hdrs(async_client, coach_user)
+        detail = await async_client.get(me_period_api(PAST_START), headers=self_headers)
+        assert detail.status_code == 200, detail.text
+        row = next(s for s in detail.json()["data"]["sessions"] if s["date"] == session.date.isoformat())
+        assert row["session_id"] == str(session.id)
+
+        correction = await async_client.post(
+            f"{me_period_api(PAST_START)}/corrections",
+            json={"kind": "durasi_salah", "text": "Durasinya salah", "session_id": str(session.id)},
+            headers=self_headers,
+        )
+        assert correction.status_code == 200, correction.text
+        data = correction.json()["data"]
+        assert data["session_id"] == str(session.id)
+        assert data["session_date"] == session.date.isoformat()
+        assert data["session_program"] == program.name
+
+        admin_headers = await hdrs(async_client, admin)
+        admin_detail = await async_client.get(person_api(PAST_START, "coach", coach.id), headers=admin_headers)
+        assert admin_detail.status_code == 200, admin_detail.text
+        admin_corr = next(c for c in admin_detail.json()["data"]["corrections"] if c["id"] == data["id"])
+        assert admin_corr["session_date"] == session.date.isoformat()
+        assert admin_corr["session_program"] == program.name
+
+    async def test_session_id_and_info_null_when_no_session_picked(
+        self, seeded, test_db, create_test_user, async_client,
+    ):
+        coach_user, coach = await _make_coach(test_db, create_test_user, "sl2-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"gp": 1_000_000}, effective_from=PAST_START)
+        self_headers = await hdrs(async_client, coach_user)
+        res = await async_client.post(
+            f"{me_period_api(PAST_START)}/corrections",
+            json={"kind": "lainnya", "text": "Tanpa sesi"},
+            headers=self_headers,
+        )
+        assert res.status_code == 200, res.text
+        data = res.json()["data"]
+        assert data["session_id"] is None
+        assert data["session_date"] is None
+        assert data["session_program"] is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════

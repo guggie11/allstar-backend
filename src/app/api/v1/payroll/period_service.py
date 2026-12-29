@@ -343,7 +343,7 @@ async def _compute_coach_auto(
             kind_label = "event"
 
         calc.sessions.append({
-            "date": session.date, "program": program.name,
+            "session_id": session.id, "date": session.date, "program": program.name,
             "duration_minutes": int(round(_duration_hours(session) * 60)),
             "no_checkin": no_checkin, "kind": kind_label, "has_component": has_component,
         })
@@ -1014,21 +1014,25 @@ async def _corrections_for(
     )
 
 
-async def _session_label(db: AsyncSession, session_id: uuid.UUID | None) -> str | None:
+async def _session_info(db: AsyncSession, session_id: uuid.UUID | None) -> tuple[str | None, date | None, str | None]:
+    """(label, date, program) for a correction's session — all None when no
+    session was picked (contract: "Lainnya / tanpa sesi")."""
     if session_id is None:
-        return None
+        return None, None, None
     session = await db.get(TrainingSession, session_id)
     if session is None:
-        return None
-    return f"{_date_id(session.date)} · {session.program.name}"
+        return None, None, None
+    return f"{_date_id(session.date)} · {session.program.name}", session.date, session.program.name
 
 
 async def _correction_out(db: AsyncSession, row: PayrollCorrection, name: str) -> dict:
     person_type = "coach" if row.coach_profile_id else "staff"
     person_id = row.coach_profile_id or row.staff_member_id
+    session_label, session_date, session_program = await _session_info(db, row.session_id)
     return {
         "id": row.id, "person_type": person_type, "person_id": person_id, "person_name": name,
-        "session_id": row.session_id, "session_label": await _session_label(db, row.session_id),
+        "session_id": row.session_id, "session_label": session_label,
+        "session_date": session_date, "session_program": session_program,
         "kind": row.kind, "text": row.text, "status": row.status, "admin_note": row.admin_note,
         "manual_line_id": row.manual_line_id, "created_at": row.created_at, "resolved_at": row.resolved_at,
     }
@@ -1225,16 +1229,40 @@ async def find_self_person(db: AsyncSession, user_id: uuid.UUID) -> tuple[str, u
     return None
 
 
+async def _transient_run(db: AsyncSession, period_start: date) -> PayrollRun:
+    """Build an in-memory `PayrollRun` for a period that has no `payroll_runs`
+    row yet — used only for live, read-only computation (contract honor-
+    tahap3.md §Who/access: a GET must not create runs). Never added to the
+    session, so it is never persisted.
+    """
+    version = await _settings_version_at(db, period_start)
+    start, end = period_for(version.cycle, version.cutoff, version.effective_from, period_start)
+    payday = payday_for(version.cycle, version.payday, end)
+    return PayrollRun(
+        id=uuid.uuid4(), period_start=start, period_end=end, payday=payday,
+        cycle=version.cycle, cutoff=version.cutoff, status="draf",
+    )
+
+
 async def get_me(db: AsyncSession, user_id: uuid.UUID) -> dict:
     found = await find_self_person(db, user_id)
     if found is None:
         raise _error("PAYROLL_NOT_LINKED", "Akun Anda belum ditautkan ke data coach/pegawai.", 404)
     person_type, person_id, name, role = found
 
+    #: Only the CURRENT period may be created lazily here (same rule as the
+    #: admin period view) — past periods are read live without persisting a
+    #: `payroll_runs` row just because someone opened their own honor page.
+    current_start = await current_period_start(db)
+    current_run = await get_or_create_run(db, current_start)
+
     rows = await list_periods(db, 13)  # current + up to 12 previous (contract §Who/access)
     periods: list[dict] = []
     for row in rows:
-        run = await get_or_create_run(db, row["start"])
+        if row["start"] == current_start:
+            run = current_run
+        else:
+            run = await _run_by_start(db, row["start"]) or await _transient_run(db, row["start"])
         if run.status == "draf":
             result = await compute_person(db, run, person_type, person_id)
             total = result.total
@@ -1248,8 +1276,6 @@ async def get_me(db: AsyncSession, user_id: uuid.UUID) -> dict:
             "status": run.status, "total": total,
         })
 
-    current_start = await current_period_start(db)
-    current_run = await get_or_create_run(db, current_start)
     current_result = await compute_person(db, current_run, person_type, person_id)
     current_sessions = sum(1 for s in current_result.sessions if s["kind"] in _ME_KPI_SESSION_KINDS)
     current_pending = await _pending_corrections_count(db, current_run.id, person_type, person_id)

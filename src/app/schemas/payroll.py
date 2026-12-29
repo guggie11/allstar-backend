@@ -164,6 +164,10 @@ class SlipLineOut(BaseModel):
 
 
 class SessionRowOut(BaseModel):
+    #: Honor Tahap 3: so the FE correction form can send the real session
+    #: picked from this list (kontrak honor-tahap3.md §Corrections), instead
+    #: of guessing an id from the label text.
+    session_id: uuid.UUID
     date: date
     program: str
     duration_minutes: int
@@ -299,8 +303,13 @@ class CorrectionOut(BaseModel):
     person_name: str
     session_id: uuid.UUID | None
     #: "12 Des · Canopus 3" style label for the FE session picker/history —
-    #: None when no session was picked (\"Lainnya / tanpa sesi\").
+    #: None when no session was picked ("Lainnya / tanpa sesi").
     session_label: str | None
+    #: Honor Tahap 3: date + program of the correction's own session, split
+    #: out so the admin KOREKSI block can render them separately from
+    #: `session_label` (contract §Corrections); both None when no session.
+    session_date: date | None = None
+    session_program: str | None = None
     kind: CorrectionKind
     text: str
     status: CorrectionStatus
