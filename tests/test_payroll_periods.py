@@ -517,6 +517,12 @@ class TestTransitions:
         )
         assert res.status_code == 409, res.text
         assert "belum selesai" in res.json()["error"]["message"]
+        # Human date ("25 Januari 2027"), never ISO "2027-01-25".
+        end = settings.current_period.end
+        months = ("Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus",
+                  "September", "Oktober", "November", "Desember")
+        assert f"tutup hitung {end.day} {months[end.month - 1]} {end.year}" in res.json()["error"]["message"]
+        assert end.isoformat() not in res.json()["error"]["message"]
 
     async def test_submit_requires_update_permission(
         self, seeded, test_db, create_test_user, create_role, assign_role, async_client,

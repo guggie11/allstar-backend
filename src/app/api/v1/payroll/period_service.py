@@ -36,6 +36,7 @@ from app.api.v1.payroll.service import (
 from app.api.v1.registration.service import CLUB_TZ
 from app.core.exceptions import AppException
 from app.core.notifications import create_notification
+from app.core.pdf import _date_id
 from app.models.coach import CoachProfile
 from app.models.payroll import (
     PayrollContract,
@@ -598,7 +599,7 @@ def can_submit(run: PayrollRun) -> tuple[bool, str | None]:
         return False, None
     today = club_today()
     if today <= run.period_end:
-        return False, f"Periode belum selesai (tutup hitung {run.period_end.isoformat()})"
+        return False, f"Periode belum selesai (tutup hitung {_date_id(run.period_end)})"
     return True, None
 
 
