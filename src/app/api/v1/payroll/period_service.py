@@ -1108,7 +1108,7 @@ async def accept_correction(
 
     person_type = "coach" if row.coach_profile_id else "staff"
     person_id = row.coach_profile_id or row.staff_member_id
-    person, _row = await _get_person_row(db, person_type, person_id)
+    person, person_row = await _get_person_row(db, person_type, person_id)
 
     if line_payload is not None:
         line = await add_manual_line(db, run, person_type, person_id, line_payload, actor_id)
@@ -1121,9 +1121,9 @@ async def accept_correction(
     await db.commit()
     await db.refresh(row)
 
-    if person.user_id:
+    if person_row.user_id:
         await create_notification(
-            db, person.user_id, "Koreksi honor diterima",
+            db, person_row.user_id, "Koreksi honor diterima",
             f"Koreksi honor Anda untuk periode {run.period_start.isoformat()}–{run.period_end.isoformat()} diterima.",
             type="info",
         )
@@ -1144,7 +1144,7 @@ async def reject_correction(
 
     person_type = "coach" if row.coach_profile_id else "staff"
     person_id = row.coach_profile_id or row.staff_member_id
-    person, _row = await _get_person_row(db, person_type, person_id)
+    person, person_row = await _get_person_row(db, person_type, person_id)
 
     row.status = "ditolak"
     row.admin_note = note
@@ -1153,9 +1153,9 @@ async def reject_correction(
     await db.commit()
     await db.refresh(row)
 
-    if person.user_id:
+    if person_row.user_id:
         await create_notification(
-            db, person.user_id, "Koreksi honor ditolak",
+            db, person_row.user_id, "Koreksi honor ditolak",
             f"Koreksi honor Anda untuk periode {run.period_start.isoformat()}–{run.period_end.isoformat()} "
             f"ditolak: {note}",
             type="warning",
