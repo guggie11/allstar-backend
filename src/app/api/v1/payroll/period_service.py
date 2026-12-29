@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -40,12 +40,14 @@ from app.core.pdf import _date_id
 from app.models.coach import CoachProfile
 from app.models.payroll import (
     PayrollContract,
+    PayrollCorrection,
     PayrollManualLine,
     PayrollRun,
     PayrollSettings,
     PayrollSlip,
     PayrollSlipLine,
 )
+from app.models.rbac import Permission, Role, RolePermission, UserRole
 from app.models.session import TrainingSession, TrainingSessionCoach
 from app.models.staff import StaffMember
 
@@ -594,7 +596,7 @@ def _component_summary(lines: list[_Line]) -> str:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def can_submit(run: PayrollRun) -> tuple[bool, str | None]:
+def _submit_blocked_by_period(run: PayrollRun) -> tuple[bool, str | None]:
     if run.status != "draf":
         return False, None
     today = club_today()
@@ -603,11 +605,22 @@ def can_submit(run: PayrollRun) -> tuple[bool, str | None]:
     return True, None
 
 
+async def can_submit(db: AsyncSession, run: PayrollRun) -> tuple[bool, str | None]:
+    ok, reason = _submit_blocked_by_period(run)
+    if not ok:
+        return ok, reason
+    pending = await _pending_corrections_count(db, run.id)
+    if pending:
+        return False, f"Selesaikan dulu {pending} koreksi dari coach sebelum mengajukan ke Owner."
+    return True, None
+
+
 async def _period_people_live(db: AsyncSession, run: PayrollRun) -> list[dict]:
     people = await _all_people(db)
     out = []
     for p in people:
         result = await compute_person(db, run, p.person_type, p.id)
+        pending = await _pending_corrections_count(db, run.id, p.person_type, p.id)
         out.append({
             "person_type": result.person_type, "id": result.id, "name": result.name,
             "role": result.role, "scheme": result.scheme,
@@ -616,6 +629,7 @@ async def _period_people_live(db: AsyncSession, run: PayrollRun) -> list[dict]:
             ]),
             "total": result.total, "status": run.status if result.scheme != "BELUM DIATUR" else "BELUM DIATUR",
             "no_checkin_count": result.no_checkin_count,
+            "pending_corrections": pending,
         })
     out.sort(key=lambda r: r["name"])
     return out
@@ -626,6 +640,7 @@ async def _period_people_frozen(db: AsyncSession, run: PayrollRun) -> list[dict]
     for slip in run.slips:
         person_type = "coach" if slip.coach_profile_id else "staff"
         person_id = slip.coach_profile_id or slip.staff_member_id
+        pending = await _pending_corrections_count(db, run.id, person_type, person_id)
         out.append({
             "person_type": person_type, "id": person_id, "name": slip.name, "role": slip.role,
             "scheme": slip.scheme,
@@ -633,6 +648,7 @@ async def _period_people_frozen(db: AsyncSession, run: PayrollRun) -> list[dict]
                 _Line(ln.type, ln.code, ln.name, ln.qty, ln.rate, ln.amount, ln.calc_text) for ln in slip.lines
             ]),
             "total": slip.total, "status": run.status, "no_checkin_count": slip.no_checkin_count,
+            "pending_corrections": pending,
         })
     out.sort(key=lambda r: r["name"])
     return out
@@ -673,7 +689,7 @@ async def get_period(db: AsyncSession, period_start: date) -> dict:
                 if ln.amount < 0:
                     potongan += ln.amount
 
-    ok, reason = can_submit(run)
+    ok, reason = await can_submit(db, run)
     return {
         "period": {"start": run.period_start, "end": run.period_end, "payday": run.payday},
         "status": run.status,
@@ -692,6 +708,7 @@ async def get_person_detail(
     db: AsyncSession, period_start: date, person_type: str, person_id: uuid.UUID, *, show_bank: bool,
 ) -> dict:
     run = await get_or_create_run(db, period_start)
+    corrections = await _corrections_out_for(db, run, person_type, person_id)
     if run.status == "draf":
         result = await compute_person(db, run, person_type, person_id)
         lines = [SlipLine_like(ln) for ln in result.lines]
@@ -714,6 +731,7 @@ async def get_person_detail(
             "bank_name": result.bank_name, "bank_account_number": bank_number,
             "bank_account_holder": result.bank_account_holder,
             "locked": False,
+            "corrections": corrections,
         }
 
     slip = next(
@@ -738,6 +756,7 @@ async def get_person_detail(
         "bank_name": slip.bank_name, "bank_account_number": bank_number,
         "bank_account_holder": slip.bank_account_holder,
         "locked": True,
+        "corrections": corrections,
     }
 
 
@@ -781,7 +800,7 @@ async def submit_run(db: AsyncSession, period_start: date, actor_id: uuid.UUID |
     run = await _lock_run(db, run0.id)
     if run.status != "draf":
         raise _error("PAYROLL_RUN_LOCKED", "Periode ini sudah diajukan atau disetujui.", 409)
-    ok, reason = can_submit(run)
+    ok, reason = await can_submit(db, run)
     if not ok:
         raise _error("PAYROLL_PERIOD_NOT_CLOSED", reason or "Periode belum selesai.", 409)
 
@@ -937,7 +956,9 @@ async def person_access(
     db: AsyncSession, user_id: uuid.UUID, person_type: str, person_id: uuid.UUID, run: PayrollRun,
 ) -> tuple[bool, bool]:
     """Returns (may_read, may_see_full_bank). Self may only read after the
-    run is `disetujui` (contract: "self-after-approval").
+    run is `disetujui` (contract: "self-after-approval"). Does not apply to
+    the dedicated /payroll/me endpoints below, which are always self-scoped
+    and may see their own DRAF slip (contract honor-tahap3.md §Who/access).
     """
     is_reader = await has_permission(db, user_id, "payroll.read")
     self_ = await is_self(db, user_id, person_type, person_id)
@@ -947,3 +968,316 @@ async def person_access(
     if self_ and run.status == "disetujui":
         return True, True
     return False, False
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Honor Tahap 3 — koreksi slip (kontrak honor-tahap3.md §Corrections)
+# ═══════════════════════════════════════════════════════════════════════════
+
+#: Contract §Corrections: "max 10 pending per person per period".
+MAX_PENDING_CORRECTIONS = 10
+
+_CORRECTION_KIND_LABEL = {
+    "tidak_tercatat": "Sesi tidak tercatat", "durasi_salah": "Durasi salah",
+    "menggantikan": "Menggantikan coach lain", "lainnya": "Lainnya",
+}
+
+
+def _correction_filter(person_type: str, person_id: uuid.UUID):
+    if person_type == "coach":
+        return PayrollCorrection.coach_profile_id == person_id
+    return PayrollCorrection.staff_member_id == person_id
+
+
+async def _pending_corrections_count(
+    db: AsyncSession, run_id: uuid.UUID, person_type: str | None = None, person_id: uuid.UUID | None = None,
+) -> int:
+    stmt = select(func.count(PayrollCorrection.id)).where(
+        PayrollCorrection.run_id == run_id, PayrollCorrection.status == "menunggu",
+    )
+    if person_type is not None:
+        stmt = stmt.where(_correction_filter(person_type, person_id))
+    return (await db.execute(stmt)).scalar_one()
+
+
+async def _corrections_for(
+    db: AsyncSession, run_id: uuid.UUID, person_type: str, person_id: uuid.UUID,
+) -> list[PayrollCorrection]:
+    return list(
+        (
+            await db.execute(
+                select(PayrollCorrection).where(
+                    PayrollCorrection.run_id == run_id, _correction_filter(person_type, person_id),
+                ).order_by(PayrollCorrection.created_at.desc())
+            )
+        ).scalars().all()
+    )
+
+
+async def _session_label(db: AsyncSession, session_id: uuid.UUID | None) -> str | None:
+    if session_id is None:
+        return None
+    session = await db.get(TrainingSession, session_id)
+    if session is None:
+        return None
+    return f"{_date_id(session.date)} · {session.program.name}"
+
+
+async def _correction_out(db: AsyncSession, row: PayrollCorrection, name: str) -> dict:
+    person_type = "coach" if row.coach_profile_id else "staff"
+    person_id = row.coach_profile_id or row.staff_member_id
+    return {
+        "id": row.id, "person_type": person_type, "person_id": person_id, "person_name": name,
+        "session_id": row.session_id, "session_label": await _session_label(db, row.session_id),
+        "kind": row.kind, "text": row.text, "status": row.status, "admin_note": row.admin_note,
+        "manual_line_id": row.manual_line_id, "created_at": row.created_at, "resolved_at": row.resolved_at,
+    }
+
+
+async def _corrections_out_for(
+    db: AsyncSession, run: PayrollRun, person_type: str, person_id: uuid.UUID,
+) -> list[dict]:
+    rows = await _corrections_for(db, run.id, person_type, person_id)
+    if not rows:
+        return []
+    person, _row = await _get_person_row(db, person_type, person_id)
+    return [await _correction_out(db, r, person.name) for r in rows]
+
+
+async def create_correction(
+    db: AsyncSession, run: PayrollRun, person_type: str, person_id: uuid.UUID,
+    payload, actor_id: uuid.UUID | None,
+) -> dict:
+    """Self: `POST /payroll/me/periods/{start}/corrections` (contract
+    §Corrections). Only while the run is `draf`; capped at
+    `MAX_PENDING_CORRECTIONS` pending per person per period.
+    """
+    if run.status != "draf":
+        raise _error("PAYROLL_RUN_LOCKED", "Periode ini sudah tidak bisa dikoreksi.", 409)
+    person, _row = await _get_person_row(db, person_type, person_id)
+
+    if payload.session_id is not None:
+        session = await db.get(TrainingSession, payload.session_id)
+        if session is None or not (run.period_start <= session.date <= run.period_end):
+            raise _validation("Sesi tidak ditemukan di periode ini.")
+
+    pending = await _pending_corrections_count(db, run.id, person_type, person_id)
+    if pending >= MAX_PENDING_CORRECTIONS:
+        raise _error(
+            "PAYROLL_CORRECTION_LIMIT",
+            f"Maksimal {MAX_PENDING_CORRECTIONS} koreksi menunggu per periode.", 422,
+        )
+
+    row = PayrollCorrection(
+        id=uuid.uuid4(), run_id=run.id, kind=payload.kind, text=payload.text,
+        session_id=payload.session_id, created_by=actor_id,
+        coach_profile_id=person_id if person_type == "coach" else None,
+        staff_member_id=person_id if person_type == "staff" else None,
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+
+    await _notify_payroll_update(
+        db, title=f"Koreksi honor dari {person.name}",
+        message=f"{person.name} mengajukan koreksi honor ({_CORRECTION_KIND_LABEL.get(payload.kind, payload.kind)}).",
+    )
+    return await _correction_out(db, row, person.name)
+
+
+async def _get_correction(db: AsyncSession, run: PayrollRun, correction_id: uuid.UUID) -> PayrollCorrection:
+    row = await db.get(PayrollCorrection, correction_id)
+    if row is None or row.run_id != run.id:
+        raise _error("PAYROLL_CORRECTION_NOT_FOUND", "Koreksi tidak ditemukan.", 404)
+    return row
+
+
+async def accept_correction(
+    db: AsyncSession, run: PayrollRun, correction_id: uuid.UUID, note: str | None, line_payload,
+    actor_id: uuid.UUID | None,
+) -> dict:
+    """Admin (payroll.update): accept a pending correction (contract
+    §Corrections) — optionally adding a manual line in the same
+    transaction (reuses `add_manual_line`'s own validation/commit).
+    """
+    if run.status != "draf":
+        raise _error("PAYROLL_RUN_LOCKED", "Periode ini sudah tidak bisa dikoreksi.", 409)
+    row = await _get_correction(db, run, correction_id)
+    if row.status != "menunggu":
+        raise _error("PAYROLL_CORRECTION_RESOLVED", "Koreksi ini sudah diproses.", 409)
+
+    person_type = "coach" if row.coach_profile_id else "staff"
+    person_id = row.coach_profile_id or row.staff_member_id
+    person, _row = await _get_person_row(db, person_type, person_id)
+
+    if line_payload is not None:
+        line = await add_manual_line(db, run, person_type, person_id, line_payload, actor_id)
+        row.manual_line_id = line.id
+
+    row.status = "diterima"
+    row.admin_note = note
+    row.resolved_by = actor_id
+    row.resolved_at = datetime.now(CLUB_TZ).replace(tzinfo=None)
+    await db.commit()
+    await db.refresh(row)
+
+    if person.user_id:
+        await create_notification(
+            db, person.user_id, "Koreksi honor diterima",
+            f"Koreksi honor Anda untuk periode {run.period_start.isoformat()}–{run.period_end.isoformat()} diterima.",
+            type="info",
+        )
+    return await _correction_out(db, row, person.name)
+
+
+async def reject_correction(
+    db: AsyncSession, run: PayrollRun, correction_id: uuid.UUID, note: str, actor_id: uuid.UUID | None,
+) -> dict:
+    """Admin (payroll.update): reject a pending correction (contract
+    §Corrections) — `note` is required.
+    """
+    if run.status != "draf":
+        raise _error("PAYROLL_RUN_LOCKED", "Periode ini sudah tidak bisa dikoreksi.", 409)
+    row = await _get_correction(db, run, correction_id)
+    if row.status != "menunggu":
+        raise _error("PAYROLL_CORRECTION_RESOLVED", "Koreksi ini sudah diproses.", 409)
+
+    person_type = "coach" if row.coach_profile_id else "staff"
+    person_id = row.coach_profile_id or row.staff_member_id
+    person, _row = await _get_person_row(db, person_type, person_id)
+
+    row.status = "ditolak"
+    row.admin_note = note
+    row.resolved_by = actor_id
+    row.resolved_at = datetime.now(CLUB_TZ).replace(tzinfo=None)
+    await db.commit()
+    await db.refresh(row)
+
+    if person.user_id:
+        await create_notification(
+            db, person.user_id, "Koreksi honor ditolak",
+            f"Koreksi honor Anda untuk periode {run.period_start.isoformat()}–{run.period_end.isoformat()} "
+            f"ditolak: {note}",
+            type="warning",
+        )
+    return await _correction_out(db, row, person.name)
+
+
+# ── Notifications to payroll.update holders ─────────────────────────────────
+
+
+async def _payroll_update_user_ids(db: AsyncSession) -> set[uuid.UUID]:
+    """Every account that holds payroll.update, plus every super-admin (the
+    same bypass api/deps.require_permission grants) — contract: "Notification
+    to users with payroll.update".
+    """
+    direct = (
+        await db.execute(
+            select(UserRole.user_id)
+            .join(Role, Role.id == UserRole.role_id)
+            .join(RolePermission, RolePermission.role_id == Role.id)
+            .join(Permission, Permission.id == RolePermission.permission_id)
+            .where(Permission.slug == "payroll.update", Role.is_active.is_(True))
+        )
+    ).scalars().all()
+    admins = (
+        await db.execute(
+            select(UserRole.user_id).join(Role, Role.id == UserRole.role_id)
+            .where(Role.slug == "super-admin", Role.is_active.is_(True))
+        )
+    ).scalars().all()
+    return set(direct) | set(admins)
+
+
+async def _notify_payroll_update(db: AsyncSession, *, title: str, message: str) -> int:
+    user_ids = await _payroll_update_user_ids(db)
+    for uid in sorted(user_ids):
+        await create_notification(db, uid, title, message, type="info")
+    return len(user_ids)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Self honor — GET /payroll/me (kontrak honor-tahap3.md §Who/access)
+# ═══════════════════════════════════════════════════════════════════════════
+
+#: Session `kind` labels (per `_compute_coach_auto`) counted towards the
+#: "Sesi {periode}" KPI — event sessions are billed differently and are not
+#: part of this count (contract text only mentions "sesi reguler per jam +
+#: latihan bersama").
+_ME_KPI_SESSION_KINDS = ("per jam", "latihan bersama")
+
+
+async def find_self_person(db: AsyncSession, user_id: uuid.UUID) -> tuple[str, uuid.UUID, str, str] | None:
+    """(person_type, person_id, name, role) for the coach/staff profile
+    linked to this account, or None if the user has no such link (contract:
+    404 PAYROLL_NOT_LINKED).
+    """
+    coach = (
+        await db.execute(select(CoachProfile).where(CoachProfile.user_id == user_id))
+    ).scalar_one_or_none()
+    if coach is not None:
+        return "coach", coach.id, coach.user.name, _POSITION_LABEL.get(coach.position, coach.position)
+    staff = (
+        await db.execute(select(StaffMember).where(StaffMember.user_id == user_id))
+    ).scalar_one_or_none()
+    if staff is not None:
+        return "staff", staff.id, staff.name, _JOB_LABEL.get(staff.job, staff.job)
+    return None
+
+
+async def get_me(db: AsyncSession, user_id: uuid.UUID) -> dict:
+    found = await find_self_person(db, user_id)
+    if found is None:
+        raise _error("PAYROLL_NOT_LINKED", "Akun Anda belum ditautkan ke data coach/pegawai.", 404)
+    person_type, person_id, name, role = found
+
+    rows = await list_periods(db, 13)  # current + up to 12 previous (contract §Who/access)
+    periods: list[dict] = []
+    for row in rows:
+        run = await get_or_create_run(db, row["start"])
+        if run.status == "draf":
+            result = await compute_person(db, run, person_type, person_id)
+            total = result.total
+        else:
+            slip = next(
+                (s for s in run.slips if (s.coach_profile_id or s.staff_member_id) == person_id), None,
+            )
+            total = slip.total if slip else None
+        periods.append({
+            "start": run.period_start, "end": run.period_end, "payday": run.payday,
+            "status": run.status, "total": total,
+        })
+
+    current_start = await current_period_start(db)
+    current_run = await get_or_create_run(db, current_start)
+    current_result = await compute_person(db, current_run, person_type, person_id)
+    current_sessions = sum(1 for s in current_result.sessions if s["kind"] in _ME_KPI_SESSION_KINDS)
+    current_pending = await _pending_corrections_count(db, current_run.id, person_type, person_id)
+    current_row = next((p for p in periods if p["start"] == current_start), None)
+    current_total = current_row["total"] if current_row is not None else current_result.total
+
+    return {
+        "person_type": person_type, "id": person_id, "name": name, "role": role,
+        "periods": periods,
+        "kpis": {"total": current_total, "sessions": current_sessions, "pending_corrections": current_pending},
+    }
+
+
+async def get_me_period(db: AsyncSession, user_id: uuid.UUID, period_start: date) -> dict:
+    found = await find_self_person(db, user_id)
+    if found is None:
+        raise _error("PAYROLL_NOT_LINKED", "Akun Anda belum ditautkan ke data coach/pegawai.", 404)
+    person_type, person_id, _name, _role = found
+    detail = await get_person_detail(db, period_start, person_type, person_id, show_bank=True)
+    return detail
+
+
+async def get_me_period_pdf_context(
+    db: AsyncSession, user_id: uuid.UUID, period_start: date,
+) -> tuple[str, uuid.UUID, PayrollRun]:
+    found = await find_self_person(db, user_id)
+    if found is None:
+        raise _error("PAYROLL_NOT_LINKED", "Akun Anda belum ditautkan ke data coach/pegawai.", 404)
+    person_type, person_id, _name, _role = found
+    run = await get_or_create_run(db, period_start)
+    return person_type, person_id, run

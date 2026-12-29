@@ -481,6 +481,18 @@ SEED_MENUS = [
     # (router.py routes /keuangan straight to /keuangan/honor for them).
     {"label": "Honor & gaji", "path": "/keuangan/honor", "icon": "Wallet",
      "parent": None, "order_index": 10, "required_permission": "payroll.read"},
+    # Honor Tahap 3 (kontrak honor-tahap3.md §Who/access): the coach/pegawai
+    # self-service honor page. Gated on dashboard.read, not payroll.read/
+    # sessions.read/a new permission: dashboard.read is the one slug every
+    # coach (COACH_ROLE_PERMISSIONS), every Head Coach and a staff member's
+    # plain "user"-role linked account all share via USER_ROLE_PERMISSIONS —
+    # while parent/athlete registrants (REGISTRANT_ROLE_PERMISSIONS) do NOT
+    # hold it (see that list's own "Not dashboard.read" note). A super-admin
+    # or any other dashboard.read holder with no coach/staff link still sees
+    # the entry; the page itself answers with the documented empty state
+    # (404 PAYROLL_NOT_LINKED), never another person's data.
+    {"label": "Honor & pengajuan", "path": "/honor-saya", "icon": "Wallet",
+     "parent": None, "order_index": -3, "required_permission": "dashboard.read"},
     {"label": "Users", "path": "/users", "icon": "Users",
      "parent": "/administration", "order_index": 1, "required_permission": "users.read"},
     {"label": "Roles & Permissions", "path": "/roles", "icon": "Shield",
