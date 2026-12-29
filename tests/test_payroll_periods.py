@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.api.v1.payroll import period_service
 from app.api.v1.payroll import service as payroll_service
 from app.core.payroll_seed import seed_payroll_components
+from app.models.audit import AuditLog
 from app.models.coach import CoachProfile
 from app.models.notification import Notification
 from app.models.payroll import (
@@ -407,6 +408,58 @@ class TestManualLines:
         assert res.status_code == 200, res.text
         assert res.json()["data"]["amount"] == 630000  # 35% x 1.8jt
 
+    async def test_komponen_pv_calc_text_uses_resolved_percent_not_qty(
+        self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
+    ):
+        """Regression: _manual_calc_text used to show `line.qty` as the pv
+        percent. pv is a percent-of-base component — qty is irrelevant and
+        must never be required/stored/shown; the text must use the resolved
+        contract percent regardless of what qty (if any) the caller sent."""
+        admin = await create_test_user(email="ml3c-admin@example.com")
+        role = await create_role("payroll-admin-ml3c", permissions=["payroll.update"])
+        await assign_role(admin, role)
+        _, coach_a = await _make_coach(test_db, create_test_user, "ml3c-coach-a@example.com")
+        _, coach_b = await _make_coach(test_db, create_test_user, "ml3c-coach-b@example.com")
+        await _set_contract(test_db, "coach", coach_a.id, {"pv": 20}, effective_from=PAST_START)
+        await _set_contract(test_db, "coach", coach_b.id, {"pv": 20}, effective_from=PAST_START)
+        headers = await hdrs(async_client, admin)
+
+        res_a = await async_client.post(
+            f"{person_api(PAST_START, 'coach', coach_a.id)}/manual-lines",
+            json={"kind": "komponen", "code": "pv", "qty": 1, "base_amount": 2_000_000, "note": "Privat A"},
+            headers=headers,
+        )
+        res_b = await async_client.post(
+            f"{person_api(PAST_START, 'coach', coach_b.id)}/manual-lines",
+            json={"kind": "komponen", "code": "pv", "qty": 99, "base_amount": 2_000_000, "note": "Privat B"},
+            headers=headers,
+        )
+        assert res_a.status_code == 200, res_a.text
+        assert res_b.status_code == 200, res_b.text
+        data_a, data_b = res_a.json()["data"], res_b.json()["data"]
+        assert data_a["amount"] == data_b["amount"] == 400000  # 20% x 2jt
+        assert data_a["qty"] is None
+        assert data_b["qty"] is None
+        assert data_a["calc"] == "20% × Rp 2.000.000 (dasar) · Privat A"
+        assert data_b["calc"] == "20% × Rp 2.000.000 (dasar) · Privat B"
+        assert "99" not in data_b["calc"]
+
+    async def test_komponen_pv_requires_rate_not_qty(
+        self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
+    ):
+        """pv must error when the person has no pv rate, but must NOT require qty."""
+        admin = await create_test_user(email="ml3d-admin@example.com")
+        role = await create_role("payroll-admin-ml3d", permissions=["payroll.update"])
+        await assign_role(admin, role)
+        _, coach = await _make_coach(test_db, create_test_user, "ml3d-coach@example.com")
+        headers = await hdrs(async_client, admin)
+        res = await async_client.post(
+            f"{person_api(PAST_START, 'coach', coach.id)}/manual-lines",
+            json={"kind": "komponen", "code": "pv", "base_amount": 1_000_000, "note": "Tanpa rate"},
+            headers=headers,
+        )
+        assert res.status_code == 422, res.text
+
     async def test_delete_manual_line_while_draf(
         self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
     ):
@@ -500,6 +553,45 @@ class TestTransitions:
             await test_db.execute(select(Notification).where(Notification.user_id == coach_user.id))
         ).scalars().all()
         assert any("Slip honor" in n.title for n in notif)
+
+    async def test_submit_response_and_audit_match_pre_submit_total(
+        self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
+    ):
+        """Regression: submit_run must not return/audit a stale (0) total —
+        `run.slips` is loaded (lazy="selectin") before the slips are created,
+        and with expire_on_commit=False the collection stays stale after
+        commit unless explicitly refreshed (approve_run already does this)."""
+        admin = await create_test_user(email="tr3b-admin@example.com")
+        role = await create_role(
+            "payroll-admin-tr3b", permissions=["payroll.update", "payroll.read"],
+        )
+        await assign_role(admin, role)
+        start = _bulanan_period(1)
+        _, coach = await _make_coach(test_db, create_test_user, "tr3b-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"gp": 2_000_000}, effective_from=start)
+        headers = await hdrs(async_client, admin)
+
+        pre = await async_client.get(periods_api(start), headers=headers)
+        assert pre.status_code == 200, pre.text
+        pre_kpis = pre.json()["data"]["kpis"]
+        assert pre_kpis["total"] > 0
+        pre_coach = next(p for p in pre.json()["data"]["people"] if p["id"] == str(coach.id))
+        assert pre_coach["total"] > 0
+
+        submit = await async_client.post(f"{periods_api(start)}/submit", headers=headers)
+        assert submit.status_code == 200, submit.text
+        submit_data = submit.json()["data"]
+        assert submit_data["kpis"]["total"] == pre_kpis["total"]
+        submit_coach = next(p for p in submit_data["people"] if p["id"] == str(coach.id))
+        assert submit_coach["total"] == pre_coach["total"] > 0
+
+        audit = (
+            await test_db.execute(
+                select(AuditLog).where(AuditLog.module == "payroll-run", AuditLog.action == "submit")
+            )
+        ).scalars().all()
+        row = next(a for a in audit if a.entity_id == start.isoformat())
+        assert row.new_value["total"] == pre_kpis["total"]
 
     async def test_return_requires_note_and_discards_snapshot(
         self, seeded, test_db, create_test_user, create_role, assign_role, async_client,

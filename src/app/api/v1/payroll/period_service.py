@@ -423,8 +423,10 @@ def _manual_calc_text(line: PayrollManualLine, catalog: dict) -> str:
     cat = catalog.get(line.code)
     name = cat.name if cat else line.code
     if line.code == "pv":
-        pct = line.qty
-        return f"{pct}% × {_rupiah(line.base_amount or 0)} (dasar) · {line.note}"
+        base = line.base_amount or 0
+        pct = round(line.amount / base * 100, 2) if base else 0
+        pct_text = f"{pct:g}"
+        return f"{pct_text}% × {_rupiah(base)} (dasar) · {line.note}"
     rate = _round_rp(abs(line.amount) / line.qty) if line.qty else 0
     unit = f"{_rupiah(rate)}{cat.unit or ''}" if cat else _rupiah(rate)
     return f"{line.qty} × {unit} · {name} · {line.note}"
@@ -472,8 +474,6 @@ async def add_manual_line(
             raise _validation("Komponen tidak dikenal.")
         if cat.audience == "coach" and person_type != "coach":
             raise _validation(f"Komponen {cat.name!r} hanya untuk coach.")
-        if not payload.qty or payload.qty <= 0:
-            raise _validation("Jumlah wajib diisi.")
         if payload.code == "pv":
             if not payload.base_amount or payload.base_amount <= 0:
                 raise _validation("Dasar perhitungan (Rp) wajib diisi untuk bagi hasil privat.")
@@ -481,7 +481,13 @@ async def add_manual_line(
             if rate is None:
                 raise _validation("Tarif bagi hasil privat belum diatur.")
             amount = _round_rp(payload.base_amount * rate / 100)
+            # pv is a percent of base_amount — qty is not used/required and is
+            # never stored (avoids it being misread as the percent, see
+            # _manual_calc_text).
+            payload.qty = None
         else:
+            if not payload.qty or payload.qty <= 0:
+                raise _validation("Jumlah wajib diisi.")
             rate = _resolved_amount(contract, catalog, payload.code)
             if rate is None:
                 raise _validation(f"Tarif {cat.name!r} belum diatur untuk orang ini.")
@@ -835,6 +841,7 @@ async def submit_run(db: AsyncSession, period_start: date, actor_id: uuid.UUID |
     run.total_bonus = total_bonus
     run.total_potongan = total_potongan
     await db.commit()
+    await db.refresh(run, attribute_names=["slips"])
     return await get_period(db, period_start)
 
 
