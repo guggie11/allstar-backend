@@ -199,7 +199,7 @@ async def get_period_person(
     run = await period_service.get_or_create_run(db, period_start)
     show_bank = await _period_access(db, user, person_type, person_id, run)
     return SuccessResponse(
-        data=await period_service.get_person_detail(db, period_start, person_type, person_id, show_bank=show_bank),
+        data=await period_service.get_person_detail(db, run, person_type, person_id, show_bank=show_bank),
     )
 
 
@@ -342,7 +342,7 @@ async def get_slip_pdf(
         raise AppException(code="FORBIDDEN", message="Akses ditolak", status_code=403)
 
     detail = await period_service.get_person_detail(
-        db, period_start, person_type, person_id, show_bank=False,
+        db, run, person_type, person_id, show_bank=False,
     )
     pdf_bytes = _render_slip_pdf(run, detail, is_draft)
     return _pdf_response(pdf_bytes, period_start)
@@ -400,7 +400,7 @@ async def get_my_honor_slip_pdf(
 ):
     actor = _actor_required(user)
     person_type, person_id, run = await period_service.get_me_period_pdf_context(db, actor, period_start)
-    detail = await period_service.get_person_detail(db, period_start, person_type, person_id, show_bank=True)
+    detail = await period_service.get_person_detail(db, run, person_type, person_id, show_bank=True)
     pdf_bytes = _render_slip_pdf(run, detail, run.status == "draf")
     return _pdf_response(pdf_bytes, period_start)
 

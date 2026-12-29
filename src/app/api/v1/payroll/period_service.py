@@ -435,10 +435,14 @@ def _manual_calc_text(line: PayrollManualLine, catalog: dict) -> str:
     return f"{line.qty} × {unit} · {name} · {line.note}"
 
 
-async def add_manual_line(
+async def _add_manual_line_core(
     db: AsyncSession, run: PayrollRun, person_type: str, person_id: uuid.UUID,
     payload, actor_id: uuid.UUID | None,
 ) -> PayrollManualLine:
+    """Validate + build + `db.add`/flush a manual line, without committing —
+    shared by `add_manual_line` (which commits alone) and `accept_correction`
+    (which commits together with the correction's own fields in one
+    transaction, review finding #3)."""
     if run.status != "draf":
         raise _error("PAYROLL_RUN_LOCKED", "Periode ini sudah tidak bisa diubah.", 409)
     person, row = await _get_person_row(db, person_type, person_id)
@@ -508,6 +512,15 @@ async def add_manual_line(
         staff_member_id=person_id if person_type == "staff" else None,
     )
     db.add(line)
+    await db.flush()
+    return line
+
+
+async def add_manual_line(
+    db: AsyncSession, run: PayrollRun, person_type: str, person_id: uuid.UUID,
+    payload, actor_id: uuid.UUID | None,
+) -> PayrollManualLine:
+    line = await _add_manual_line_core(db, run, person_type, person_id, payload, actor_id)
     await db.commit()
     await db.refresh(line)
     return line
@@ -705,9 +718,12 @@ async def get_period(db: AsyncSession, period_start: date) -> dict:
 
 
 async def get_person_detail(
-    db: AsyncSession, period_start: date, person_type: str, person_id: uuid.UUID, *, show_bank: bool,
+    db: AsyncSession, run: PayrollRun, person_type: str, person_id: uuid.UUID, *, show_bank: bool,
 ) -> dict:
-    run = await get_or_create_run(db, period_start)
+    """Caller resolves `run` first — admin endpoints always `get_or_create_run`;
+    self reads (GET /payroll/me/periods/*) must only do that for the CURRENT
+    period and read past periods live without persisting (see `_run_for_read`,
+    review finding #1)."""
     corrections = await _corrections_out_for(db, run, person_type, person_id)
     if run.status == "draf":
         result = await compute_person(db, run, person_type, person_id)
@@ -1061,9 +1077,18 @@ async def create_correction(
     person, _row = await _get_person_row(db, person_type, person_id)
 
     if payload.session_id is not None:
+        if person_type == "staff":
+            raise _validation("Sesi tidak berlaku untuk pegawai.")
         session = await db.get(TrainingSession, payload.session_id)
         if session is None or not (run.period_start <= session.date <= run.period_end):
             raise _validation("Sesi tidak ditemukan di periode ini.")
+        if payload.kind != "menggantikan":
+            own_ids = {
+                tsc.session_id
+                for tsc, _sess in await _coach_sessions(db, person_id, run.period_start, run.period_end)
+            }
+            if session.id not in own_ids:
+                raise _validation("Sesi tersebut bukan sesi Anda di periode ini.")
 
     pending = await _pending_corrections_count(db, run.id, person_type, person_id)
     if pending >= MAX_PENDING_CORRECTIONS:
@@ -1115,7 +1140,7 @@ async def accept_correction(
     person, person_row = await _get_person_row(db, person_type, person_id)
 
     if line_payload is not None:
-        line = await add_manual_line(db, run, person_type, person_id, line_payload, actor_id)
+        line = await _add_manual_line_core(db, run, person_type, person_id, line_payload, actor_id)
         row.manual_line_id = line.id
 
     row.status = "diterima"
@@ -1244,6 +1269,24 @@ async def _transient_run(db: AsyncSession, period_start: date) -> PayrollRun:
     )
 
 
+async def _run_for_read(db: AsyncSession, period_start: date, current_start: date) -> PayrollRun:
+    """Resolve a run for a *read-only* self view (review finding #1): only the
+    CURRENT period may be lazily created, same as `get_me`/the admin period
+    view. Past periods are read live via `_transient_run` without ever
+    persisting a `payroll_runs` row — `GET .../me/periods/{start}` and
+    `.../slip.pdf` must not have side effects for periods other than today's.
+    """
+    if period_start == current_start:
+        return await get_or_create_run(db, period_start)
+    existing = await _run_by_start(db, period_start)
+    if existing is not None:
+        return existing
+    run = await _transient_run(db, period_start)
+    if run.period_start != period_start:
+        raise _error("PAYROLL_PERIOD_NOT_FOUND", "Periode tidak ditemukan.", 404)
+    return run
+
+
 async def get_me(db: AsyncSession, user_id: uuid.UUID) -> dict:
     found = await find_self_person(db, user_id)
     if found is None:
@@ -1294,7 +1337,9 @@ async def get_me_period(db: AsyncSession, user_id: uuid.UUID, period_start: date
     if found is None:
         raise _error("PAYROLL_NOT_LINKED", "Akun Anda belum ditautkan ke data coach/pegawai.", 404)
     person_type, person_id, _name, _role = found
-    detail = await get_person_detail(db, period_start, person_type, person_id, show_bank=True)
+    current_start = await current_period_start(db)
+    run = await _run_for_read(db, period_start, current_start)
+    detail = await get_person_detail(db, run, person_type, person_id, show_bank=True)
     return detail
 
 
@@ -1305,5 +1350,6 @@ async def get_me_period_pdf_context(
     if found is None:
         raise _error("PAYROLL_NOT_LINKED", "Akun Anda belum ditautkan ke data coach/pegawai.", 404)
     person_type, person_id, _name, _role = found
-    run = await get_or_create_run(db, period_start)
+    current_start = await current_period_start(db)
+    run = await _run_for_read(db, period_start, current_start)
     return person_type, person_id, run

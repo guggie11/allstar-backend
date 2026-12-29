@@ -385,10 +385,14 @@ class PayrollCorrection(Base, TimestampMixin):
     staff_member_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("staff_members.id", ondelete="CASCADE"), nullable=True,
     )
-    #: The session the requester points at, if any — "Menggantikan coach
-    #: lain" may point at any session of the period, not only their own
-    #: (contract §Corrections). SET NULL: a session removed later must not
-    #: erase the correction's own text/history.
+    #: The session the requester points at, if any. For kinds
+    #: tidak_tercatat/durasi_salah/lainnya it must be one of the requester's
+    #: own counted sessions in that period (TrainingSessionCoach row for the
+    #: coach); only kind "menggantikan" ("Menggantikan coach lain") may point
+    #: at any session of the period. Staff members have no sessions, so
+    #: session_id must stay null for every kind (service layer enforces all
+    #: of this, contract §Corrections). SET NULL: a session removed later
+    #: must not erase the correction's own text/history.
     session_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("training_sessions.id", ondelete="SET NULL"), nullable=True,
     )

@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.core.payroll_seed import seed_payroll_components
 from app.models.notification import Notification
-from app.models.payroll import PayrollManualLine, PayrollRun
+from app.models.payroll import PayrollCorrection, PayrollManualLine, PayrollRun
 from tests.test_payroll_periods import (
     PAST_START,
     _assign_coach,
@@ -149,6 +149,50 @@ class TestMe:
         current_start = date.fromisoformat(periods[0]["start"])
         new_rows = after - before
         assert new_rows <= {current_start}, f"GET /payroll/me created payroll_runs rows for past periods: {new_rows - {current_start}}"
+
+    async def test_get_me_period_does_not_create_run_for_past_period(
+        self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
+    ):
+        """BLOCKING review finding #1: GET /payroll/me/periods/{start} for a
+        past, never-opened period must not persist a `payroll_runs` row, and
+        must return the same numbers the admin computation would.
+        """
+        admin = await create_test_user(email="gm2-admin@example.com")
+        role = await create_role("payroll-admin-gm2", permissions=["payroll.read"])
+        await assign_role(admin, role)
+        coach_user, coach = await _make_coach(test_db, create_test_user, "gm2-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"gp": 1_234_000}, effective_from=PAST_START)
+
+        before_count = len((await test_db.execute(select(PayrollRun.id))).scalars().all())
+
+        self_headers = await hdrs(async_client, coach_user)
+        res = await async_client.get(me_period_api(PAST_START), headers=self_headers)
+        assert res.status_code == 200, res.text
+
+        after_count = len((await test_db.execute(select(PayrollRun.id))).scalars().all())
+        assert after_count == before_count, "GET /payroll/me/periods/{start} persisted a payroll_runs row"
+
+        admin_headers = await hdrs(async_client, admin)
+        admin_res = await async_client.get(person_api(PAST_START, "coach", coach.id), headers=admin_headers)
+        assert admin_res.status_code == 200, admin_res.text
+        # The admin GET is the one allowed to lazily create the run — fine,
+        # it's exercised after we already asserted the self GET alone created
+        # nothing.
+        assert res.json()["data"]["total"] == admin_res.json()["data"]["total"] == 1_234_000
+
+    async def test_get_me_period_pdf_does_not_create_run_for_past_period(
+        self, seeded, test_db, create_test_user, async_client,
+    ):
+        """Same as above for the PDF endpoint (period_service.get_me_period_pdf_context)."""
+        coach_user, coach = await _make_coach(test_db, create_test_user, "gm3-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"gp": 1_000_000}, effective_from=PAST_START)
+        self_headers = await hdrs(async_client, coach_user)
+
+        before_count = len((await test_db.execute(select(PayrollRun.id))).scalars().all())
+        res = await async_client.get(f"{me_period_api(PAST_START)}/slip.pdf", headers=self_headers)
+        assert res.status_code == 200, res.text
+        after_count = len((await test_db.execute(select(PayrollRun.id))).scalars().all())
+        assert after_count == before_count, "GET .../slip.pdf persisted a payroll_runs row for a past period"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -316,6 +360,69 @@ class TestSessionLink:
         assert data["session_date"] is None
         assert data["session_program"] is None
 
+    async def test_other_coachs_session_rejected_for_durasi_salah(
+        self, seeded, test_db, create_test_user, async_client,
+    ):
+        """SHOULD review finding #2: tidak_tercatat/durasi_salah/lainnya may
+        only reference the requester's own counted sessions in the period —
+        another coach's session must be rejected with 422."""
+        coach_user, coach = await _make_coach(test_db, create_test_user, "sl3-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"s2": 90000}, effective_from=PAST_START)
+        _, other_coach = await _make_coach(test_db, create_test_user, "sl3-other@example.com")
+        program, slot = await _program(test_db)
+        other_session = await _session(test_db, slot, program, day=PAST_START + timedelta(days=2))
+        await _assign_coach(test_db, other_session, other_coach.id)
+
+        self_headers = await hdrs(async_client, coach_user)
+        res = await async_client.post(
+            f"{me_period_api(PAST_START)}/corrections",
+            json={"kind": "durasi_salah", "text": "x", "session_id": str(other_session.id)},
+            headers=self_headers,
+        )
+        assert res.status_code == 422, res.text
+
+    async def test_other_coachs_session_allowed_for_menggantikan(
+        self, seeded, test_db, create_test_user, async_client,
+    ):
+        """kind='menggantikan' may reference any session of the period,
+        including another coach's."""
+        coach_user, coach = await _make_coach(test_db, create_test_user, "sl4-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"s2": 90000}, effective_from=PAST_START)
+        _, other_coach = await _make_coach(test_db, create_test_user, "sl4-other@example.com")
+        program, slot = await _program(test_db)
+        other_session = await _session(test_db, slot, program, day=PAST_START + timedelta(days=2))
+        await _assign_coach(test_db, other_session, other_coach.id)
+
+        self_headers = await hdrs(async_client, coach_user)
+        res = await async_client.post(
+            f"{me_period_api(PAST_START)}/corrections",
+            json={"kind": "menggantikan", "text": "Saya gantikan coach ini", "session_id": str(other_session.id)},
+            headers=self_headers,
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["data"]["session_id"] == str(other_session.id)
+
+    async def test_staff_session_id_must_be_null(
+        self, seeded, test_db, create_test_user, async_client,
+    ):
+        """Staff have no sessions — session_id must be null for every kind,
+        including menggantikan."""
+        staff_user = await create_test_user(email="sl5-staff@example.com")
+        staff = await _make_staff(test_db, "Pegawai Sl5")
+        staff.user_id = staff_user.id
+        await test_db.commit()
+        await _set_contract(test_db, "staff", staff.id, {"gp": 1_500_000}, effective_from=PAST_START)
+        program, slot = await _program(test_db)
+        session = await _session(test_db, slot, program, day=PAST_START + timedelta(days=2))
+
+        headers = await hdrs(async_client, staff_user)
+        res = await async_client.post(
+            f"{me_period_api(PAST_START)}/corrections",
+            json={"kind": "menggantikan", "text": "x", "session_id": str(session.id)},
+            headers=headers,
+        )
+        assert res.status_code == 422, res.text
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Admin accept / reject
@@ -394,6 +501,51 @@ class TestCorrectionResolve:
         correction_rows = detail.json()["data"]["corrections"]
         assert any(c["id"] == data["id"] and c["status"] == "diterima" for c in correction_rows)
 
+    async def test_accept_with_invalid_line_stays_menunggu_no_manual_line(
+        self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
+    ):
+        """SHOULD review finding #3: accept_correction + add_manual_line
+        commit in ONE transaction — an invalid line must leave the
+        correction `menunggu` and persist no manual line at all."""
+        admin = await create_test_user(email="cr6-admin@example.com")
+        role = await create_role("payroll-admin-cr6", permissions=["payroll.update", "payroll.read"])
+        await assign_role(admin, role)
+        coach_user, coach = await _make_coach(test_db, create_test_user, "cr6-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"gp": 1_000_000}, effective_from=PAST_START)
+        self_headers = await hdrs(async_client, coach_user)
+        create = await async_client.post(
+            f"{me_period_api(PAST_START)}/corrections",
+            json={"kind": "lainnya", "text": "Tolong dicek"},
+            headers=self_headers,
+        )
+        correction_id = create.json()["data"]["id"]
+
+        lines_before = len((await test_db.execute(select(PayrollManualLine.id))).scalars().all())
+        admin_headers = await hdrs(async_client, admin)
+        res = await async_client.post(
+            f"{corrections_api(PAST_START, correction_id)}/accept",
+            # kind='bonus' with no qty is invalid (add_manual_line validation).
+            json={"note": "x", "line": {"kind": "bonus", "note": "tanpa jumlah"}},
+            headers=admin_headers,
+        )
+        assert res.status_code == 422, res.text
+
+        lines_after = len((await test_db.execute(select(PayrollManualLine.id))).scalars().all())
+        assert lines_after == lines_before, "an invalid line must not be persisted"
+
+        corr = await test_db.get(PayrollCorrection, uuid.UUID(correction_id))
+        await test_db.refresh(corr)
+        assert corr.status == "menunggu"
+        assert corr.manual_line_id is None
+
+        retry = await async_client.post(
+            f"{corrections_api(PAST_START, correction_id)}/accept",
+            json={"note": "Benar"},
+            headers=admin_headers,
+        )
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["data"]["status"] == "diterima"
+
     async def test_reject_requires_note(
         self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
     ):
@@ -453,6 +605,66 @@ class TestCorrectionResolve:
             json={"note": "Ditolak lagi"}, headers=admin_headers,
         )
         assert again.status_code == 409
+
+    async def test_cannot_accept_twice(
+        self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
+    ):
+        """NIT review finding #4: double resolve via accept must 409
+        PAYROLL_CORRECTION_RESOLVED."""
+        admin = await create_test_user(email="cr7-admin@example.com")
+        role = await create_role("payroll-admin-cr7", permissions=["payroll.update"])
+        await assign_role(admin, role)
+        coach_user, coach = await _make_coach(test_db, create_test_user, "cr7-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"gp": 1_000_000}, effective_from=PAST_START)
+        self_headers = await hdrs(async_client, coach_user)
+        create = await async_client.post(
+            f"{me_period_api(PAST_START)}/corrections",
+            json={"kind": "lainnya", "text": "x"},
+            headers=self_headers,
+        )
+        correction_id = create.json()["data"]["id"]
+        admin_headers = await hdrs(async_client, admin)
+        first = await async_client.post(
+            f"{corrections_api(PAST_START, correction_id)}/accept",
+            json={"note": "Diterima"}, headers=admin_headers,
+        )
+        assert first.status_code == 200, first.text
+        again = await async_client.post(
+            f"{corrections_api(PAST_START, correction_id)}/accept",
+            json={"note": "Diterima lagi"}, headers=admin_headers,
+        )
+        assert again.status_code == 409
+        assert again.json()["error"]["code"] == "PAYROLL_CORRECTION_RESOLVED"
+
+    async def test_cannot_reject_after_accept(
+        self, seeded, test_db, create_test_user, create_role, assign_role, async_client,
+    ):
+        """NIT review finding #4: rejecting an already-accepted correction
+        must 409 PAYROLL_CORRECTION_RESOLVED."""
+        admin = await create_test_user(email="cr8-admin@example.com")
+        role = await create_role("payroll-admin-cr8", permissions=["payroll.update"])
+        await assign_role(admin, role)
+        coach_user, coach = await _make_coach(test_db, create_test_user, "cr8-coach@example.com")
+        await _set_contract(test_db, "coach", coach.id, {"gp": 1_000_000}, effective_from=PAST_START)
+        self_headers = await hdrs(async_client, coach_user)
+        create = await async_client.post(
+            f"{me_period_api(PAST_START)}/corrections",
+            json={"kind": "lainnya", "text": "x"},
+            headers=self_headers,
+        )
+        correction_id = create.json()["data"]["id"]
+        admin_headers = await hdrs(async_client, admin)
+        accept = await async_client.post(
+            f"{corrections_api(PAST_START, correction_id)}/accept",
+            json={"note": "Diterima"}, headers=admin_headers,
+        )
+        assert accept.status_code == 200, accept.text
+        reject = await async_client.post(
+            f"{corrections_api(PAST_START, correction_id)}/reject",
+            json={"note": "Ditolak setelah diterima"}, headers=admin_headers,
+        )
+        assert reject.status_code == 409
+        assert reject.json()["error"]["code"] == "PAYROLL_CORRECTION_RESOLVED"
 
     async def test_resolve_requires_payroll_update(
         self, seeded, test_db, create_test_user, create_role, assign_role, async_client,

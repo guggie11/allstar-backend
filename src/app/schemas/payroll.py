@@ -274,8 +274,9 @@ CorrectionStatus = Literal["menunggu", "diterima", "ditolak"]
 class CorrectionIn(BaseModel):
     """`POST /payroll/me/periods/{start}/corrections` body."""
 
-    #: A session in the viewed period — the requester's own, or (kind=
-    #: menggantikan) any session of the period (service layer validates).
+    #: A session in the viewed period — the requester's own counted session,
+    #: or (kind=menggantikan) any session of the period; staff must send
+    #: null (service layer validates).
     session_id: uuid.UUID | None = None
     kind: CorrectionKind
     text: str = Field(min_length=1, max_length=1000)
