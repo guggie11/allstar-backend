@@ -345,3 +345,66 @@ class PayrollSlipLine(Base):
     order_index: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
 
     slip: Mapped["PayrollSlip"] = relationship(back_populates="lines")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Honor Tahap 3 — koreksi slip (kontrak honor-tahap3.md §Corrections)
+# ═══════════════════════════════════════════════════════════════════════════
+
+#: payroll_corrections.kind.
+CORRECTION_KINDS = ("tidak_tercatat", "durasi_salah", "menggantikan", "lainnya")
+#: payroll_corrections.status.
+CORRECTION_STATUSES = ("menunggu", "diterima", "ditolak")
+
+
+class PayrollCorrection(Base, TimestampMixin):
+    """A coach/staff member's request to fix their own DRAF slip (contract
+    §Corrections): a session not recorded, a wrong duration, covering for
+    another coach, or anything else free-text. Only actionable while the
+    owning run is still `draf` — the service layer enforces that, not a
+    DB flag, same as PayrollManualLine.
+    """
+
+    __tablename__ = "payroll_corrections"
+    __table_args__ = (
+        CheckConstraint(
+            "(coach_profile_id IS NOT NULL) != (staff_member_id IS NOT NULL)",
+            name="ck_payroll_corrections_one_person",
+        ),
+        Index("ix_payroll_corrections_run", "run_id"),
+        Index("ix_payroll_corrections_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("payroll_runs.id", ondelete="CASCADE"), nullable=False,
+    )
+    coach_profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("coach_profiles.id", ondelete="CASCADE"), nullable=True,
+    )
+    staff_member_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("staff_members.id", ondelete="CASCADE"), nullable=True,
+    )
+    #: The session the requester points at, if any — "Menggantikan coach
+    #: lain" may point at any session of the period, not only their own
+    #: (contract §Corrections). SET NULL: a session removed later must not
+    #: erase the correction's own text/history.
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("training_sessions.id", ondelete="SET NULL"), nullable=True,
+    )
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="menunggu", server_default="menunggu", nullable=False)
+    admin_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    #: The manual line the admin added on accept, if any (contract: "accept
+    #: ... optionally creates a manual line in the same transaction").
+    manual_line_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("payroll_manual_lines.id", ondelete="SET NULL"), nullable=True,
+    )
