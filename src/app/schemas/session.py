@@ -135,6 +135,13 @@ class DashboardKpiOut(BaseModel):
     attendance_pct_week: float | None
     sessions_sent: int
     sessions_total: int
+    #: Tahap 2 §4: new active athletes in the coach's levels in the last 7
+    #: days — always present (0 counts as "nothing new", not "no data").
+    active_athletes_delta: int
+    #: Tahap 2 §4: percentage points vs the previous Mon–Sun week, same
+    #: rule as `attendance_pct_week`. Null (hidden by the FE) when the
+    #: previous week has no sent session to compare against.
+    attendance_pct_week_delta: float | None
 
 
 class DashboardClassOut(BaseModel):
@@ -159,8 +166,70 @@ class DashboardScheduleItem(BaseModel):
 class DashboardAttentionItem(BaseModel):
     athlete_id: uuid.UUID
     name: str
-    reason: Literal["alpa_3x", "health_letter"]
+    #: Tahap 2 §5: "health_letter" (surat sehat) removed — surat sehat no
+    #: longer exists in design v8.
+    reason: Literal["alpa_3x"]
     detail: str
+
+
+class DashboardTodayOut(BaseModel):
+    """Tahap 2 §1 \"Sesi hari ini\" card: the next upcoming (or currently\n    running) non-diliburkan session today, if any."""
+
+    session_id: uuid.UUID
+    status: SessionStatus
+    date: date
+    start_time: time
+    end_time: time
+    day_name: str
+    program_name: str
+    #: "Semua kelas · Swift, Canopus, Sirius" for an all-level session,
+    #: else the single level's name (contract §1).
+    class_label: str
+    venue_name: str | None
+    #: Terdaftar: roster size.
+    roster_count: int
+    #: Konfirmasi hadir: hadir/telat already checked in, PLUS belum-status
+    #: athletes with a family RSVP — a running "who we can already count
+    #: on" total (contract §1 "define and document").
+    confirmed_count: int
+    #: Izin: current status == izin (coach- or family-marked, either one).
+    izin_count: int
+    #: How many roster athletes `POST .../remind` would notify right now
+    #: (status belum, no RSVP, no izin) — lets the FE disable "Kirim
+    #: pengingat" without re-deriving the remind rule itself.
+    remind_eligible_count: int
+    #: True once `now >= start_time` (club time) — the moment `remind` and
+    #: the design's "SESI HARI INI" framing no longer apply.
+    started: bool
+    #: Same check-in window as Sesi latihan (`opens_at`/`is_locked`):
+    #: false before the window opens or after the 24h post-send lock —
+    #: the roster chips below are not clickable either way.
+    checkin_open: bool
+    #: Why the roster chips below are not clickable right now, or null
+    #: when they are (same copy as the Sesi latihan page).
+    lock_reason: str | None
+
+
+class DashboardRosterItem(BaseModel):
+    """Tahap 2 §2 \"Absensi malam ini\" row — at most 8, `today.roster_count`\n    is the real total for \"Lihat {n} atlet\"."""
+
+    athlete_id: uuid.UUID
+    name: str
+    class_level_name: str | None
+    #: Kehadiran bulan ini (current calendar month, WIB) — same counting
+    #: rule as `members/service.py::attendance_pct_map`, just this month's
+    #: window instead of the last 3.
+    monthly_pct: int | None
+    status: AttendanceStatus
+    rsvp: bool
+    izin_by_family: bool
+
+
+class DashboardVenueOut(BaseModel):
+    """\"LOKASI LATIHAN\" card (contract §6 deviation: placed on the\n    dashboard, not the global sidebar) — venues from this week's schedule."""
+
+    name: str
+    note: str
 
 
 class DashboardOut(BaseModel):
@@ -170,3 +239,10 @@ class DashboardOut(BaseModel):
     attention: list[DashboardAttentionItem]
     today_session_id: uuid.UUID | None
     uji_level: dict[str, str | bool]
+    today: DashboardTodayOut | None
+    roster: list[DashboardRosterItem]
+    venues: list[DashboardVenueOut]
+
+
+class RemindOut(BaseModel):
+    sent: int

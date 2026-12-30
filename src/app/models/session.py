@@ -40,6 +40,11 @@ PRESENT_STATUSES = ("hadir", "telat")
 SESSION_EVENT_KINDS = (
     "send", "diliburkan", "checkin", "undo_checkin", "izin", "score",
     "coach_masuk", "coach_pulang", "coach_undo", "note", "incident",
+    #: Dashboard coach Tahap 2 (kontrak dashboard-coach.md §3): one row per
+    #: "Kirim pengingat" call, reused (instead of a new table/migration) as
+    #: the rate-limit marker — the latest `remind` event's `at` is the
+    #: "pengingat sudah dikirim N menit lalu" clock.
+    "remind",
 )
 
 

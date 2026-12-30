@@ -1,6 +1,6 @@
 """Sesi latihan (4.4) + Dashboard coach (4.1), Tahap 1 (kontrak sesi-latihan.md)."""
 import uuid
-from datetime import date, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -469,6 +469,273 @@ async def test_dashboard_reports_kpi_for_the_coach(async_client, test_db, world)
     assert data["kpi"]["active_athletes"] == 3
     assert any(c["class_level_id"] == str(world["level"].id) for c in data["classes"])
     assert data["uji_level"]["available"] is False
+
+
+def _club_utc(d: date, t: time) -> datetime:
+    """A naive-UTC moment for the given club-local (WIB) date/time — the
+    shape `service._now()` returns, for monkeypatching it deterministically
+    in the Tahap 2 dashboard/remind tests below."""
+    return datetime.combine(d, t, tzinfo=service.CLUB_TZ).astimezone(UTC).replace(tzinfo=None)
+
+
+@pytest.fixture
+async def dash2_world(test_db, create_test_user, assign_role, async_client):
+    """Dashboard coach Tahap 2: a program with two levels and an all-level
+    (class_level_id=None) slot meeting TODAY (real `club_today()`, not a
+    two-weeks-out stub date like `world` uses) — "Sesi hari ini", "Absensi
+    malam ini" and "Kirim pengingat" all need a session dated today.
+
+    Roster (6 active athletes, program-wide since the slot is all-level):
+    - ath_new: decided 0 days ago (counts in the KPI delta).
+    - ath_old: decided 100 days ago (does not).
+    - ath_rsvp: pre-existing family RSVP (status belum, rsvp_confirmed) —
+      counted in "Konfirmasi hadir", NOT a remind recipient.
+    - ath_izin: pre-existing family izin — counted in "Izin", not a
+      remind recipient either.
+    - ath_family: real two-parent family, no RSVP/izin — IS a remind
+      recipient, and both parents must get a notification.
+    - ath_plain: nothing special — regression check for the removed
+      health_letter attention reason.
+
+    Plus a sent session this week (also inside the current month, so it
+    doubles as the "kehadiran bulan ini" source) and a sent session last
+    week, for the attendance_pct_week KPI delta.
+    """
+    from app.models.registration import RegistrantProfile
+
+    today = service.club_today()
+    month_start = today.replace(day=1)
+    prev_monday = _monday(today) - timedelta(days=7)
+
+    tier = TrainingTier(id=uuid.uuid4(), name=f"SL tier {uuid.uuid4().hex[:6]}", order_index=0)
+    level_a = ClassLevel(id=uuid.uuid4(), name=f"SL level A {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=0)
+    level_b = ClassLevel(id=uuid.uuid4(), name=f"SL level B {uuid.uuid4().hex[:6]}", tier_id=tier.id, order_index=1)
+    venue = Venue(id=uuid.uuid4(), name=f"SL venue {uuid.uuid4().hex[:6]}")
+    program = Program(
+        id=uuid.uuid4(), name=f"SL program {uuid.uuid4().hex[:6]}", kind="regular", levels=[level_a, level_b],
+    )
+    test_db.add_all([tier, level_a, level_b, venue, program])
+    await test_db.flush()
+
+    slot = ProgramSlot(
+        id=uuid.uuid4(), program_id=program.id, weekday=today.weekday(), start_time=time(20, 0),
+        end_time=time(22, 0), venue_id=venue.id, class_level_id=None,
+    )
+    # Inactive + a different weekday: ensure_week must never touch it, it
+    # only exists to hang the two manually-inserted "sent" sessions below
+    # off a valid program_slot_id FK.
+    hist_slot = ProgramSlot(
+        id=uuid.uuid4(), program_id=program.id, weekday=(today.weekday() + 3) % 7, start_time=time(9, 0),
+        end_time=time(11, 0), venue_id=venue.id, class_level_id=level_a.id, is_active=False,
+    )
+    test_db.add_all([slot, hist_slot])
+    await test_db.flush()
+
+    coach_headers, coach_user = await _role_headers(async_client, test_db, create_test_user, assign_role, "coach")
+    coach_profile = await _make_coach(test_db, coach_user)
+    test_db.add_all([
+        ClassLevelCoach(class_level_id=level_a.id, coach_profile_id=coach_profile.id, position=1),
+        ClassLevelCoach(class_level_id=level_b.id, coach_profile_id=coach_profile.id, position=1),
+    ])
+
+    other_headers, other_user = await _role_headers(async_client, test_db, create_test_user, assign_role, "coach")
+    await _make_coach(test_db, other_user)  # not assigned to either level
+
+    hc_headers, hc_user = await _role_headers(async_client, test_db, create_test_user, assign_role, "head-coach")
+
+    def _user(name):
+        return User(
+            id=uuid.uuid4(), name=name, email=f"sl2-{uuid.uuid4().hex[:10]}@example.com",
+            status="active", is_verified=True, password_hash=None,
+        )
+
+    u_new, u_old, u_rsvp, u_izin, u_plain = (
+        _user(n) for n in ("Ortu Baru", "Ortu Lama", "Ortu Rsvp", "Ortu Izin", "Ortu Biasa")
+    )
+    parent1, parent2 = _user("Ortu Dua Satu"), _user("Ortu Dua Dua")
+    test_db.add_all([u_new, u_old, u_rsvp, u_izin, u_plain, parent1, parent2])
+    await test_db.flush()
+    test_db.add(RegistrantProfile(user_id=parent1.id, kind="parent", phone="0821", relation="Ayah"))
+    test_db.add(RegistrantProfile(
+        user_id=parent2.id, kind="parent", phone="0822", relation="Ibu", family_owner_id=parent1.id,
+    ))
+
+    old_decided = today - timedelta(days=100)
+
+    def _athlete(name, account, level, decided_at, is_self=True):
+        return Athlete(
+            id=uuid.uuid4(), account_id=account.id, is_self=is_self, name=name, birth_date=date(2015, 1, 1),
+            sex="L", experience="none", gear="complete", program_id=program.id, status="active", level_id=level.id,
+            decided_at=datetime.combine(decided_at, time(8, 0)),
+        )
+
+    ath_new = _athlete(f"Atlet Baru {uuid.uuid4().hex[:6]}", u_new, level_a, today)
+    ath_old = _athlete(f"Atlet Lama {uuid.uuid4().hex[:6]}", u_old, level_a, old_decided)
+    ath_rsvp = _athlete(f"Atlet Rsvp {uuid.uuid4().hex[:6]}", u_rsvp, level_b, old_decided)
+    ath_izin = _athlete(f"Atlet Izin {uuid.uuid4().hex[:6]}", u_izin, level_b, old_decided)
+    ath_plain = _athlete(f"Atlet Biasa {uuid.uuid4().hex[:6]}", u_plain, level_b, old_decided)
+    ath_family = Athlete(
+        id=uuid.uuid4(), account_id=parent1.id, is_self=False, name=f"Atlet Keluarga {uuid.uuid4().hex[:6]}",
+        birth_date=date(2015, 1, 1), sex="P", experience="none", gear="complete", program_id=program.id,
+        status="active", level_id=level_a.id, decided_at=datetime.combine(old_decided, time(8, 0)),
+    )
+    test_db.add_all([ath_new, ath_old, ath_rsvp, ath_izin, ath_plain, ath_family])
+    await test_db.commit()
+
+    await service.ensure_week(test_db, _monday(today))
+    today_session = (
+        await test_db.execute(
+            select(TrainingSession).where(TrainingSession.program_slot_id == slot.id, TrainingSession.date == today)
+        )
+    ).scalar_one()
+
+    # Pre-existing family RSVP/izin rows (Jadwal latihan), BEFORE the coach
+    # ever opens the roster — the same shape `_ensure_opened` already
+    # tolerates (kontrak jadwal-latihan.md).
+    test_db.add(SessionAttendance(
+        id=uuid.uuid4(), session_id=today_session.id, athlete_id=ath_rsvp.id, status="belum", rsvp_confirmed=True,
+    ))
+    test_db.add(SessionAttendance(
+        id=uuid.uuid4(), session_id=today_session.id, athlete_id=ath_izin.id, status="izin", izin_by_family=True,
+    ))
+
+    this_week_sent = TrainingSession(
+        id=uuid.uuid4(), program_slot_id=hist_slot.id, date=max(today, month_start), class_level_id=level_a.id,
+        program_id=program.id, start_time=time(9, 0), end_time=time(11, 0), venue_id=venue.id,
+        status="terkirim", roster_opened_at=service._now(), sent_at=service._now(),
+    )
+    prev_week_sent = TrainingSession(
+        id=uuid.uuid4(), program_slot_id=hist_slot.id, date=prev_monday + timedelta(days=2),
+        class_level_id=level_a.id, program_id=program.id, start_time=time(9, 0), end_time=time(11, 0),
+        venue_id=venue.id, status="terkirim", roster_opened_at=service._now(), sent_at=service._now(),
+    )
+    test_db.add_all([this_week_sent, prev_week_sent])
+    await test_db.flush()
+    test_db.add_all([
+        SessionAttendance(id=uuid.uuid4(), session_id=this_week_sent.id, athlete_id=ath_new.id, status="hadir"),
+        SessionAttendance(id=uuid.uuid4(), session_id=this_week_sent.id, athlete_id=ath_old.id, status="alpa"),
+        # ath_old has NO row in prev_week_sent on purpose: prev_week_sent may
+        # land inside the current calendar month too (it is only "last
+        # Mon-Sun", not necessarily last month), and it must stay neutral
+        # for ath_old's "kehadiran bulan ini" (0%, from this_week_sent's
+        # alpa alone) while still giving the attendance_pct_week KPI delta
+        # a real previous-week number to compare against (100% here).
+        SessionAttendance(id=uuid.uuid4(), session_id=prev_week_sent.id, athlete_id=ath_new.id, status="hadir"),
+    ])
+    await test_db.commit()
+
+    return {
+        "today": today, "today_session": today_session, "slot": slot, "hist_slot": hist_slot,
+        "program": program, "level_a": level_a, "level_b": level_b, "venue": venue,
+        "coach_headers": coach_headers, "coach_user": coach_user, "coach_profile": coach_profile,
+        "other_headers": other_headers, "hc_headers": hc_headers,
+        "ath_new": ath_new, "ath_old": ath_old, "ath_rsvp": ath_rsvp, "ath_izin": ath_izin,
+        "ath_plain": ath_plain, "ath_family": ath_family,
+        "parent1": parent1, "parent2": parent2,
+        "u_new": u_new, "u_old": u_old, "u_rsvp": u_rsvp, "u_izin": u_izin,
+    }
+
+
+@pytest.mark.asyncio
+async def test_dashboard_today_card_roster_and_deltas(async_client, test_db, dash2_world, monkeypatch):
+    w = dash2_world
+    # Within the check-in window (opens 19:00, start 20:00) but not started.
+    monkeypatch.setattr(service, "_now", lambda: _club_utc(w["today"], time(19, 30)))
+
+    res = await async_client.get(f"{API}/dashboard", headers=w["coach_headers"])
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+
+    today = data["today"]
+    assert today is not None
+    assert today["session_id"] == str(w["today_session"].id)
+    assert today["class_label"] == f"Semua kelas · {w['level_a'].name}, {w['level_b'].name}"
+    assert today["venue_name"] == w["venue"].name
+    assert today["roster_count"] == 6
+    assert today["confirmed_count"] == 1, "only the RSVP'd athlete counts, before any real check-in"
+    assert today["izin_count"] == 1
+    assert today["remind_eligible_count"] == 4, "new/old/plain/family: no RSVP, no izin, status belum"
+    assert today["started"] is False
+    assert today["checkin_open"] is True
+    assert today["lock_reason"] is None
+
+    roster_by_name = {r["name"]: r for r in data["roster"]}
+    assert roster_by_name[w["ath_rsvp"].name]["status"] == "belum"
+    assert roster_by_name[w["ath_rsvp"].name]["rsvp"] is True
+    assert roster_by_name[w["ath_izin"].name]["status"] == "izin"
+    assert roster_by_name[w["ath_izin"].name]["izin_by_family"] is True
+    assert roster_by_name[w["ath_new"].name]["monthly_pct"] == 100
+    assert roster_by_name[w["ath_old"].name]["monthly_pct"] == 0
+
+    assert data["kpi"]["active_athletes_delta"] == 1
+    assert data["kpi"]["attendance_pct_week_delta"] == -50.0
+
+    assert all(a["reason"] != "health_letter" for a in data["attention"]), "health_letter must be gone (Tahap 2 §5)"
+    assert not any(a["athlete_id"] == str(w["ath_plain"].id) for a in data["attention"])
+
+    assert any(v["name"] == w["venue"].name for v in data["venues"])
+
+
+@pytest.mark.asyncio
+async def test_dashboard_today_card_before_checkin_window_is_locked(async_client, test_db, dash2_world, monkeypatch):
+    w = dash2_world
+    monkeypatch.setattr(service, "_now", lambda: _club_utc(w["today"], time(17, 0)))  # opens at 19:00
+    res = await async_client.get(f"{API}/dashboard", headers=w["coach_headers"])
+    assert res.status_code == 200, res.text
+    today = res.json()["data"]["today"]
+    assert today["checkin_open"] is False
+    assert today["lock_reason"] == "Check-in dibuka pukul 19:00 WIB."
+
+
+@pytest.mark.asyncio
+async def test_remind_notifies_both_parents_excludes_confirmed_and_rate_limits(
+    async_client, test_db, dash2_world, monkeypatch,
+):
+    w = dash2_world
+    monkeypatch.setattr(service, "_now", lambda: _club_utc(w["today"], time(19, 30)))  # before the 20:00 start
+
+    res = await async_client.post(f"{API}/{w['today_session'].id}/remind", headers=w["coach_headers"])
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["sent"] == 5, "ath_new + ath_old + ath_plain + ath_family's 2 parents"
+
+    recipients = {w["u_new"].id, w["u_old"].id, w["parent1"].id, w["parent2"].id}
+    notif = (await test_db.execute(select(Notification).where(Notification.user_id.in_(recipients)))).scalars().all()
+    assert len(notif) == 4
+    excluded = (
+        await test_db.execute(
+            select(Notification).where(Notification.user_id.in_({w["u_rsvp"].id, w["u_izin"].id}))
+        )
+    ).scalars().all()
+    assert excluded == [], "RSVP'd / izin athletes must not be reminded"
+
+    again = await async_client.post(f"{API}/{w['today_session'].id}/remind", headers=w["coach_headers"])
+    assert again.status_code == 409, again.text
+    assert "menit lalu" in again.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_remind_permissions_and_after_start_sabotage(async_client, test_db, dash2_world, monkeypatch):
+    """Sabotage-adjacent regression: an unassigned coach must not see the
+    session at all, and remind must refuse a session that already started
+    even though it is otherwise eligible."""
+    w = dash2_world
+    monkeypatch.setattr(service, "_now", lambda: _club_utc(w["today"], time(19, 30)))
+    unassigned = await async_client.post(f"{API}/{w['today_session'].id}/remind", headers=w["other_headers"])
+    assert unassigned.status_code == 404, unassigned.text
+
+    monkeypatch.setattr(service, "_now", lambda: _club_utc(w["today"], time(20, 1)))  # 1 minute after start
+    started = await async_client.post(f"{API}/{w['today_session'].id}/remind", headers=w["coach_headers"])
+    assert started.status_code == 409, started.text
+    assert started.json()["error"]["code"] == "SESSION_STARTED"
+
+
+@pytest.mark.asyncio
+async def test_remind_allowed_for_head_coach_can_manage(async_client, test_db, dash2_world, monkeypatch):
+    w = dash2_world
+    monkeypatch.setattr(service, "_now", lambda: _club_utc(w["today"], time(19, 30)))
+    res = await async_client.post(f"{API}/{w['today_session'].id}/remind", headers=w["hc_headers"])
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["sent"] == 5
 
 
 # ── All-level slot: roster + coach union (contract decision 1) ──────────────

@@ -15,6 +15,7 @@ from app.schemas.session import (
     DashboardOut,
     IzinIn,
     NoteIn,
+    RemindOut,
     ScoresIn,
     SessionDetailOut,
     SessionWeekOut,
@@ -162,3 +163,12 @@ async def diliburkan(
     await service.cancel_session(db, session_id, _actor(user), payload.reason)
     await _audit(db, request, user, "diliburkan", session_id, reason=payload.reason)
     return SuccessResponse(data=await service.get_detail(db, session_id, _actor(user)))
+
+
+@router.post("/{session_id}/remind", response_model=SuccessResponse[RemindOut])
+async def remind(
+    session_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE),
+):
+    sent = await service.remind(db, session_id, _actor(user))
+    await _audit(db, request, user, "remind", session_id, sent=sent)
+    return SuccessResponse(data={"sent": sent})

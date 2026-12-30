@@ -35,7 +35,6 @@ from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.models.coach import CoachAssistedLevel, CoachProfile
 from app.models.curriculum import CurriculumMaterial
-from app.models.family import AthleteFile
 from app.models.notification import Notification
 from app.models.plan import PlanItem, PlanSessionCoach, TrainingPlan
 from app.models.rbac import Permission, Role, RolePermission, UserRole
@@ -57,6 +56,12 @@ EDIT_WINDOW = timedelta(hours=24)
 #: design "Check-in dibuka 60 menit sebelum sesi": the window before a
 #: session's start that check-in (and every other on-duty action) opens.
 CHECKIN_WINDOW = timedelta(minutes=60)
+#: Dashboard coach Tahap 2 §3: "Kirim pengingat" is once per session per
+#: 30 minutes, tracked via the latest `session_events` row of kind "remind"
+#: (no new table — contract allows a migration only if nothing existing fits).
+REMIND_COOLDOWN = timedelta(minutes=30)
+#: Indonesian weekday names, Monday-first (date.weekday()'s own order).
+_WEEKDAY_NAMES_ID = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
 
 
 def _error(code: str, message: str, status: int, details: list[str] | None = None) -> AppException:
@@ -492,6 +497,15 @@ def is_locked(session: TrainingSession, now: datetime) -> bool:
         return False
     until = editable_until(session)
     return until is not None and now > until
+
+
+def session_start_utc(session: TrainingSession) -> datetime:
+    """The session's actual start, in club time (WIB), as the naive-UTC
+    shape every other datetime here uses — NOT `opens_at` (60 minutes
+    earlier): this is "the session has started", the boundary `remind`
+    uses (contract §3 "for a session that has not started yet")."""
+    local_start = datetime.combine(session.date, session.start_time, tzinfo=CLUB_TZ)
+    return local_start.astimezone(UTC).replace(tzinfo=None)
 
 
 def _check_open_window(session: TrainingSession) -> None:
@@ -959,6 +973,93 @@ async def cancel_session(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.
     await db.commit()
 
 
+# ── Kirim pengingat (Dashboard coach Tahap 2 §3) ─────────────────────────────
+
+def _needs_reminder(att: SessionAttendance | None) -> bool:
+    """Roster athlete with no RSVP, no izin and status belum (contract §3).
+
+    `att is None` happens for a not-yet-opened session with no prior family
+    RSVP/izin row either — that counts as \"belum, no RSVP\" too.
+    """
+    if att is None:
+        return True
+    return att.status == "belum" and not att.rsvp_confirmed
+
+
+async def _last_remind_at(db: AsyncSession, session_id: uuid.UUID) -> datetime | None:
+    row = (
+        await db.execute(
+            select(SessionEvent.at).where(SessionEvent.session_id == session_id, SessionEvent.kind == "remind")
+            .order_by(SessionEvent.at.desc()).limit(1)
+        )
+    ).scalar_one_or_none()
+    return row
+
+
+async def remind(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID) -> int:
+    """"Kirim pengingat": in-app notification to both parents of every
+    roster athlete who still has no RSVP, no izin and status belum
+    (contract §3). Assigned coach / can_manage only (same visibility rule
+    as every other row-level session action); rate-limited to once per
+    session per 30 minutes using the latest `session_events` "remind" row
+    — reusing that table instead of a migration (contract: a migration is
+    only for the rate limit, and only if nothing existing fits).
+    """
+    session, can_manage, _assigned, _cpid, is_assigned = await _get_session_for_actor(db, session_id, user_id)
+    if not is_assigned and not can_manage:
+        raise _error("FORBIDDEN", "Anda tidak bertugas di sesi ini.", 403)
+    if session.status == "diliburkan":
+        raise _error("SESSION_CANCELLED", "Sesi ini diliburkan.", 409)
+    if session.status == "terkirim":
+        raise _error("CONFLICT", "Laporan sudah dikirim.", 409)
+    now = _now()
+    if now >= session_start_utc(session):
+        raise _error("SESSION_STARTED", "Sesi sudah dimulai.", 409)
+
+    last_at = await _last_remind_at(db, session.id)
+    if last_at is not None and now - last_at < REMIND_COOLDOWN:
+        minutes = max(1, int((now - last_at).total_seconds() // 60))
+        raise _error("CONFLICT", f"Pengingat sudah dikirim {minutes} menit lalu.", 409)
+
+    # Local import: family/service.py imports this module at module load
+    # time (sessions.service), so importing it back at module level here
+    # would be a circular import — this function-local import only runs
+    # once both modules already exist.
+    from app.api.v1.family.service import family_member_ids_map
+
+    roster = await _roster(db, session)
+    atts = {
+        a.athlete_id: a
+        for a in (
+            await db.execute(select(SessionAttendance).where(SessionAttendance.session_id == session.id))
+        ).scalars()
+    }
+    eligible = [a for a in roster if _needs_reminder(atts.get(a.id))]
+    roots = [a.account_id for a in eligible]
+    members_map = await family_member_ids_map(db, roots)
+    level_name = session.class_level.name if session.class_level else "Semua level"
+
+    sent = 0
+    for a in eligible:
+        text = (
+            f"Konfirmasi kehadiran {a.name} untuk sesi {level_name} malam ini "
+            f"({session.date:%d-%m-%Y}, {session.start_time:%H:%M} WIB) belum ada. "
+            "Yuk konfirmasi sebelum sesi dimulai."
+        )
+        for uid in members_map.get(a.account_id, {a.account_id}):
+            db.add(Notification(
+                id=uuid.uuid4(), user_id=uid, title="Pengingat konfirmasi hadir", message=text[:500],
+                type="info", link=f"/anak/{a.id}",
+            ))
+            sent += 1
+    # The cooldown fires regardless of `sent` (contract: "once per session
+    # per 30 minutes", not "once per session with recipients") — an empty
+    # roster or an all-confirmed roster still consumes the window.
+    _record_event(db, session.id, user_id, "remind", None, None, sent)
+    await db.commit()
+    return sent
+
+
 # ── Week list ─────────────────────────────────────────────────────────────────
 
 async def week_list(db: AsyncSession, user_id: uuid.UUID, monday: date, mine: bool) -> list[dict]:
@@ -1231,6 +1332,80 @@ async def _attendance_pct(db: AsyncSession, session_ids: list[uuid.UUID]) -> flo
     return round(100 * present / counted, 1)
 
 
+#: Dashboard coach Tahap 2 §2: Indonesian weekday abbreviations for the
+#: "LOKASI LATIHAN" venue note (contract §6 deviation — the sidebar is the
+#: global app shell, see the report).
+_WEEKDAY_SHORT_ID = ("Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min")
+
+
+async def _monthly_attendance_pct_map(
+    db: AsyncSession, athlete_ids: list[uuid.UUID], today: date,
+) -> dict[uuid.UUID, int | None]:
+    """Kehadiran bulan ini per athlete (contract §2: "same rule as
+    attendance_pct_map, month WIB") -- same counting rule as
+    members/service.py::attendance_pct_map (izin excluded entirely, alpa
+    counts against, only terkirim sessions count, null with no countable
+    session), just windowed to the current calendar month instead of the
+    last 3 -- duplicated locally rather than imported, to keep the two
+    modules' read models independent (members/service.py is owned
+    elsewhere).
+    """
+    if not athlete_ids:
+        return {}
+    month_start = today.replace(day=1)
+    rows = (
+        await db.execute(
+            select(SessionAttendance.athlete_id, SessionAttendance.status, func.count())
+            .join(TrainingSession, TrainingSession.id == SessionAttendance.session_id)
+            .where(
+                SessionAttendance.athlete_id.in_(athlete_ids),
+                TrainingSession.status == "terkirim",
+                TrainingSession.date >= month_start,
+                TrainingSession.date <= today,
+                SessionAttendance.status.in_(("hadir", "telat", "alpa")),
+            )
+            .group_by(SessionAttendance.athlete_id, SessionAttendance.status)
+        )
+    ).all()
+    counts: dict[uuid.UUID, dict[str, int]] = {}
+    for athlete_id, status, n in rows:
+        counts.setdefault(athlete_id, {})[status] = n
+    result: dict[uuid.UUID, int | None] = {}
+    for athlete_id in athlete_ids:
+        c = counts.get(athlete_id)
+        if not c:
+            result[athlete_id] = None
+            continue
+        present = c.get("hadir", 0) + c.get("telat", 0)
+        total = present + c.get("alpa", 0)
+        result[athlete_id] = round(present / total * 100) if total else None
+    return result
+
+
+def _venue_note(weekdays: set[int]) -> str:
+    """Note built from which weekdays this week's schedule actually meets
+    at the venue (contract §6: "venues from training data", not the
+    design's literal sample text -- design v8 is explicitly sample data
+    only).
+    """
+    names = [_WEEKDAY_SHORT_ID[d] for d in sorted(weekdays)]
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " & " + names[-1]
+
+
+def _class_label(session: TrainingSession) -> str:
+    """Contract §1: "Semua kelas - Swift, Canopus, Sirius" for an
+    all-level session, else the single level's own name.
+    """
+    if session.class_level_id is not None:
+        return session.class_level.name if session.class_level else "Semua level"
+    names = [lv.name for lv in session.program.levels] if session.program else []
+    return "Semua kelas" + (" · " + ", ".join(names) if names else "")
+
+
 async def coach_dashboard(db: AsyncSession, user_id: uuid.UUID) -> dict:
     coach_profile_id = await _actor_coach_profile_id(db, user_id)
     if coach_profile_id is None:
@@ -1310,7 +1485,11 @@ async def coach_dashboard(db: AsyncSession, user_id: uuid.UUID) -> dict:
         }
         for s in my_week
     ]
-    today_session = next((s for s in my_week if s.date == today and s.status != "diliburkan"), None)
+    # contract §1: multiple sessions today -> show the next upcoming, or
+    # the running one; a session already sent ("terkirim") has nothing
+    # left on this card.
+    today_candidates = [s for s in my_week if s.date == today and s.status != "diliburkan"]
+    today_session = next((s for s in today_candidates if s.status != "terkirim"), None)
 
     attention: list[dict] = []
     if level_ids:
@@ -1332,32 +1511,132 @@ async def coach_dashboard(db: AsyncSession, user_id: uuid.UUID) -> dict:
         athletes = (
             await db.execute(select(Athlete).where(Athlete.status == "active", Athlete.level_id.in_(level_ids)))
         ).scalars().all()
-        athlete_ids = [a.id for a in athletes]
-        health_rows = set(
-            (
-                await db.execute(
-                    select(AthleteFile.athlete_id).where(
-                        AthleteFile.athlete_id.in_(athlete_ids), AthleteFile.kind == "health_letter"
-                    )
-                )
-            ).scalars()
-        ) if athlete_ids else set()
+        # Tahap 2 §5: health_letter (surat sehat) removed -- it no longer
+        # exists in design v8. alpa_3x is the only reason left.
         for a in athletes:
             if a.id in flagged_alpa:
                 attention.append({
                     "athlete_id": a.id, "name": a.name, "reason": "alpa_3x",
                     "detail": f"{alpa_counts[a.id]}x alpa dalam 30 hari",
                 })
-            if a.id not in health_rows:
-                attention.append({
-                    "athlete_id": a.id, "name": a.name, "reason": "health_letter",
-                    "detail": "Surat keterangan sehat belum diunggah",
-                })
+
+    # ── §1/§2: "Sesi hari ini" card + "Absensi malam ini" roster ────────────
+    now = _now()
+    today_out: dict | None = None
+    roster_out: list[dict] = []
+    if today_session is not None:
+        roster_athletes = await _roster(db, today_session)
+        pre_atts = {
+            a.athlete_id: a
+            for a in (
+                await db.execute(
+                    select(SessionAttendance).where(SessionAttendance.session_id == today_session.id)
+                )
+            ).scalars()
+        }
+        confirmed_count = 0
+        izin_count = 0
+        remind_eligible_count = 0
+        for a in roster_athletes:
+            att = pre_atts.get(a.id)
+            status = att.status if att is not None else "belum"
+            rsvp = att.rsvp_confirmed if att is not None else False
+            # contract §1 "define and document": already checked in (Hadir/
+            # Telat) counts, PLUS a belum athlete whose family already
+            # RSVP'd -- a running "who we can count on" total, not just
+            # one or the other.
+            if status in PRESENT_STATUSES or (status == "belum" and rsvp):
+                confirmed_count += 1
+            if status == "izin":
+                izin_count += 1
+            if _needs_reminder(att):
+                remind_eligible_count += 1
+
+        window_open = today_session.roster_opened_at is not None or now >= opens_at(today_session)
+        locked = is_locked(today_session, now)
+        lock_reason = None
+        if not window_open:
+            local_opens = opens_at(today_session).replace(tzinfo=UTC).astimezone(CLUB_TZ)
+            lock_reason = f"Check-in dibuka pukul {local_opens:%H:%M} WIB."
+        elif locked:
+            lock_reason = "Sesi sudah dikunci (lebih dari 24 jam setelah laporan dikirim)."
+
+        monthly_pct_map = await _monthly_attendance_pct_map(db, [a.id for a in roster_athletes], today)
+        for a in roster_athletes[:8]:
+            att = pre_atts.get(a.id)
+            roster_out.append({
+                "athlete_id": a.id, "name": a.name,
+                "class_level_name": a.level.name if a.level else None,
+                "monthly_pct": monthly_pct_map.get(a.id),
+                "status": att.status if att is not None else "belum",
+                "rsvp": att.rsvp_confirmed if att is not None else False,
+                "izin_by_family": att.izin_by_family if att is not None else False,
+            })
+
+        today_out = {
+            "session_id": today_session.id, "status": today_session.status, "date": today_session.date,
+            "start_time": today_session.start_time, "end_time": today_session.end_time,
+            "day_name": _WEEKDAY_NAMES_ID[today_session.date.weekday()],
+            "program_name": today_session.program.name, "class_label": _class_label(today_session),
+            "venue_name": today_session.venue.name if today_session.venue else None,
+            "roster_count": len(roster_athletes), "confirmed_count": confirmed_count,
+            "izin_count": izin_count, "remind_eligible_count": remind_eligible_count,
+            "started": now >= session_start_utc(today_session),
+            "checkin_open": window_open and not locked,
+            "lock_reason": lock_reason,
+        }
+
+    # ── §4: KPI deltas vs last week ──────────────────────────────────────────
+    active_athletes_delta = 0
+    if level_ids:
+        cutoff7 = today - timedelta(days=6)
+        active_athletes_delta = (
+            await db.execute(
+                select(func.count()).where(
+                    Athlete.status == "active", Athlete.level_id.in_(level_ids),
+                    func.coalesce(Athlete.decided_at, Athlete.created_at) >= cutoff7,
+                )
+            )
+        ).scalar_one()
+
+    prev_monday = monday - timedelta(days=7)
+    prev_week_end = monday - timedelta(days=1)
+    prev_week_sessions = (
+        await db.execute(
+            select(TrainingSession).where(
+                TrainingSession.date >= prev_monday, TrainingSession.date <= prev_week_end,
+            )
+        )
+    ).scalars().all()
+    prev_assigned_map = await _assigned_coach_ids_bulk(db, prev_week_sessions)
+    prev_sent_ids = [
+        s.id for s in prev_week_sessions
+        if s.status == "terkirim" and coach_profile_id in prev_assigned_map.get(s.id, set())
+    ]
+    prev_attendance_pct_week = await _attendance_pct(db, prev_sent_ids)
+    attendance_pct_week_delta = None
+    if prev_attendance_pct_week is not None and attendance_pct_week is not None:
+        attendance_pct_week_delta = round(attendance_pct_week - prev_attendance_pct_week, 1)
+
+    # ── §6 deviation: "LOKASI LATIHAN" card (the sidebar is the global app
+    # shell shared by every role -- see the report), venues from this
+    # week's own schedule.
+    venue_days: dict[str, set[int]] = {}
+    for s in my_week:
+        if s.venue is None:
+            continue
+        venue_days.setdefault(s.venue.name, set()).add(s.date.weekday())
+    venues = [
+        {"name": name, "note": _venue_note(days)}
+        for name, days in sorted(venue_days.items())
+    ]
 
     return {
         "kpi": {
             "active_athletes": active_athletes, "attendance_pct_week": attendance_pct_week,
             "sessions_sent": len(sent_this_week), "sessions_total": len(my_week),
+            "active_athletes_delta": active_athletes_delta,
+            "attendance_pct_week_delta": attendance_pct_week_delta,
         },
         "classes": classes, "schedule": schedule, "attention": attention,
         "today_session_id": today_session.id if today_session else None,
@@ -1365,4 +1644,5 @@ async def coach_dashboard(db: AsyncSession, user_id: uuid.UUID) -> dict:
         # retake/asesmen-ulang flow exists in Tahap 1) — always "not
         # available" rather than guessing readiness from attendance alone.
         "uji_level": {"available": False, "message": "Belum tersedia — perlu asesmen ulang."},
+        "today": today_out, "roster": roster_out, "venues": venues,
     }
