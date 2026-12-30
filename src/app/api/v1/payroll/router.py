@@ -30,8 +30,14 @@ from app.schemas.payroll import (
     ContractIn,
     ContractOut,
     ContractSummaryOut,
+    CorrectionAcceptIn,
+    CorrectionIn,
+    CorrectionOut,
+    CorrectionRejectIn,
     ManualLineIn,
     ManualLineOut,
+    MeOut,
+    MePeriodDetailOut,
     PeriodListRowOut,
     PeriodOut2,
     PersonDetailOut,
@@ -193,7 +199,7 @@ async def get_period_person(
     run = await period_service.get_or_create_run(db, period_start)
     show_bank = await _period_access(db, user, person_type, person_id, run)
     return SuccessResponse(
-        data=await period_service.get_person_detail(db, period_start, person_type, person_id, show_bank=show_bank),
+        data=await period_service.get_person_detail(db, run, person_type, person_id, show_bank=show_bank),
     )
 
 
@@ -280,6 +286,46 @@ async def return_period(
     return SuccessResponse(data=result)
 
 
+@router.post(
+    "/periods/{period_start}/corrections/{correction_id}/accept",
+    response_model=SuccessResponse[CorrectionOut],
+)
+async def accept_correction(
+    period_start: date, correction_id: uuid.UUID, payload: CorrectionAcceptIn, request: Request,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE),
+):
+    actor = _actor_required(user)
+    run = await period_service.get_or_create_run(db, period_start)
+    result = await period_service.accept_correction(
+        db, run, correction_id, payload.note, payload.line, actor,
+    )
+    await audit_after_commit(
+        db, user_id=user.get("sub"), action="accept", module="payroll-correction",
+        entity_id=str(correction_id), request=request,
+        new_value={"period_start": period_start.isoformat(), "line": bool(payload.line)},
+    )
+    return SuccessResponse(data=result)
+
+
+@router.post(
+    "/periods/{period_start}/corrections/{correction_id}/reject",
+    response_model=SuccessResponse[CorrectionOut],
+)
+async def reject_correction(
+    period_start: date, correction_id: uuid.UUID, payload: CorrectionRejectIn, request: Request,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(UPDATE),
+):
+    actor = _actor_required(user)
+    run = await period_service.get_or_create_run(db, period_start)
+    result = await period_service.reject_correction(db, run, correction_id, payload.note, actor)
+    await audit_after_commit(
+        db, user_id=user.get("sub"), action="reject", module="payroll-correction",
+        entity_id=str(correction_id), request=request,
+        new_value={"period_start": period_start.isoformat(), "note": payload.note},
+    )
+    return SuccessResponse(data=result)
+
+
 @router.get("/periods/{period_start}/people/{person_type}/{person_id}/slip.pdf")
 async def get_slip_pdf(
     period_start: date, person_type: PersonType, person_id: uuid.UUID,
@@ -296,9 +342,19 @@ async def get_slip_pdf(
         raise AppException(code="FORBIDDEN", message="Akses ditolak", status_code=403)
 
     detail = await period_service.get_person_detail(
-        db, period_start, person_type, person_id, show_bank=False,
+        db, run, person_type, person_id, show_bank=False,
     )
-    pdf_bytes = render_payroll_slip_pdf(SlipPdfData(
+    pdf_bytes = _render_slip_pdf(run, detail, is_draft)
+    return _pdf_response(pdf_bytes, period_start)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Honor Tahap 3 — self honor, GET /payroll/me* (kontrak honor-tahap3.md §Who/access)
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _render_slip_pdf(run, detail: dict, is_draft: bool) -> bytes:
+    return render_payroll_slip_pdf(SlipPdfData(
         club_name=CLUB_NAME,
         period_label=f"{run.period_start.isoformat()} - {run.period_end.isoformat()}",
         payday=run.payday, name=detail["name"], role=detail["role"],
@@ -311,6 +367,9 @@ async def get_slip_pdf(
         ],
         total=detail["total"], is_draft=is_draft,
     ))
+
+
+def _pdf_response(pdf_bytes: bytes, period_start: date) -> Response:
     return Response(
         content=pdf_bytes, media_type="application/pdf",
         headers={
@@ -319,3 +378,52 @@ async def get_slip_pdf(
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@router.get("/me", response_model=SuccessResponse[MeOut])
+async def get_my_honor(db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    actor = _actor_required(user)
+    return SuccessResponse(data=await period_service.get_me(db, actor))
+
+
+@router.get("/me/periods/{period_start}", response_model=SuccessResponse[MePeriodDetailOut])
+async def get_my_honor_period(
+    period_start: date, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user),
+):
+    actor = _actor_required(user)
+    return SuccessResponse(data=await period_service.get_me_period(db, actor, period_start))
+
+
+@router.get("/me/periods/{period_start}/slip.pdf")
+async def get_my_honor_slip_pdf(
+    period_start: date, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user),
+):
+    actor = _actor_required(user)
+    person_type, person_id, run = await period_service.get_me_period_pdf_context(db, actor, period_start)
+    detail = await period_service.get_person_detail(db, run, person_type, person_id, show_bank=True)
+    pdf_bytes = _render_slip_pdf(run, detail, run.status == "draf")
+    return _pdf_response(pdf_bytes, period_start)
+
+
+@router.post(
+    "/me/periods/{period_start}/corrections", response_model=SuccessResponse[CorrectionOut],
+)
+async def create_my_correction(
+    period_start: date, payload: CorrectionIn, request: Request,
+    db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user),
+):
+    actor = _actor_required(user)
+    found = await period_service.find_self_person(db, actor)
+    if found is None:
+        raise AppException(
+            code="PAYROLL_NOT_LINKED", message="Akun Anda belum ditautkan ke data coach/pegawai.", status_code=404,
+        )
+    person_type, person_id, _name, _role = found
+    run = await period_service.get_or_create_run(db, period_start)
+    result = await period_service.create_correction(db, run, person_type, person_id, payload, actor)
+    await audit_after_commit(
+        db, user_id=user.get("sub"), action="create", module="payroll-correction",
+        entity_id=str(result["id"]), request=request,
+        new_value={"period_start": period_start.isoformat(), "kind": payload.kind},
+    )
+    return SuccessResponse(data=result)
