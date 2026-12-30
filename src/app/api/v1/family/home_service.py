@@ -18,12 +18,15 @@ present-but-empty.
 import uuid
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.family import service as family_service
 from app.api.v1.members.service import attendance_pct_map
-from app.api.v1.registration.service import club_today
+from app.api.v1.registration.service import DAYS, club_today
+from app.api.v1.sessions import service as sessions_service
+from app.models.coach import CoachProfile
+from app.models.curriculum import CurriculumMaterial
 from app.models.family import AthleteRace
 from app.models.finance import (
     FinanceInvoice,
@@ -31,7 +34,8 @@ from app.models.finance import (
     FinancePaymentSubmissionInvoice,
 )
 from app.models.registration import Athlete
-from app.models.session import SessionAttendance, TrainingSession
+from app.models.session import SessionAttendance, SessionScore, TrainingSession
+from app.models.training import Program, ProgramSlot
 from app.models.user import User
 from app.schemas.family import ProgramRef
 from app.schemas.family_home import (
@@ -46,7 +50,17 @@ from app.schemas.family_home import (
     HomeMeasurementTrendPointOut,
     HomePaymentOut,
     LevelRef,
+    NextWeekOut,
+    NextWeekSessionOut,
+    ReportSessionItemOut,
+    ReportSessionOut,
 )
+
+#: Mon..Sun short Indonesian weekday names, same order as date.weekday()
+#: (the full names already live in registration.service.DAYS — this is just
+#: the 3-letter abbreviation the header subtitle and the design use).
+_DAY_ABBR = tuple(d[:3] for d in DAYS)
+_KIND_LABELS = {"regular": "Reguler", "bersama": "Bersama", "libur": "Libur"}
 
 #: contract point 6: an athlete not yet accepted onto a class has no level,
 #: no sessions, no invoices worth showing — the Beranda training KPIs (and
@@ -206,12 +220,24 @@ def _invoice_status(invoice: FinanceInvoice | None, today: date) -> str:
 
 
 async def _payment(db: AsyncSession, athlete_id: uuid.UUID, today: date) -> HomePaymentOut:
+    """Review fix B1 (_payment +29): the old `select(FinanceInvoice)` loaded
+    the full ORM row, and FinanceInvoice.athlete/.program/.class_level are
+    all `lazy=\"selectin\"` (models/finance.py) — selectin does not consult
+    the identity map, so even though this athlete's own row is already
+    loaded elsewhere in this request, that whole chain (Athlete's own
+    selectin chain included) re-fires from scratch. Nothing below actually
+    reads those relationships — only scalar columns — so select them
+    directly instead of the mapped entity.
+    """
     month_start, _end = _month_bounds(today)
     invoice = (
         await db.execute(
-            select(FinanceInvoice).where(FinanceInvoice.athlete_id == athlete_id, FinanceInvoice.period_month == month_start)
+            select(
+                FinanceInvoice.id, FinanceInvoice.status, FinanceInvoice.pending_submission_id,
+                FinanceInvoice.amount, FinanceInvoice.due_date,
+            ).where(FinanceInvoice.athlete_id == athlete_id, FinanceInvoice.period_month == month_start)
         )
-    ).scalar_one_or_none()
+    ).first()
     status = _invoice_status(invoice, today)
 
     reject_reason = None
@@ -256,16 +282,290 @@ async def _health(db: AsyncSession, athlete: Athlete) -> HomeHealthOut:
     )
 
 
+async def _subtitle_days(db: AsyncSession, athlete: Athlete) -> list[str]:
+    """contract §Backend: weekday short names of the athlete's REGULAR
+    program slots — \"regular\" here just means \"the slots of the athlete's
+    own assigned program\" (an athlete whose own program happens to be a
+    non-billed \"latihan bersama\" offering still shows its days; that
+    distinction is next_week's `kind`, not a filter here), matching their
+    level or the slot's combined \"semua level\" (class_level_id NULL).
+    Shown regardless of gating, same as `program` itself in the header
+    (contract point 1: this is profile data, not training data).
+    """
+    if athlete.program_id is None:
+        return []
+    stmt = select(ProgramSlot.weekday).where(
+        ProgramSlot.program_id == athlete.program_id, ProgramSlot.is_active.is_(True),
+    )
+    stmt = stmt.where(
+        ProgramSlot.class_level_id.is_(None)
+        if athlete.level_id is None
+        else or_(ProgramSlot.class_level_id.is_(None), ProgramSlot.class_level_id == athlete.level_id)
+    )
+    weekdays = sorted(set((await db.execute(stmt.distinct())).scalars().all()))
+    return [_DAY_ABBR[w] for w in weekdays]
+
+
+async def _coach_names_by_session(
+    db: AsyncSession, sessions: list,
+) -> dict[uuid.UUID, str]:
+    """session_id -> comma-joined names of its assigned coaches (contract:
+    reuse sessions.service._assigned_coach_ids_bulk, same rule Jadwal
+    latihan's own `coaches` list already uses — don't reimplement it).
+
+    `sessions` only needs to duck-type TrainingSession's `.id`/
+    `.class_level_id`/`.program_id`/`.plan_session_id` attributes —
+    `_report_sessions` passes lean column Rows here, not full ORM rows
+    (review B1: avoids re-triggering TrainingSession's selectin chain).
+    """
+    assigned_map = await sessions_service._assigned_coach_ids_bulk(db, sessions)
+    coach_ids = set().union(*assigned_map.values()) if assigned_map else set()
+    names_by_id: dict[uuid.UUID, str] = {}
+    if coach_ids:
+        rows = (
+            await db.execute(
+                select(CoachProfile.id, User.name).join(User, User.id == CoachProfile.user_id)
+                .where(CoachProfile.id.in_(coach_ids))
+            )
+        ).all()
+        names_by_id = dict(rows)
+    return {
+        s.id: ", ".join(sorted(names_by_id.get(cid, "?") for cid in assigned_map.get(s.id, set())))
+        for s in sessions
+    }
+
+
+async def _report_sessions(
+    db: AsyncSession, athlete: Athlete,
+) -> tuple[list[ReportSessionOut], int]:
+    """contract §Report sesi: last 3 newest SENT (terkirim) sessions the
+    athlete was hadir/telat at (newest LAST, for ‹ › navigation), with each
+    scored material's trend against the athlete's own previous score of
+    that SAME material — computed over the athlete's FULL scoring history
+    (not just the 3 shown), since the previous score may sit in an older,
+    un-displayed session. Returns (sessions, materials_scored).
+
+    Review fix B1 (+35 queries here): the old `select(TrainingSession)`
+    loaded full ORM rows, and TrainingSession.program/.class_level/etc are
+    all `lazy=\"selectin\"` (models/session.py) — selectin ignores the
+    identity map, so even 3 rows re-fired the whole Program -> ClassLevel
+    -> CoachProfile -> (...) chain from scratch. Only scalar columns are
+    read below (plus the id/class_level_id/program_id/plan_session_id
+    `_assigned_coach_ids_bulk` needs), so select those columns directly.
+    """
+    sent_rows = (
+        await db.execute(
+            select(
+                TrainingSession.id, TrainingSession.date, TrainingSession.start_time,
+                TrainingSession.note, TrainingSession.class_level_id, TrainingSession.program_id,
+                TrainingSession.plan_session_id,
+            )
+            .join(SessionAttendance, SessionAttendance.session_id == TrainingSession.id)
+            .where(
+                SessionAttendance.athlete_id == athlete.id,
+                SessionAttendance.status.in_(("hadir", "telat")),
+                TrainingSession.status == "terkirim",
+            )
+            .order_by(TrainingSession.date.desc(), TrainingSession.start_time.desc())
+            .limit(3)
+        )
+    ).all()
+    shown = list(reversed(sent_rows))  # oldest first, newest last
+
+    score_rows = (
+        await db.execute(
+            select(SessionScore, TrainingSession.date, TrainingSession.start_time)
+            .join(TrainingSession, TrainingSession.id == SessionScore.session_id)
+            .where(SessionScore.athlete_id == athlete.id)
+            .order_by(TrainingSession.date, TrainingSession.start_time)
+        )
+    ).all()
+    materials_scored = len({score.material_id for score, _d, _t in score_rows})
+
+    if not shown:
+        return [], materials_scored
+
+    shown_ids = {s.id for s in shown}
+    trend_by_session_material: dict[tuple[uuid.UUID, uuid.UUID], tuple[str, int | None]] = {}
+    prev_score: dict[uuid.UUID, int] = {}
+    for score, _d, _t in score_rows:
+        if score.session_id in shown_ids:
+            if score.material_id in prev_score:
+                delta = score.score - prev_score[score.material_id]
+                trend = "same" if delta == 0 else ("up" if delta > 0 else "down")
+            else:
+                trend, delta = "new", None
+            trend_by_session_material[(score.session_id, score.material_id)] = (trend, delta)
+        prev_score[score.material_id] = score.score
+
+    material_ids = {mid for (_sid, mid) in trend_by_session_material}
+    material_rows = (
+        await db.execute(
+            select(CurriculumMaterial.id, CurriculumMaterial.name, CurriculumMaterial.order_index)
+            .where(CurriculumMaterial.id.in_(material_ids))
+        )
+    ).all() if material_ids else []
+    material_info = {mid: (name, order_index) for mid, name, order_index in material_rows}
+
+    scores_by_session: dict[uuid.UUID, list[SessionScore]] = {}
+    for score, _d, _t in score_rows:
+        if score.session_id in shown_ids:
+            scores_by_session.setdefault(score.session_id, []).append(score)
+
+    coach_names = await _coach_names_by_session(db, shown)
+
+    out: list[ReportSessionOut] = []
+    for session in shown:
+        items = []
+        session_scores = sorted(
+            scores_by_session.get(session.id, []),
+            key=lambda sc: material_info.get(sc.material_id, ("?", 0))[::-1],
+        )
+        for score in session_scores:
+            name, _order = material_info.get(score.material_id, ("?", 0))
+            trend, delta = trend_by_session_material[(session.id, score.material_id)]
+            items.append(ReportSessionItemOut(
+                material_id=score.material_id, name=name, score=score.score, trend=trend, delta=delta,
+            ))
+        note = (session.note or "").strip() or None
+        out.append(ReportSessionOut(
+            session_id=session.id, date=session.date, coach_name=coach_names.get(session.id, ""),
+            note=note, items=items,
+        ))
+    return out, materials_scored
+
+
+async def _materials_total(db: AsyncSession, athlete: Athlete) -> int | None:
+    """contract §Report sesi footer \"{x}/{y} MATERI\": `y` = materials in
+    the athlete's level curriculum. A ClassLevel has no materials of its
+    own (models/training.py: \"[a class level] always sits under one tier
+    ... That link is how the training planner knows which materials fit a
+    class\") — the reliable denominator IS the active CurriculumMaterial
+    rows pitched at the level's tier (models/curriculum.py CurriculumMaterial.
+    tier_id), which is exactly the link the planner itself uses. Null (no
+    denominator) only when the athlete has no level yet.
+    """
+    if athlete.level is None:
+        return None
+    return (
+        await db.execute(
+            select(func.count()).select_from(CurriculumMaterial).where(
+                CurriculumMaterial.tier_id == athlete.level.tier_id, CurriculumMaterial.is_active.is_(True),
+            )
+        )
+    ).scalar_one()
+
+
+def _next_week_kind_label(status: str, billed_monthly: bool) -> tuple[str, str]:
+    if status == "diliburkan":
+        return "libur", _KIND_LABELS["libur"]
+    kind = "regular" if billed_monthly else "bersama"
+    return kind, _KIND_LABELS[kind]
+
+
+async def _week_has_any_session(db: AsyncSession, start: date, end: date) -> bool:
+    """Review fix S1: `sessions_service.ensure_week` INSERTs + commits +
+    takes row locks inside this GET, and scans every ACTIVE program slot
+    club-wide to decide what is missing — worth paying once per week, not
+    on every /home request for every family. A cheap club-wide EXISTS
+    (not scoped to this athlete: a week that already has ANY session was
+    already generated, regardless of who triggered it) decides whether
+    that week needs generating at all; a week that already has sessions
+    is read-only from here.
+    """
+    exists = (
+        await db.execute(
+            select(TrainingSession.id).where(
+                TrainingSession.date >= start, TrainingSession.date <= end,
+            ).limit(1)
+        )
+    ).first()
+    return exists is not None
+
+
+async def _next_week_sessions(
+    db: AsyncSession, athlete: Athlete, start: date, end: date,
+):
+    """Lean column equivalent of `family_service._athlete_sessions` for a
+    SINGLE athlete — same roster rule (own program, own level or the
+    slot's \"semua level\" i.e. class_level_id NULL), same inactive-athlete
+    rule (no sessions unless `status == \"active\"`). Deliberately NOT a
+    call into `_athlete_sessions` itself (review B1: it returns full
+    TrainingSession ORM rows, which re-fires the model's whole
+    `lazy=\"selectin\"` chain on every call since selectin skips the
+    identity map) — `test_next_week_matches_family_schedule_roster_rule`
+    proves this query returns exactly the same sessions /family/schedule
+    does for the same athlete/window.
+    """
+    if athlete.status != "active":
+        return []
+    stmt = (
+        select(
+            TrainingSession.date, TrainingSession.start_time, TrainingSession.end_time,
+            TrainingSession.status, TrainingSession.cancel_reason, Program.billed_monthly,
+        )
+        .join(Program, Program.id == TrainingSession.program_id)
+        .where(
+            TrainingSession.program_id == athlete.program_id,
+            TrainingSession.date >= start, TrainingSession.date <= end,
+        )
+    )
+    stmt = stmt.where(
+        TrainingSession.class_level_id.is_(None)
+        if athlete.level_id is None
+        else or_(TrainingSession.class_level_id.is_(None), TrainingSession.class_level_id == athlete.level_id)
+    )
+    return (await db.execute(stmt.order_by(TrainingSession.date, TrainingSession.start_time))).all()
+
+
+async def _next_week(db: AsyncSession, athlete: Athlete, today: date) -> NextWeekOut:
+    """contract §Jadwal minggu depan: the next WIB Mon-Sun (the week AFTER
+    the one `today` sits in), athlete's own sessions via the exact same
+    roster rule /family/schedule uses — see `_next_week_sessions`.
+    """
+    this_monday = today - timedelta(days=today.weekday())
+    start = this_monday + timedelta(days=7)
+    end = start + timedelta(days=6)
+
+    if not await _week_has_any_session(db, start, end):
+        await sessions_service.ensure_week(db, start)
+
+    rows = await _next_week_sessions(db, athlete, start, end)
+
+    out_sessions = []
+    for session_date, start_time, end_time, status, cancel_reason, billed_monthly in rows:
+        kind, label = _next_week_kind_label(status, billed_monthly)
+        out_sessions.append(NextWeekSessionOut(
+            date=session_date, start=start_time, end=end_time,
+            kind=kind, label=label, cancel_reason=cancel_reason if kind == "libur" else None,
+        ))
+    return NextWeekOut(start=start, end=end, sessions=out_sessions)
+
+
 async def get_athlete_home(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> AthleteHomeOut:
     athlete = await family_service._own_athlete(db, user, athlete_id)
     today = club_today()
     gated = athlete.status in _GATED_STATUSES
 
+    report_sessions: list[ReportSessionOut] | None = None
+    materials_scored = 0
+    materials_total: int | None = None
+    next_week: NextWeekOut | None = None
+    if not gated:
+        report_sessions, materials_scored = await _report_sessions(db, athlete)
+        materials_total = await _materials_total(db, athlete)
+        next_week = await _next_week(db, athlete, today)
+
     return AthleteHomeOut(
         today=today, gated=gated, athlete=await _header(db, athlete),
+        subtitle_days=await _subtitle_days(db, athlete),
         kpis=None if gated else await _kpis(db, athlete.id, today),
         hours_week=None if gated else await _hours_week(db, athlete.id, today),
         measurement=await _measurement(db, athlete.id),
         payment=await _payment(db, athlete.id, today),
         health=await _health(db, athlete),
+        report_sessions=report_sessions,
+        materials_scored=materials_scored,
+        materials_total=materials_total,
+        next_week=next_week,
     )

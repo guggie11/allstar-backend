@@ -1,13 +1,15 @@
-"""Beranda atlet/orang tua, Tahap A (kontrak beranda-atlet.md) — /family/athletes/{id}/home."""
+"""Beranda atlet/orang tua, Tahap A+B (kontrak beranda-atlet.md, beranda-tahapB.md) — /family/athletes/{id}/home."""
 import uuid
 from datetime import date, datetime, time, timedelta
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.api.v1.registration.service import club_today
+from app.api.v1.sessions import service as sessions_service
 from app.core.training_seed import seed_training
 from app.models.coach import CoachProfile
+from app.models.curriculum import CurriculumCategory, CurriculumMaterial
 from app.models.family import AthleteMeasurement, AthleteProfile, AthleteRace
 from app.models.finance import (
     FinanceInvoice,
@@ -15,7 +17,7 @@ from app.models.finance import (
     FinancePaymentSubmissionInvoice,
 )
 from app.models.registration import Athlete, RegistrantProfile
-from app.models.session import SessionAttendance, TrainingSession
+from app.models.session import SessionAttendance, SessionScore, TrainingSession
 from app.models.training import ClassLevel, Program, ProgramLevel, ProgramSlot, TrainingTier
 from app.models.user import User
 
@@ -30,6 +32,15 @@ async def _cleanup(test_db):
     coach_users = [u for u, in (await test_db.execute(select(User.id).where(User.email.like("famhomecoach-%@example.com"))))]
     level_ids = [r for r, in (await test_db.execute(select(ClassLevel.id).where(ClassLevel.name.like("FamHomeLvl %"))))]
     program_ids = [r for r, in (await test_db.execute(select(Program.id).where(Program.name.like("FamHomeProg %"))))]
+    material_ids = [
+        r for r, in (await test_db.execute(select(CurriculumMaterial.id).where(CurriculumMaterial.name.like("FamHomeMat %"))))
+    ]
+    sub_ids = [
+        r for r, in (await test_db.execute(select(CurriculumCategory.id).where(CurriculumCategory.name.like("FamHomeSub %"))))
+    ]
+    cat_ids = [
+        r for r, in (await test_db.execute(select(CurriculumCategory.id).where(CurriculumCategory.name.like("FamHomeCat %"))))
+    ]
     athletes = [
         a for a, in (
             await test_db.execute(
@@ -56,6 +67,7 @@ async def _cleanup(test_db):
     await test_db.execute(delete(FinancePaymentSubmission).where(FinancePaymentSubmission.id.in_(submissions)))
     await test_db.execute(delete(FinanceInvoice).where(FinanceInvoice.id.in_(invoices)))
     await test_db.execute(delete(SessionAttendance).where(SessionAttendance.session_id.in_(sessions)))
+    await test_db.execute(delete(SessionScore).where(SessionScore.session_id.in_(sessions)))
     await test_db.execute(delete(TrainingSession).where(TrainingSession.id.in_(sessions)))
     await test_db.execute(delete(ProgramSlot).where(ProgramSlot.id.in_(slots)))
     await test_db.execute(delete(AthleteMeasurement).where(AthleteMeasurement.athlete_id.in_(athletes)))
@@ -68,6 +80,9 @@ async def _cleanup(test_db):
     await test_db.execute(delete(CoachProfile).where(CoachProfile.id.in_(coach_profiles)))
     await test_db.execute(delete(RegistrantProfile).where(RegistrantProfile.user_id.in_(users + coach_users)))
     await test_db.execute(delete(User).where(User.id.in_(users + coach_users)))
+    await test_db.execute(delete(CurriculumMaterial).where(CurriculumMaterial.id.in_(material_ids)))
+    await test_db.execute(delete(CurriculumCategory).where(CurriculumCategory.id.in_(sub_ids)))
+    await test_db.execute(delete(CurriculumCategory).where(CurriculumCategory.id.in_(cat_ids)))
     await test_db.commit()
 
 
@@ -239,6 +254,12 @@ async def test_pending_and_trial_gate_kpis_and_hours(
     assert body["measurement"] is not None
     assert body["payment"] is not None
     assert body["health"] is not None
+    # Tahap B: report_sessions/next_week are training data too — null while
+    # gated, same posture as kpis/hours_week.
+    assert body["report_sessions"] is None
+    assert body["next_week"] is None
+    assert body["materials_scored"] == 0
+    assert body["materials_total"] is None
 
 
 async def test_active_member_is_not_gated(async_client, test_db, create_test_user, auth_headers):
@@ -586,25 +607,46 @@ async def test_health_complete_when_blood_type_and_doctor_filled(
 # ── Perf (review): one /home call must not re-load the athlete ──────────────
 
 async def test_home_query_count_has_a_ceiling(async_client, test_db, create_test_user, auth_headers):
-    """Review fix (BLOCKING #2): `_measurement` used to call
+    """Review fix (BLOCKING #2, Tahap A): `_measurement` used to call
     `family_service.get_measurements`, which re-ran `_own_athlete`
     (family_root_id + db.get(Athlete, ...)) on top of get_athlete_home's
     own, identical call — a logically redundant second ownership check on
-    every /home request. Measured with a FRESH session (not the shared
-    `test_db` fixture used to seed this test, whose identity map would
-    already hold the Athlete and hide most of a duplicate load's cost — not
-    representative of a real per-request session): 58 SELECTs before this
-    fix, 57 after. The saving here is smaller than the raw relationship
-    count might suggest because SQLAlchemy's identity map already absorbs
-    most of a same-object reload within one session — `_header`'s first
-    access of `athlete.level`/`.program`/`.coach_profile` eager-loads that
-    whole chain once, and the second `_own_athlete` call's `db.get()` was
-    already a cache hit for the Athlete row itself; what it couldn't avoid
-    was re-running `family_root_id`'s own lookup and the ownership check's
-    control flow a second time for nothing. The real-world saving here is
-    only 1 query (not a dramatic N+1), so the ceiling is set to the exact
-    measured post-fix count, not a margin — any margin big enough to feel
-    comfortable would also hide the regression this test exists to catch.
+    every /home request.
+
+    Review fix B1 (Tahap B, BLOCKING): Tahap B's new sections raised the
+    cold count from 57 (Tahap A) to 169, and the root cause measured by
+    the reviewer was NOT mainly ensure_week's own club-wide slot scan
+    (that cost is real but roughly constant — see the dedicated
+    `test_next_week_runs_ensure_week_only_when_week_has_no_sessions`
+    below) but `_payment` (+29), `_report_sessions` (+35) and `_next_week`
+    (+17, excluding ensure_week itself) each loading full TrainingSession/
+    FinanceInvoice ORM rows: TrainingSession.program/.class_level
+    (models/session.py) and FinanceInvoice.athlete/.program/.class_level
+    (models/finance.py) are all `lazy="selectin"`, and selectin does NOT
+    consult the identity map — every NEW query returning TrainingSession/
+    FinanceInvoice rows re-fires the whole Program -> ClassLevel ->
+    CoachProfile -> (programs/disciplines/certifications/assisted_levels/
+    user) chain from scratch, even though this same athlete's own chain
+    was already loaded once by `_header`. The fix (in this file only — no
+    model or `family/service.py` change): `_payment` and `_report_sessions`
+    now `select()` only the scalar columns actually read instead of the
+    mapped entity; `_next_week` no longer calls
+    `family_service._athlete_sessions` (same reason — full ORM rows) but a
+    lean column query with the exact same roster rule (`_next_week_sessions`,
+    proven equal to /family/schedule by
+    `test_next_week_sessions_match_family_schedule_for_same_window`).
+
+    Measured TWICE on the SAME fresh session (not the shared `test_db`
+    fixture, whose identity map already holds this athlete and would hide
+    most of a cold load's cost): the FIRST call is cold (nothing in this
+    session's identity map yet, and the "next week" window has no
+    TrainingSession rows yet so `ensure_week` actually runs) — 169 SELECTs
+    before this fix, 99 after. The SECOND call on that same session is
+    warm (the athlete's own chain is already in the identity map, and
+    `ensure_week` is skipped per review fix S1 since the week now has
+    sessions) — 127 before, 54 after. Both ceilings are asserted below,
+    exact (not a margin): a margin big enough to feel comfortable would
+    also hide the regression this test exists to catch.
     """
     from sqlalchemy import event
 
@@ -632,13 +674,403 @@ async def test_home_query_count_has_a_ceiling(async_client, test_db, create_test
     import app.api.v1.family.home_service as home_service_module
 
     # A brand-new session (not the shared `test_db` fixture): its identity
-    # map starts cold, same as a real request's session.
+    # map starts cold, same as a real request's session. Call it TWICE on
+    # the same session: the first call is the cold (first-ever-request)
+    # cost, the second is the warm (repeat-request) cost once this
+    # athlete's chain and the generated week are already in the identity
+    # map / already exist in the DB.
     event.listen(test_engine.sync_engine, "before_cursor_execute", _count)
     try:
         async with TestSessionLocal() as fresh_db:
             fresh_user = await fresh_db.get(User, user.id)
             await home_service_module.get_athlete_home(fresh_db, fresh_user, athlete.id)
+            cold_count = len(statements)
+            statements.clear()
+            await home_service_module.get_athlete_home(fresh_db, fresh_user, athlete.id)
+            warm_count = len(statements)
     finally:
         event.remove(test_engine.sync_engine, "before_cursor_execute", _count)
 
-    assert len(statements) <= 57, f"GET /home ran {len(statements)} SELECTs, expected <= 57"
+    # Tahap B review (B1, BLOCKING): cold 169 -> 99, warm 127 -> 54 after
+    # this fix. Ceilings are exact (not a margin): a margin big enough to
+    # feel comfortable would also hide the very selectin-chain regression
+    # this test exists to catch.
+    assert cold_count <= 99, f"GET /home (cold, first request) ran {cold_count} SELECTs, expected <= 99"
+    assert warm_count <= 54, f"GET /home (warm, repeat request) ran {warm_count} SELECTs, expected <= 54"
+
+
+# ── Tahap B: subtitle_days ────────────────────────────────────────────────────
+
+async def test_subtitle_days_lists_distinct_weekdays_of_the_athletes_program(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    await _slot(test_db, program, level, weekday=0)  # Senin
+    await _slot(test_db, program, level, weekday=3)  # Kamis
+    res = await _get(async_client, headers, athlete.id)
+    assert res.json()["data"]["subtitle_days"] == ["Sen", "Kam"]
+
+
+async def test_subtitle_days_empty_when_no_slots(async_client, test_db, create_test_user, auth_headers):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    res = await _get(async_client, headers, athlete.id)
+    assert res.json()["data"]["subtitle_days"] == []
+
+
+# ── Tahap B: Report sesi ──────────────────────────────────────────────────────
+
+async def _material(test_db, tier, *, is_active=True) -> CurriculumMaterial:
+    cat = CurriculumCategory(id=uuid.uuid4(), parent_id=None, code=f"famhome-{uuid.uuid4().hex[:8]}", name=_name("FamHomeCat"))
+    test_db.add(cat)
+    await test_db.flush()
+    sub = CurriculumCategory(id=uuid.uuid4(), parent_id=cat.id, code=f"famhome-sub-{uuid.uuid4().hex[:8]}", name=_name("FamHomeSub"))
+    test_db.add(sub)
+    await test_db.flush()
+    material = CurriculumMaterial(
+        id=uuid.uuid4(), subcategory_id=sub.id, tier_id=tier.id, name=_name("FamHomeMat"), is_active=is_active,
+    )
+    test_db.add(material)
+    await test_db.commit()
+    await test_db.refresh(material)
+    return material
+
+
+async def _score(test_db, session, athlete, material, score: int) -> SessionScore:
+    row = SessionScore(id=uuid.uuid4(), session_id=session.id, athlete_id=athlete.id, material_id=material.id, score=score)
+    test_db.add(row)
+    await test_db.commit()
+    return row
+
+
+async def test_report_sessions_only_terkirim_and_attended_newest_three(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    coach = await _coach(test_db)
+    from app.models.training import ClassLevelCoach
+    test_db.add(ClassLevelCoach(class_level_id=level.id, coach_profile_id=coach.id, position=1))
+    await test_db.commit()
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, coach=coach, status="active",
+    )
+    slot = await _slot(test_db, program, level)
+    today = club_today()
+
+    # 4 sent+attended sessions: only the newest 3 should show, oldest first.
+    dates = [today - timedelta(days=d) for d in (40, 30, 20, 10)]
+    sessions = []
+    for d in dates:
+        s = await _session(test_db, slot, on=d, status="terkirim")
+        await _attend(test_db, s, athlete, "hadir")
+        sessions.append(s)
+    # Not sent yet — must be excluded even though hadir.
+    unsent = await _session(test_db, slot, on=today - timedelta(days=5), status="berlangsung")
+    await _attend(test_db, unsent, athlete, "hadir")
+    # Sent but izin — must be excluded (not "attended").
+    izin_sess = await _session(test_db, slot, on=today - timedelta(days=3), status="terkirim")
+    await _attend(test_db, izin_sess, athlete, "izin")
+
+    res = await _get(async_client, headers, athlete.id)
+    report = res.json()["data"]["report_sessions"]
+    assert [r["session_id"] for r in report] == [str(sessions[1].id), str(sessions[2].id), str(sessions[3].id)]
+    assert report[-1]["date"] == dates[-1].isoformat()
+    assert report[0]["coach_name"] == "Coach Sandri"
+
+
+async def test_report_session_trend_up_down_new(async_client, test_db, create_test_user, auth_headers):
+    level, program = await _level_program(test_db)
+    tier = (await test_db.execute(select(TrainingTier).where(TrainingTier.id == level.tier_id))).scalars().one()
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot = await _slot(test_db, program, level)
+    today = club_today()
+    mat_a = await _material(test_db, tier)
+    mat_b = await _material(test_db, tier)
+
+    s1 = await _session(test_db, slot, on=today - timedelta(days=20), status="terkirim")
+    await _attend(test_db, s1, athlete, "hadir")
+    await _score(test_db, s1, athlete, mat_a, 3)
+
+    s2 = await _session(test_db, slot, on=today - timedelta(days=10), status="terkirim")
+    await _attend(test_db, s2, athlete, "telat")
+    await _score(test_db, s2, athlete, mat_a, 4)  # up vs s1
+    await _score(test_db, s2, athlete, mat_b, 2)  # new (first score ever)
+
+    s3 = await _session(test_db, slot, on=today, status="terkirim")
+    await _attend(test_db, s3, athlete, "hadir")
+    await _score(test_db, s3, athlete, mat_a, 4)  # same vs s2
+    await _score(test_db, s3, athlete, mat_b, 1)  # down vs s2
+
+    res = await _get(async_client, headers, athlete.id)
+    report = res.json()["data"]["report_sessions"]
+    assert len(report) == 3
+
+    items2 = {i["material_id"]: i for i in report[1]["items"]}
+    assert items2[str(mat_a.id)]["trend"] == "up" and items2[str(mat_a.id)]["delta"] == 1
+    assert items2[str(mat_b.id)]["trend"] == "new" and items2[str(mat_b.id)]["delta"] is None
+
+    items3 = {i["material_id"]: i for i in report[2]["items"]}
+    assert items3[str(mat_a.id)]["trend"] == "same" and items3[str(mat_a.id)]["delta"] == 0
+    assert items3[str(mat_b.id)]["trend"] == "down" and items3[str(mat_b.id)]["delta"] == -1
+
+    data = res.json()["data"]
+    assert data["materials_scored"] == 2  # mat_a, mat_b: distinct materials ever scored
+    assert data["materials_total"] >= 2
+
+
+async def test_report_session_note_blank_normalized_to_null(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot = await _slot(test_db, program, level)
+    today = club_today()
+    blank = await _session(test_db, slot, on=today - timedelta(days=10), status="terkirim")
+    await _attend(test_db, blank, athlete, "hadir")
+    blank.note = "   "
+    filled = await _session(test_db, slot, on=today, status="terkirim")
+    await _attend(test_db, filled, athlete, "hadir")
+    filled.note = "Semangat sekali hari ini"
+    await test_db.commit()
+
+    res = await _get(async_client, headers, athlete.id)
+    report = res.json()["data"]["report_sessions"]
+    by_id = {r["session_id"]: r for r in report}
+    assert by_id[str(blank.id)]["note"] is None
+    assert by_id[str(filled.id)]["note"] == "Semangat sekali hari ini"
+
+
+async def test_report_sessions_empty_when_no_sent_session_yet(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    res = await _get(async_client, headers, athlete.id)
+    data = res.json()["data"]
+    assert data["report_sessions"] == []
+    assert data["materials_scored"] == 0
+
+
+async def test_materials_total_null_without_level(async_client, test_db, create_test_user, auth_headers):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level=None, status="active",
+    )
+    res = await _get(async_client, headers, athlete.id)
+    assert res.json()["data"]["materials_total"] is None
+
+
+async def test_materials_total_excludes_inactive_materials(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    tier = (await test_db.execute(select(TrainingTier).where(TrainingTier.id == level.tier_id))).scalars().one()
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    before = (
+        await test_db.execute(
+            select(func.count()).select_from(CurriculumMaterial)
+            .where(CurriculumMaterial.tier_id == tier.id, CurriculumMaterial.is_active.is_(True))
+        )
+    ).scalar_one()
+    await _material(test_db, tier, is_active=True)
+    await _material(test_db, tier, is_active=False)
+
+    res = await _get(async_client, headers, athlete.id)
+    assert res.json()["data"]["materials_total"] == before + 1
+
+
+# ── Tahap B: Jadwal minggu depan ──────────────────────────────────────────────
+
+async def test_next_week_window_is_the_wib_week_after_this_one(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot = await _slot(test_db, program, level, weekday=0)
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_monday = this_monday + timedelta(days=7)
+    # Review fix S1: /home no longer unconditionally regenerates the week
+    # (ensure_week only runs when the week has zero sessions at all), so
+    # this session is created directly rather than relied on to be
+    # lazily generated by the GET itself — see the dedicated S1 tests
+    # below for ensure_week's own gating behaviour.
+    await _session(test_db, slot, on=next_monday)
+
+    res = await _get(async_client, headers, athlete.id)
+    nw = res.json()["data"]["next_week"]
+    assert nw["start"] == next_monday.isoformat()
+    assert nw["end"] == (next_monday + timedelta(days=6)).isoformat()
+    assert any(s["date"] == next_monday.isoformat() and s["kind"] == "regular" and s["label"] == "Reguler" for s in nw["sessions"])
+
+
+async def test_next_week_libur_session_carries_cancel_reason(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot = await _slot(test_db, program, level, weekday=1)
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_tuesday = this_monday + timedelta(days=8)
+    libur = await _session(test_db, slot, on=next_tuesday, status="diliburkan")
+    libur.cancel_reason = "Natal"
+    await test_db.commit()
+
+    res = await _get(async_client, headers, athlete.id)
+    nw = res.json()["data"]["next_week"]
+    row = next(s for s in nw["sessions"] if s["date"] == next_tuesday.isoformat())
+    assert row["kind"] == "libur" and row["label"] == "Libur" and row["cancel_reason"] == "Natal"
+
+
+async def test_next_week_bersama_kind_for_non_billed_monthly_program(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    await seed_training(test_db)
+    tier = (await test_db.execute(select(TrainingTier).limit(1))).scalars().one()
+    level = ClassLevel(id=uuid.uuid4(), name=_name("FamHomeLvl"), tier_id=tier.id, order_index=0)
+    test_db.add(level)
+    await test_db.flush()
+    program = Program(id=uuid.uuid4(), name=_name("FamHomeProg"), kind="regular", order_index=0, billed_monthly=False)
+    test_db.add(program)
+    await test_db.flush()
+    test_db.add(ProgramLevel(program_id=program.id, class_level_id=level.id))
+    await test_db.commit()
+    await test_db.refresh(level)
+    await test_db.refresh(program)
+
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot = await _slot(test_db, program, level, weekday=0)
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_monday = this_monday + timedelta(days=7)
+    # Review fix S1: see test_next_week_window_is_the_wib_week_after_this_one.
+    await _session(test_db, slot, on=next_monday)
+
+    res = await _get(async_client, headers, athlete.id)
+    nw = res.json()["data"]["next_week"]
+    assert any(s["kind"] == "bersama" and s["label"] == "Bersama" for s in nw["sessions"])
+
+
+# ── Review B1: _next_week's lean query vs /family/schedule's roster rule ─────
+
+async def test_next_week_sessions_match_family_schedule_for_same_window(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    """Review fix B1: `home_service._next_week_sessions` is a lean-column
+    reimplementation of `family_service._athlete_sessions`'s roster rule
+    (own program, own level or the slot's \"semua level\" i.e. NULL) rather
+    than a call into it (which would reload full TrainingSession ORM rows
+    and re-trigger the model's selectin chain) — this proves the two never
+    disagree for the same athlete and the same next-week window.
+    """
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    # One slot pinned to this athlete's own level, one "semua level" slot
+    # (class_level_id NULL) — both should count for this athlete under the
+    # shared roster rule. Sessions are created directly (not via the GET
+    # itself): review fix S1 means ensure_week may no-op here if the week
+    # was already generated by an earlier test (club-wide, idempotent).
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_monday = this_monday + timedelta(days=7)
+    next_thursday = next_monday + timedelta(days=3)
+    slot = await _slot(test_db, program, level, weekday=0)
+    other_slot = ProgramSlot(
+        id=uuid.uuid4(), program_id=program.id, weekday=3, start_time=time(18, 0), end_time=time(19, 0),
+        class_level_id=None,
+    )
+    test_db.add(other_slot)
+    await test_db.commit()
+    await test_db.refresh(other_slot)
+    await _session(test_db, slot, on=next_monday)
+    await _session(test_db, other_slot, on=next_thursday)
+
+    res = await _get(async_client, headers, athlete.id)
+    assert res.status_code == 200, res.text
+    nw = res.json()["data"]["next_week"]
+    home_sessions = sorted((s["date"], s["start"]) for s in nw["sessions"])
+    assert len(home_sessions) == 2  # sanity: both slots actually produced a session
+
+    sched_res = await async_client.get(
+        f"{API}/schedule", params={"from": nw["start"], "to": nw["end"]}, headers=headers,
+    )
+    assert sched_res.status_code == 200, sched_res.text
+    sched_sessions = sorted(
+        (item["date"], item["start"])
+        for item in sched_res.json()["data"]["sessions"]
+        if item["athlete_id"] == str(athlete.id)
+    )
+    assert home_sessions == sched_sessions
+
+
+# ── Review S1: ensure_week only runs when the week has no sessions yet ──────
+
+async def test_next_week_runs_ensure_week_only_when_week_has_no_sessions(
+    async_client, test_db, create_test_user, auth_headers, monkeypatch,
+):
+    """Review fix S1: `sessions_service.ensure_week` INSERTs + commits +
+    takes row locks inside this GET, and scans every ACTIVE program slot
+    club-wide — paying for that on every /home request is wasteful once a
+    week has already been generated. The first call (week genuinely empty)
+    must still generate it; the second call for the SAME week must not
+    invoke ensure_week again at all.
+    """
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    await _slot(test_db, program, level, weekday=0)
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_monday = this_monday + timedelta(days=7)
+    next_sunday = next_monday + timedelta(days=6)
+
+    # Force a genuinely empty week: other tests in this file may already
+    # have made ensure_week generate the club's seeded-program sessions
+    # for this same real-world week (ensure_week is idempotent and
+    # club-wide) — without this, "the week starts empty" would not hold
+    # and this test would not actually exercise the first-call path.
+    await test_db.execute(
+        delete(TrainingSession).where(TrainingSession.date >= next_monday, TrainingSession.date <= next_sunday)
+    )
+    await test_db.commit()
+
+    original = sessions_service.ensure_week
+    calls: list[date] = []
+
+    async def _spy(db, monday):
+        calls.append(monday)
+        return await original(db, monday)
+
+    monkeypatch.setattr(sessions_service, "ensure_week", _spy)
+
+    res1 = await _get(async_client, headers, athlete.id)
+    assert res1.status_code == 200, res1.text
+    assert calls == [next_monday], "first call: week was empty, ensure_week must run"
+    assert any(s["date"] == next_monday.isoformat() for s in res1.json()["data"]["next_week"]["sessions"])
+
+    res2 = await _get(async_client, headers, athlete.id)
+    assert res2.status_code == 200, res2.text
+    assert calls == [next_monday], "second call: week already has sessions, ensure_week must NOT run again"
