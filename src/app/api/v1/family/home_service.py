@@ -35,7 +35,7 @@ from app.models.finance import (
 )
 from app.models.registration import Athlete
 from app.models.session import SessionAttendance, SessionScore, TrainingSession
-from app.models.training import ProgramSlot
+from app.models.training import Program, ProgramSlot
 from app.models.user import User
 from app.schemas.family import ProgramRef
 from app.schemas.family_home import (
@@ -220,12 +220,24 @@ def _invoice_status(invoice: FinanceInvoice | None, today: date) -> str:
 
 
 async def _payment(db: AsyncSession, athlete_id: uuid.UUID, today: date) -> HomePaymentOut:
+    """Review fix B1 (_payment +29): the old `select(FinanceInvoice)` loaded
+    the full ORM row, and FinanceInvoice.athlete/.program/.class_level are
+    all `lazy=\"selectin\"` (models/finance.py) — selectin does not consult
+    the identity map, so even though this athlete's own row is already
+    loaded elsewhere in this request, that whole chain (Athlete's own
+    selectin chain included) re-fires from scratch. Nothing below actually
+    reads those relationships — only scalar columns — so select them
+    directly instead of the mapped entity.
+    """
     month_start, _end = _month_bounds(today)
     invoice = (
         await db.execute(
-            select(FinanceInvoice).where(FinanceInvoice.athlete_id == athlete_id, FinanceInvoice.period_month == month_start)
+            select(
+                FinanceInvoice.id, FinanceInvoice.status, FinanceInvoice.pending_submission_id,
+                FinanceInvoice.amount, FinanceInvoice.due_date,
+            ).where(FinanceInvoice.athlete_id == athlete_id, FinanceInvoice.period_month == month_start)
         )
-    ).scalar_one_or_none()
+    ).first()
     status = _invoice_status(invoice, today)
 
     reject_reason = None
@@ -295,11 +307,17 @@ async def _subtitle_days(db: AsyncSession, athlete: Athlete) -> list[str]:
 
 
 async def _coach_names_by_session(
-    db: AsyncSession, sessions: list[TrainingSession],
+    db: AsyncSession, sessions: list,
 ) -> dict[uuid.UUID, str]:
     """session_id -> comma-joined names of its assigned coaches (contract:
     reuse sessions.service._assigned_coach_ids_bulk, same rule Jadwal
-    latihan's own `coaches` list already uses — don't reimplement it)."""
+    latihan's own `coaches` list already uses — don't reimplement it).
+
+    `sessions` only needs to duck-type TrainingSession's `.id`/
+    `.class_level_id`/`.program_id`/`.plan_session_id` attributes —
+    `_report_sessions` passes lean column Rows here, not full ORM rows
+    (review B1: avoids re-triggering TrainingSession's selectin chain).
+    """
     assigned_map = await sessions_service._assigned_coach_ids_bulk(db, sessions)
     coach_ids = set().union(*assigned_map.values()) if assigned_map else set()
     names_by_id: dict[uuid.UUID, str] = {}
@@ -326,10 +344,22 @@ async def _report_sessions(
     that SAME material — computed over the athlete's FULL scoring history
     (not just the 3 shown), since the previous score may sit in an older,
     un-displayed session. Returns (sessions, materials_scored).
+
+    Review fix B1 (+35 queries here): the old `select(TrainingSession)`
+    loaded full ORM rows, and TrainingSession.program/.class_level/etc are
+    all `lazy=\"selectin\"` (models/session.py) — selectin ignores the
+    identity map, so even 3 rows re-fired the whole Program -> ClassLevel
+    -> CoachProfile -> (...) chain from scratch. Only scalar columns are
+    read below (plus the id/class_level_id/program_id/plan_session_id
+    `_assigned_coach_ids_bulk` needs), so select those columns directly.
     """
-    sent_sessions = (
+    sent_rows = (
         await db.execute(
-            select(TrainingSession)
+            select(
+                TrainingSession.id, TrainingSession.date, TrainingSession.start_time,
+                TrainingSession.note, TrainingSession.class_level_id, TrainingSession.program_id,
+                TrainingSession.plan_session_id,
+            )
             .join(SessionAttendance, SessionAttendance.session_id == TrainingSession.id)
             .where(
                 SessionAttendance.athlete_id == athlete.id,
@@ -339,8 +369,8 @@ async def _report_sessions(
             .order_by(TrainingSession.date.desc(), TrainingSession.start_time.desc())
             .limit(3)
         )
-    ).scalars().all()
-    shown = list(reversed(sent_sessions))  # oldest first, newest last
+    ).all()
+    shown = list(reversed(sent_rows))  # oldest first, newest last
 
     score_rows = (
         await db.execute(
@@ -426,33 +456,88 @@ async def _materials_total(db: AsyncSession, athlete: Athlete) -> int | None:
     ).scalar_one()
 
 
-def _next_week_kind_label(session: TrainingSession) -> tuple[str, str]:
-    if session.status == "diliburkan":
+def _next_week_kind_label(status: str, billed_monthly: bool) -> tuple[str, str]:
+    if status == "diliburkan":
         return "libur", _KIND_LABELS["libur"]
-    kind = "regular" if session.program.billed_monthly else "bersama"
+    kind = "regular" if billed_monthly else "bersama"
     return kind, _KIND_LABELS[kind]
+
+
+async def _week_has_any_session(db: AsyncSession, start: date, end: date) -> bool:
+    """Review fix S1: `sessions_service.ensure_week` INSERTs + commits +
+    takes row locks inside this GET, and scans every ACTIVE program slot
+    club-wide to decide what is missing — worth paying once per week, not
+    on every /home request for every family. A cheap club-wide EXISTS
+    (not scoped to this athlete: a week that already has ANY session was
+    already generated, regardless of who triggered it) decides whether
+    that week needs generating at all; a week that already has sessions
+    is read-only from here.
+    """
+    exists = (
+        await db.execute(
+            select(TrainingSession.id).where(
+                TrainingSession.date >= start, TrainingSession.date <= end,
+            ).limit(1)
+        )
+    ).first()
+    return exists is not None
+
+
+async def _next_week_sessions(
+    db: AsyncSession, athlete: Athlete, start: date, end: date,
+):
+    """Lean column equivalent of `family_service._athlete_sessions` for a
+    SINGLE athlete — same roster rule (own program, own level or the
+    slot's \"semua level\" i.e. class_level_id NULL), same inactive-athlete
+    rule (no sessions unless `status == \"active\"`). Deliberately NOT a
+    call into `_athlete_sessions` itself (review B1: it returns full
+    TrainingSession ORM rows, which re-fires the model's whole
+    `lazy=\"selectin\"` chain on every call since selectin skips the
+    identity map) — `test_next_week_matches_family_schedule_roster_rule`
+    proves this query returns exactly the same sessions /family/schedule
+    does for the same athlete/window.
+    """
+    if athlete.status != "active":
+        return []
+    stmt = (
+        select(
+            TrainingSession.date, TrainingSession.start_time, TrainingSession.end_time,
+            TrainingSession.status, TrainingSession.cancel_reason, Program.billed_monthly,
+        )
+        .join(Program, Program.id == TrainingSession.program_id)
+        .where(
+            TrainingSession.program_id == athlete.program_id,
+            TrainingSession.date >= start, TrainingSession.date <= end,
+        )
+    )
+    stmt = stmt.where(
+        TrainingSession.class_level_id.is_(None)
+        if athlete.level_id is None
+        else or_(TrainingSession.class_level_id.is_(None), TrainingSession.class_level_id == athlete.level_id)
+    )
+    return (await db.execute(stmt.order_by(TrainingSession.date, TrainingSession.start_time))).all()
 
 
 async def _next_week(db: AsyncSession, athlete: Athlete, today: date) -> NextWeekOut:
     """contract §Jadwal minggu depan: the next WIB Mon-Sun (the week AFTER
     the one `today` sits in), athlete's own sessions via the exact same
-    roster rule /family/schedule uses (`family_service._athlete_sessions`)
-    — don't duplicate that rule here.
+    roster rule /family/schedule uses — see `_next_week_sessions`.
     """
     this_monday = today - timedelta(days=today.weekday())
     start = this_monday + timedelta(days=7)
     end = start + timedelta(days=6)
 
-    await sessions_service.ensure_week(db, start)
-    sessions_map = await family_service._athlete_sessions(db, [athlete], start, end)
-    sessions = sessions_map.get(athlete.id, [])
+    if not await _week_has_any_session(db, start, end):
+        await sessions_service.ensure_week(db, start)
+
+    rows = await _next_week_sessions(db, athlete, start, end)
 
     out_sessions = []
-    for session in sessions:
-        kind, label = _next_week_kind_label(session)
+    for session_date, start_time, end_time, status, cancel_reason, billed_monthly in rows:
+        kind, label = _next_week_kind_label(status, billed_monthly)
         out_sessions.append(NextWeekSessionOut(
-            date=session.date, start=session.start_time, end=session.end_time,
-            kind=kind, label=label, cancel_reason=session.cancel_reason if kind == "libur" else None,
+            date=session_date, start=start_time, end=end_time,
+            kind=kind, label=label, cancel_reason=cancel_reason if kind == "libur" else None,
         ))
     return NextWeekOut(start=start, end=end, sessions=out_sessions)
 

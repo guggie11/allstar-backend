@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import delete, func, select
 
 from app.api.v1.registration.service import club_today
+from app.api.v1.sessions import service as sessions_service
 from app.core.training_seed import seed_training
 from app.models.coach import CoachProfile
 from app.models.curriculum import CurriculumCategory, CurriculumMaterial
@@ -606,25 +607,46 @@ async def test_health_complete_when_blood_type_and_doctor_filled(
 # ── Perf (review): one /home call must not re-load the athlete ──────────────
 
 async def test_home_query_count_has_a_ceiling(async_client, test_db, create_test_user, auth_headers):
-    """Review fix (BLOCKING #2): `_measurement` used to call
+    """Review fix (BLOCKING #2, Tahap A): `_measurement` used to call
     `family_service.get_measurements`, which re-ran `_own_athlete`
     (family_root_id + db.get(Athlete, ...)) on top of get_athlete_home's
     own, identical call — a logically redundant second ownership check on
-    every /home request. Measured with a FRESH session (not the shared
-    `test_db` fixture used to seed this test, whose identity map would
-    already hold the Athlete and hide most of a duplicate load's cost — not
-    representative of a real per-request session): 58 SELECTs before this
-    fix, 57 after. The saving here is smaller than the raw relationship
-    count might suggest because SQLAlchemy's identity map already absorbs
-    most of a same-object reload within one session — `_header`'s first
-    access of `athlete.level`/`.program`/`.coach_profile` eager-loads that
-    whole chain once, and the second `_own_athlete` call's `db.get()` was
-    already a cache hit for the Athlete row itself; what it couldn't avoid
-    was re-running `family_root_id`'s own lookup and the ownership check's
-    control flow a second time for nothing. The real-world saving here is
-    only 1 query (not a dramatic N+1), so the ceiling is set to the exact
-    measured post-fix count, not a margin — any margin big enough to feel
-    comfortable would also hide the regression this test exists to catch.
+    every /home request.
+
+    Review fix B1 (Tahap B, BLOCKING): Tahap B's new sections raised the
+    cold count from 57 (Tahap A) to 169, and the root cause measured by
+    the reviewer was NOT mainly ensure_week's own club-wide slot scan
+    (that cost is real but roughly constant — see the dedicated
+    `test_next_week_runs_ensure_week_only_when_week_has_no_sessions`
+    below) but `_payment` (+29), `_report_sessions` (+35) and `_next_week`
+    (+17, excluding ensure_week itself) each loading full TrainingSession/
+    FinanceInvoice ORM rows: TrainingSession.program/.class_level
+    (models/session.py) and FinanceInvoice.athlete/.program/.class_level
+    (models/finance.py) are all `lazy="selectin"`, and selectin does NOT
+    consult the identity map — every NEW query returning TrainingSession/
+    FinanceInvoice rows re-fires the whole Program -> ClassLevel ->
+    CoachProfile -> (programs/disciplines/certifications/assisted_levels/
+    user) chain from scratch, even though this same athlete's own chain
+    was already loaded once by `_header`. The fix (in this file only — no
+    model or `family/service.py` change): `_payment` and `_report_sessions`
+    now `select()` only the scalar columns actually read instead of the
+    mapped entity; `_next_week` no longer calls
+    `family_service._athlete_sessions` (same reason — full ORM rows) but a
+    lean column query with the exact same roster rule (`_next_week_sessions`,
+    proven equal to /family/schedule by
+    `test_next_week_sessions_match_family_schedule_for_same_window`).
+
+    Measured TWICE on the SAME fresh session (not the shared `test_db`
+    fixture, whose identity map already holds this athlete and would hide
+    most of a cold load's cost): the FIRST call is cold (nothing in this
+    session's identity map yet, and the "next week" window has no
+    TrainingSession rows yet so `ensure_week` actually runs) — 169 SELECTs
+    before this fix, 99 after. The SECOND call on that same session is
+    warm (the athlete's own chain is already in the identity map, and
+    `ensure_week` is skipped per review fix S1 since the week now has
+    sessions) — 127 before, 54 after. Both ceilings are asserted below,
+    exact (not a margin): a margin big enough to feel comfortable would
+    also hide the regression this test exists to catch.
     """
     from sqlalchemy import event
 
@@ -652,24 +674,29 @@ async def test_home_query_count_has_a_ceiling(async_client, test_db, create_test
     import app.api.v1.family.home_service as home_service_module
 
     # A brand-new session (not the shared `test_db` fixture): its identity
-    # map starts cold, same as a real request's session.
+    # map starts cold, same as a real request's session. Call it TWICE on
+    # the same session: the first call is the cold (first-ever-request)
+    # cost, the second is the warm (repeat-request) cost once this
+    # athlete's chain and the generated week are already in the identity
+    # map / already exist in the DB.
     event.listen(test_engine.sync_engine, "before_cursor_execute", _count)
     try:
         async with TestSessionLocal() as fresh_db:
             fresh_user = await fresh_db.get(User, user.id)
             await home_service_module.get_athlete_home(fresh_db, fresh_user, athlete.id)
+            cold_count = len(statements)
+            statements.clear()
+            await home_service_module.get_athlete_home(fresh_db, fresh_user, athlete.id)
+            warm_count = len(statements)
     finally:
         event.remove(test_engine.sync_engine, "before_cursor_execute", _count)
 
-    # Tahap B raised this ceiling from 57 to 169: almost entirely
-    # `next_week`'s `sessions_service.ensure_week` call, which (same as
-    # /family/schedule, reused unchanged per contract) scans every ACTIVE
-    # program slot club-wide, not just this athlete's — seed_training's
-    # realistic multi-program/multi-level reference data makes that scan
-    # (plus the plan-session lookup and the missing session's insert) by
-    # far the largest contributor; `subtitle_days`, `report_sessions` and
-    # `materials_total` together add only ~6 queries.
-    assert len(statements) <= 169, f"GET /home ran {len(statements)} SELECTs, expected <= 169"
+    # Tahap B review (B1, BLOCKING): cold 169 -> 99, warm 127 -> 54 after
+    # this fix. Ceilings are exact (not a margin): a margin big enough to
+    # feel comfortable would also hide the very selectin-chain regression
+    # this test exists to catch.
+    assert cold_count <= 99, f"GET /home (cold, first request) ran {cold_count} SELECTs, expected <= 99"
+    assert warm_count <= 54, f"GET /home (warm, repeat request) ran {warm_count} SELECTs, expected <= 54"
 
 
 # ── Tahap B: subtitle_days ────────────────────────────────────────────────────
@@ -874,10 +901,16 @@ async def test_next_week_window_is_the_wib_week_after_this_one(
     _, athlete, headers = await _parent_with_athlete(
         async_client, test_db, create_test_user, auth_headers, program, level, status="active",
     )
-    await _slot(test_db, program, level, weekday=0)
+    slot = await _slot(test_db, program, level, weekday=0)
     today = club_today()
     this_monday = today - timedelta(days=today.weekday())
     next_monday = this_monday + timedelta(days=7)
+    # Review fix S1: /home no longer unconditionally regenerates the week
+    # (ensure_week only runs when the week has zero sessions at all), so
+    # this session is created directly rather than relied on to be
+    # lazily generated by the GET itself — see the dedicated S1 tests
+    # below for ensure_week's own gating behaviour.
+    await _session(test_db, slot, on=next_monday)
 
     res = await _get(async_client, headers, athlete.id)
     nw = res.json()["data"]["next_week"]
@@ -926,8 +959,118 @@ async def test_next_week_bersama_kind_for_non_billed_monthly_program(
     _, athlete, headers = await _parent_with_athlete(
         async_client, test_db, create_test_user, auth_headers, program, level, status="active",
     )
-    await _slot(test_db, program, level, weekday=0)
+    slot = await _slot(test_db, program, level, weekday=0)
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_monday = this_monday + timedelta(days=7)
+    # Review fix S1: see test_next_week_window_is_the_wib_week_after_this_one.
+    await _session(test_db, slot, on=next_monday)
 
     res = await _get(async_client, headers, athlete.id)
     nw = res.json()["data"]["next_week"]
     assert any(s["kind"] == "bersama" and s["label"] == "Bersama" for s in nw["sessions"])
+
+
+# ── Review B1: _next_week's lean query vs /family/schedule's roster rule ─────
+
+async def test_next_week_sessions_match_family_schedule_for_same_window(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    """Review fix B1: `home_service._next_week_sessions` is a lean-column
+    reimplementation of `family_service._athlete_sessions`'s roster rule
+    (own program, own level or the slot's \"semua level\" i.e. NULL) rather
+    than a call into it (which would reload full TrainingSession ORM rows
+    and re-trigger the model's selectin chain) — this proves the two never
+    disagree for the same athlete and the same next-week window.
+    """
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    # One slot pinned to this athlete's own level, one "semua level" slot
+    # (class_level_id NULL) — both should count for this athlete under the
+    # shared roster rule. Sessions are created directly (not via the GET
+    # itself): review fix S1 means ensure_week may no-op here if the week
+    # was already generated by an earlier test (club-wide, idempotent).
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_monday = this_monday + timedelta(days=7)
+    next_thursday = next_monday + timedelta(days=3)
+    slot = await _slot(test_db, program, level, weekday=0)
+    other_slot = ProgramSlot(
+        id=uuid.uuid4(), program_id=program.id, weekday=3, start_time=time(18, 0), end_time=time(19, 0),
+        class_level_id=None,
+    )
+    test_db.add(other_slot)
+    await test_db.commit()
+    await test_db.refresh(other_slot)
+    await _session(test_db, slot, on=next_monday)
+    await _session(test_db, other_slot, on=next_thursday)
+
+    res = await _get(async_client, headers, athlete.id)
+    assert res.status_code == 200, res.text
+    nw = res.json()["data"]["next_week"]
+    home_sessions = sorted((s["date"], s["start"]) for s in nw["sessions"])
+    assert len(home_sessions) == 2  # sanity: both slots actually produced a session
+
+    sched_res = await async_client.get(
+        f"{API}/schedule", params={"from": nw["start"], "to": nw["end"]}, headers=headers,
+    )
+    assert sched_res.status_code == 200, sched_res.text
+    sched_sessions = sorted(
+        (item["date"], item["start"])
+        for item in sched_res.json()["data"]["sessions"]
+        if item["athlete_id"] == str(athlete.id)
+    )
+    assert home_sessions == sched_sessions
+
+
+# ── Review S1: ensure_week only runs when the week has no sessions yet ──────
+
+async def test_next_week_runs_ensure_week_only_when_week_has_no_sessions(
+    async_client, test_db, create_test_user, auth_headers, monkeypatch,
+):
+    """Review fix S1: `sessions_service.ensure_week` INSERTs + commits +
+    takes row locks inside this GET, and scans every ACTIVE program slot
+    club-wide — paying for that on every /home request is wasteful once a
+    week has already been generated. The first call (week genuinely empty)
+    must still generate it; the second call for the SAME week must not
+    invoke ensure_week again at all.
+    """
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    await _slot(test_db, program, level, weekday=0)
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_monday = this_monday + timedelta(days=7)
+    next_sunday = next_monday + timedelta(days=6)
+
+    # Force a genuinely empty week: other tests in this file may already
+    # have made ensure_week generate the club's seeded-program sessions
+    # for this same real-world week (ensure_week is idempotent and
+    # club-wide) — without this, "the week starts empty" would not hold
+    # and this test would not actually exercise the first-call path.
+    await test_db.execute(
+        delete(TrainingSession).where(TrainingSession.date >= next_monday, TrainingSession.date <= next_sunday)
+    )
+    await test_db.commit()
+
+    original = sessions_service.ensure_week
+    calls: list[date] = []
+
+    async def _spy(db, monday):
+        calls.append(monday)
+        return await original(db, monday)
+
+    monkeypatch.setattr(sessions_service, "ensure_week", _spy)
+
+    res1 = await _get(async_client, headers, athlete.id)
+    assert res1.status_code == 200, res1.text
+    assert calls == [next_monday], "first call: week was empty, ensure_week must run"
+    assert any(s["date"] == next_monday.isoformat() for s in res1.json()["data"]["next_week"]["sessions"])
+
+    res2 = await _get(async_client, headers, athlete.id)
+    assert res2.status_code == 200, res2.text
+    assert calls == [next_monday], "second call: week already has sessions, ensure_week must NOT run again"
