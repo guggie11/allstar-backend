@@ -432,8 +432,16 @@ async def _ensure_opened(db: AsyncSession, session: TrainingSession, assigned: s
         return
     if session.roster_opened_at is None:
         roster = await _roster(db, session)
+        # A family RSVP / izin (Jadwal latihan) may already have created a
+        # row for some athletes before the coach opened the roster — insert
+        # only the missing ones (unique session_id+athlete_id).
+        pre_existing = set(
+            (await db.execute(select(SessionAttendance.athlete_id).where(SessionAttendance.session_id == session.id)))
+            .scalars()
+        )
         for a in roster:
-            db.add(SessionAttendance(id=uuid.uuid4(), session_id=session.id, athlete_id=a.id, status="belum"))
+            if a.id not in pre_existing:
+                db.add(SessionAttendance(id=uuid.uuid4(), session_id=session.id, athlete_id=a.id, status="belum"))
         for cid in assigned:
             db.add(TrainingSessionCoach(session_id=session.id, coach_profile_id=cid))
         session.roster_opened_at = _now()

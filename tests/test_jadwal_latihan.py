@@ -412,6 +412,32 @@ async def test_coach_session_detail_shows_family_rsvp_and_izin(async_client, tes
 
 # ── Riwayat kehadiran ────────────────────────────────────────────────────────
 
+async def test_coach_opening_the_roster_after_a_family_rsvp_and_izin_does_not_crash(async_client, test_db, world):
+    """Review finding: the family may create attendance rows (RSVP / izin)
+    before the coach opens the roster; opening must not insert a duplicate
+    (uq_session_attendance_session_athlete) and must keep the family data."""
+    from app.api.v1.sessions.service import _ensure_opened
+
+    w = world
+    res = await async_client.post(_url(w["athlete"].id, w["session"].id, "confirm"), headers=w["parent_headers"])
+    assert res.status_code == 200, res.text
+
+    session = await test_db.get(TrainingSession, w["session"].id)
+    await test_db.refresh(session)
+    assert session.roster_opened_at is None
+    await _ensure_opened(test_db, session, set())
+    await test_db.commit()
+
+    rows = (
+        await test_db.execute(select(SessionAttendance).where(SessionAttendance.session_id == session.id))
+    ).scalars().all()
+    mine = [r for r in rows if r.athlete_id == w["athlete"].id]
+    assert len(mine) == 1
+    assert mine[0].rsvp_confirmed is True
+    assert mine[0].status == "belum"
+    assert session.roster_opened_at is not None
+
+
 async def test_attendance_excludes_izin_and_counts_hadir_telat_alpa(async_client, test_db, world):
     w = world
     today = club_today()
