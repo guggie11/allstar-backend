@@ -61,6 +61,12 @@ class SessionAthleteOut(BaseModel):
     checked_in_at: UTCDateTime | None
     checked_in_by_name: str | None
     izin_reason: str | None
+    #: Jadwal latihan (kontrak jadwal-latihan.md): the family's planned-
+    #: attendance RSVP ("Konfirmasi hadir") — information only, never a
+    #: substitute for the coach's own attendance.
+    rsvp: bool
+    #: True only while `status == 'izin'` was set by the family, not a coach.
+    izin_by_family: bool
     scores: list[SessionScoreOut]
     scores_complete: bool
 

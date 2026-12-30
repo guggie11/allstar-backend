@@ -10,21 +10,25 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.registration.service import (
     age_on,
+    club_now,
     club_today,
     family_root_id,
     get_profile,
     registrant_role,
 )
+from app.api.v1.sessions import service as sessions_service
 from app.core import storage
 from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.core.security import hash_password, sha256_hex, verify_password
+from app.models.coach import CoachProfile
+from app.models.curriculum import CurriculumMaterial
 from app.models.family import (
     MAX_CONTACTS_PER_ATHLETE,
     MAX_RACE_TIME_MS,
@@ -41,8 +45,10 @@ from app.models.family import (
     FamilyInvitation,
 )
 from app.models.notification import Notification
+from app.models.plan import PlanItem
 from app.models.rbac import Role, UserRole
 from app.models.registration import Athlete, RegistrantProfile, RegistrationConsent
+from app.models.session import SessionAttendance, TrainingSession
 from app.models.user import User
 from app.schemas.family import (
     SECTION_SCHEMAS,
@@ -86,6 +92,15 @@ from app.schemas.family import (
     RaceStatsOut,
     RaceUpdateIn,
     SchoolOut,
+)
+from app.schemas.schedule import (
+    AttendanceMonthOut,
+    AttendanceOut,
+    AttendanceRecentOut,
+    NextSessionOut,
+    ScheduleAthleteOut,
+    ScheduleItemOut,
+    ScheduleOut,
 )
 
 #: Document slots, in the order the contract's GET /family/athletes/{id} wants
@@ -2181,3 +2196,443 @@ async def delete_measurement(db: AsyncSession, user: User, athlete_id: uuid.UUID
     _, m = await _own_measurement(db, user, athlete_id, measurement_id)
     await db.delete(m)
     await db.commit()
+
+
+# ── Jadwal latihan (3.2), orang tua/atlet (kontrak jadwal-latihan.md) ───────
+#
+# Family RSVP ("Konfirmasi hadir") and family izin write straight into the
+# SAME `session_attendance` row the coach sees (models/session.py:
+# `rsvp_confirmed`, `izin_by_family`) — reusing the sessions module's roster
+# rule (program/level match, contract decision), roster/assignment helpers
+# and attendance% pattern instead of re-deriving any of them here.
+
+#: Izin may be submitted/cancelled any time until the session START (WIB);
+#: "Sesi pengganti" and "Booking sesi tambahan" are explicitly NOT built
+#: (owner decisions 2-3, kontrak jadwal-latihan.md) — no section, no button.
+MAX_SCHEDULE_DAYS = 42
+#: contract: "reason: sakit|sekolah|keluarga|lainnya (read the design's reason list)".
+IZIN_REASON_LABELS = {
+    "sakit": "Sakit",
+    "sekolah": "Sekolah / ujian",
+    "keluarga": "Acara keluarga",
+    "lainnya": "Lainnya",
+}
+
+
+def _now_naive() -> datetime:
+    """Naive-UTC now, matching every `DateTime(timezone=False)` column this
+    writes into (same shape as sessions/service.py's own `_now()`)."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _session_start_local(session: TrainingSession):
+    return datetime.combine(session.date, session.start_time, tzinfo=sessions_service.CLUB_TZ)
+
+
+def _can_act(session: TrainingSession, now_local) -> bool:
+    """Before the session's START (WIB) and not diliburkan (owner decision 1)."""
+    if session.status == "diliburkan":
+        return False
+    return now_local < _session_start_local(session)
+
+
+def _started_error() -> AppException:
+    return AppException("SESSION_STARTED", "Sesi sudah dimulai; hubungi coach.", 409)
+
+
+def _schedule_not_found() -> AppException:
+    return AppException("NOT_FOUND", "Sesi tidak ditemukan", 404)
+
+
+async def _schedule_session_for_athlete(db: AsyncSession, athlete: Athlete, session_id: uuid.UUID) -> TrainingSession:
+    """The session must be in THIS athlete's roster (same rule as
+    sessions.service._roster, read with the athlete's CURRENT program/level)
+    — an athlete who is not active (pending/trial/cuti/nonaktif), or a
+    session for a different program/level, is 404, never 403 (no IDOR across
+    families/athletes/sessions, same posture as `_own_athlete`).
+    """
+    session = await db.get(TrainingSession, session_id)
+    if session is None or athlete.status != "active" or session.program_id != athlete.program_id:
+        raise _schedule_not_found()
+    if session.class_level_id is not None and session.class_level_id != athlete.level_id:
+        raise _schedule_not_found()
+    return session
+
+
+async def _get_or_create_attendance(db: AsyncSession, session_id: uuid.UUID, athlete_id: uuid.UUID) -> SessionAttendance:
+    """Family actions can land well before the session's check-in window
+    opens (sessions.service only snapshots session_attendance once the
+    session is opened) — this is the one place a row is created early,
+    purely for the family's own RSVP/izin, without touching
+    `session.roster_opened_at` or the session's status.
+    """
+    row = (
+        await db.execute(
+            select(SessionAttendance).where(
+                SessionAttendance.session_id == session_id, SessionAttendance.athlete_id == athlete_id
+            )
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        return row
+    row = SessionAttendance(id=uuid.uuid4(), session_id=session_id, athlete_id=athlete_id, status="belum")
+    db.add(row)
+    try:
+        async with db.begin_nested():
+            await db.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc):
+            raise
+        row = (
+            await db.execute(
+                select(SessionAttendance).where(
+                    SessionAttendance.session_id == session_id, SessionAttendance.athlete_id == athlete_id
+                )
+            )
+        ).scalar_one()
+    return row
+
+
+async def _materials_title_map(db: AsyncSession, plan_session_ids: set[uuid.UUID]) -> dict[uuid.UUID, str]:
+    """plan_session_id -> its material names joined (design \"Materi:\" line).
+
+    There is no separate title/fokus text field on a plan session (models/
+    plan.py) to key off instead — the material names it lists are the
+    closest equivalent and are reused here, same as the coach-side session
+    detail already does for its own materials list.
+    """
+    if not plan_session_ids:
+        return {}
+    items = (
+        await db.execute(
+            select(PlanItem).where(PlanItem.session_id.in_(plan_session_ids)).order_by(PlanItem.position)
+        )
+    ).scalars().all()
+    material_ids = {i.material_id for i in items}
+    names = (
+        dict(
+            (
+                await db.execute(
+                    select(CurriculumMaterial.id, CurriculumMaterial.name).where(CurriculumMaterial.id.in_(material_ids))
+                )
+            ).all()
+        )
+        if material_ids
+        else {}
+    )
+    by_plan: dict[uuid.UUID, list[str]] = {}
+    for i in items:
+        by_plan.setdefault(i.session_id, []).append(names.get(i.material_id, "?"))
+    return {pid: ", ".join(ns) for pid, ns in by_plan.items()}
+
+
+def _my_status(att: SessionAttendance | None) -> str:
+    """Attendance wins over RSVP once the coach has recorded it (owner
+    decision 4): hadir/telat/alpa/izin always show as-is; only \"belum\" (or
+    no row at all yet) falls back to the family's own RSVP flag."""
+    if att is None:
+        return "none"
+    if att.status in ("hadir", "telat", "alpa", "izin"):
+        return att.status
+    return "konfirmasi" if att.rsvp_confirmed else "none"
+
+
+def _schedule_item_out(
+    session: TrainingSession, athlete_id: uuid.UUID, att: SessionAttendance | None,
+    coach_names: list[str], materials_title: str | None, now_local,
+) -> ScheduleItemOut:
+    return ScheduleItemOut(
+        session_id=session.id, athlete_id=athlete_id, date=session.date, start=session.start_time,
+        end=session.end_time, program=session.program.name if session.program else "",
+        level=session.class_level.name if session.class_level else None,
+        venue=session.venue.name if session.venue else None, coaches=coach_names, status=session.status,
+        materials_title=materials_title, my_status=_my_status(att),
+        izin_reason=att.izin_reason if att is not None else None, can_act=_can_act(session, now_local),
+    )
+
+
+async def _schedule_item_for(db: AsyncSession, session: TrainingSession, athlete: Athlete) -> ScheduleItemOut:
+    """Single-item version of the schedule row builder, used by the write
+    endpoints (confirm/izin) to hand back the fresh state after a commit —
+    `get_schedule` below uses the batched form of each of these lookups
+    instead, since it builds up to 42 days x every child's sessions at once.
+    """
+    assigned = await sessions_service._assigned_coach_ids(db, session)
+    coach_names: list[str] = []
+    if assigned:
+        rows = (
+            await db.execute(
+                select(CoachProfile.id, User.name).join(User, User.id == CoachProfile.user_id)
+                .where(CoachProfile.id.in_(assigned))
+            )
+        ).all()
+        coach_names = sorted(name for _cid, name in rows)
+    materials_title = None
+    if session.plan_session_id is not None:
+        materials_title = (await _materials_title_map(db, {session.plan_session_id})).get(session.plan_session_id)
+    att = (
+        await db.execute(
+            select(SessionAttendance).where(
+                SessionAttendance.session_id == session.id, SessionAttendance.athlete_id == athlete.id
+            )
+        )
+    ).scalar_one_or_none()
+    return _schedule_item_out(session, athlete.id, att, coach_names, materials_title, club_now())
+
+
+async def _athlete_sessions(
+    db: AsyncSession, athletes: list[Athlete], d_from: date, d_to: date,
+) -> dict[uuid.UUID, list[TrainingSession]]:
+    """Sessions whose roster would include each athlete (same rule as
+    sessions.service._roster, evaluated with the athlete's CURRENT
+    program/level), within [d_from, d_to] — inactive athletes (pending/
+    trial/cuti/nonaktif) get none, one query per distinct (program, level)
+    pair actually present in this family, not per athlete or per session.
+    """
+    out: dict[uuid.UUID, list[TrainingSession]] = {a.id: [] for a in athletes}
+    active = [a for a in athletes if a.status == "active"]
+    if not active:
+        return out
+    pairs = {(a.program_id, a.level_id) for a in active}
+    sessions_by_pair: dict[tuple[uuid.UUID, uuid.UUID | None], list[TrainingSession]] = {}
+    for program_id, level_id in pairs:
+        stmt = select(TrainingSession).where(
+            TrainingSession.program_id == program_id, TrainingSession.date >= d_from, TrainingSession.date <= d_to,
+        )
+        stmt = stmt.where(
+            TrainingSession.class_level_id.is_(None)
+            if level_id is None
+            else or_(TrainingSession.class_level_id.is_(None), TrainingSession.class_level_id == level_id)
+        )
+        rows = (await db.execute(stmt.order_by(TrainingSession.date, TrainingSession.start_time))).scalars().all()
+        sessions_by_pair[(program_id, level_id)] = rows
+    for a in active:
+        out[a.id] = sessions_by_pair.get((a.program_id, a.level_id), [])
+    return out
+
+
+async def get_schedule(db: AsyncSession, user: User, d_from: date, d_to: date) -> ScheduleOut:
+    if d_to < d_from:
+        raise AppException("VALIDATION_ERROR", "`to` harus sama atau sesudah `from`.", 422)
+    if (d_to - d_from).days > MAX_SCHEDULE_DAYS:
+        raise AppException("VALIDATION_ERROR", f"Rentang maksimal {MAX_SCHEDULE_DAYS} hari.", 422)
+
+    root = await family_root_id(db, user.id)
+    athletes = await _family_athletes_ordered(db, root)
+
+    monday = sessions_service.monday_of(d_from)
+    while monday <= d_to:
+        await sessions_service.ensure_week(db, monday)
+        monday += timedelta(days=7)
+
+    sessions_map = await _athlete_sessions(db, athletes, d_from, d_to)
+    uniq_sessions = list({s.id: s for sessions in sessions_map.values() for s in sessions}.values())
+
+    assigned_map = await sessions_service._assigned_coach_ids_bulk(db, uniq_sessions)
+    coach_ids = set().union(*assigned_map.values()) if assigned_map else set()
+    coach_names_by_id: dict[uuid.UUID, str] = {}
+    if coach_ids:
+        rows = (
+            await db.execute(
+                select(CoachProfile.id, User.name).join(User, User.id == CoachProfile.user_id)
+                .where(CoachProfile.id.in_(coach_ids))
+            )
+        ).all()
+        coach_names_by_id = dict(rows)
+
+    session_ids = {s.id for s in uniq_sessions}
+    athlete_ids = [a.id for a in athletes]
+    att_rows = (
+        await db.execute(
+            select(SessionAttendance).where(
+                SessionAttendance.session_id.in_(session_ids), SessionAttendance.athlete_id.in_(athlete_ids),
+            )
+        )
+    ).scalars().all() if session_ids else []
+    att_by_pair = {(r.session_id, r.athlete_id): r for r in att_rows}
+
+    plan_session_ids = {s.plan_session_id for s in uniq_sessions if s.plan_session_id is not None}
+    materials_title_by_plan = await _materials_title_map(db, plan_session_ids)
+
+    now_local = club_now()
+
+    athletes_out = [
+        ScheduleAthleteOut(
+            athlete_id=a.id, name=a.name, initials=initials(a.name),
+            program=a.program.name if a.program else "", level=a.level.name if a.level else None,
+        )
+        for a in athletes
+    ]
+
+    sessions_out: list[ScheduleItemOut] = []
+    items_by_athlete: dict[uuid.UUID, list[ScheduleItemOut]] = {}
+    for a in athletes:
+        for s in sessions_map.get(a.id, []):
+            coach_names = sorted(coach_names_by_id.get(cid, "?") for cid in assigned_map.get(s.id, set()))
+            materials_title = materials_title_by_plan.get(s.plan_session_id) if s.plan_session_id else None
+            item = _schedule_item_out(
+                s, a.id, att_by_pair.get((s.id, a.id)), coach_names, materials_title, now_local,
+            )
+            sessions_out.append(item)
+            items_by_athlete.setdefault(a.id, []).append(item)
+
+    next_out: list[NextSessionOut] = []
+    for a in athletes:
+        upcoming = sorted(
+            (
+                it for it in items_by_athlete.get(a.id, [])
+                if it.status != "diliburkan"
+                and datetime.combine(it.date, it.start, tzinfo=sessions_service.CLUB_TZ) >= now_local
+            ),
+            key=lambda it: (it.date, it.start),
+        )
+        next_out.append(NextSessionOut(athlete_id=a.id, session_id=upcoming[0].session_id if upcoming else None))
+
+    return ScheduleOut(athletes=athletes_out, sessions=sessions_out, next_session=next_out)
+
+
+async def _notify_coaches_izin(db: AsyncSession, session: TrainingSession, athlete: Athlete, *, cancelled: bool) -> None:
+    assigned = await sessions_service._assigned_coach_ids(db, session)
+    if not assigned:
+        return
+    user_ids = (await db.execute(select(CoachProfile.user_id).where(CoachProfile.id.in_(assigned)))).scalars().all()
+    level_name = session.class_level.name if session.class_level else "Semua level"
+    when = f"{session.date:%d-%m-%Y} {session.start_time:%H:%M}"
+    label = "Izin dibatalkan" if cancelled else "Izin"
+    message = f"{label}: {athlete.name} · {level_name} ({when})"
+    for uid in user_ids:
+        db.add(Notification(
+            id=uuid.uuid4(), user_id=uid, title=label, message=message[:500], type="info",
+            link=f"/sesi-latihan?sesi={session.id}",
+        ))
+
+
+async def confirm_attendance(db: AsyncSession, user: User, athlete_id: uuid.UUID, session_id: uuid.UUID) -> ScheduleItemOut:
+    athlete = await _own_athlete(db, user, athlete_id)
+    session = await _schedule_session_for_athlete(db, athlete, session_id)
+    if not _can_act(session, club_now()):
+        raise _started_error()
+    att = await _get_or_create_attendance(db, session.id, athlete.id)
+    att.rsvp_confirmed = True
+    await db.commit()
+    return await _schedule_item_for(db, session, athlete)
+
+
+async def cancel_confirm(db: AsyncSession, user: User, athlete_id: uuid.UUID, session_id: uuid.UUID) -> ScheduleItemOut:
+    athlete = await _own_athlete(db, user, athlete_id)
+    session = await _schedule_session_for_athlete(db, athlete, session_id)
+    if not _can_act(session, club_now()):
+        raise _started_error()
+    att = await _get_or_create_attendance(db, session.id, athlete.id)
+    att.rsvp_confirmed = False
+    await db.commit()
+    return await _schedule_item_for(db, session, athlete)
+
+
+async def submit_izin(
+    db: AsyncSession, user: User, athlete_id: uuid.UUID, session_id: uuid.UUID, reason: str, note: str | None,
+) -> ScheduleItemOut:
+    athlete = await _own_athlete(db, user, athlete_id)
+    session = await _schedule_session_for_athlete(db, athlete, session_id)
+    if not _can_act(session, club_now()):
+        raise _started_error()
+    att = await _get_or_create_attendance(db, session.id, athlete.id)
+    if att.status in ("hadir", "telat", "alpa") or (att.status == "izin" and not att.izin_by_family):
+        # Coach-recorded statuses (hadir/telat/alpa, or a coach's own izin)
+        # can never be overwritten by the family (contract).
+        raise AppException("ATTENDANCE_RECORDED", "Status kehadiran sudah dicatat coach.", 409)
+    label = IZIN_REASON_LABELS[reason]
+    note_clean = note.strip() if note else ""
+    att.status = "izin"
+    att.izin_reason = (f"{label}: {note_clean}" if note_clean else label)[:300]
+    att.izin_by_family = True
+    att.rsvp_confirmed = False
+    att.checked_in_at = _now_naive()
+    att.checked_in_by = user.id
+    await _notify_coaches_izin(db, session, athlete, cancelled=False)
+    await db.commit()
+    return await _schedule_item_for(db, session, athlete)
+
+
+async def cancel_izin(db: AsyncSession, user: User, athlete_id: uuid.UUID, session_id: uuid.UUID) -> ScheduleItemOut:
+    athlete = await _own_athlete(db, user, athlete_id)
+    session = await _schedule_session_for_athlete(db, athlete, session_id)
+    if not _can_act(session, club_now()):
+        raise _started_error()
+    att = await _get_or_create_attendance(db, session.id, athlete.id)
+    if att.status != "izin" or not att.izin_by_family:
+        raise AppException("CANNOT_CANCEL", "Izin ini tidak bisa dibatalkan.", 409)
+    att.status = "belum"
+    att.izin_reason = None
+    att.izin_by_family = False
+    att.checked_in_at = None
+    att.checked_in_by = None
+    await _notify_coaches_izin(db, session, athlete, cancelled=True)
+    await db.commit()
+    return await _schedule_item_for(db, session, athlete)
+
+
+def _month_start(d: date) -> date:
+    return d.replace(day=1)
+
+
+async def get_attendance(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> AttendanceOut:
+    """Last 3 calendar months (WIB), kontrak jadwal-latihan.md: hadir
+    (hadir+telat), izin, alpa; total/pct exclude izin AND future/open
+    sessions (only TrainingSession.status == \"terkirim\" counts — this also
+    excludes diliburkan for free, since a session is never both terkirim and
+    diliburkan, same filter as members/service.py::attendance_pct_map).
+    """
+    athlete = await _own_athlete(db, user, athlete_id)
+    today = club_today()
+    window_start = _month_start(today)
+    for _ in range(2):  # first day of the month, 2 calendar months back
+        window_start = _month_start(window_start - timedelta(days=1))
+
+    rows = (
+        await db.execute(
+            select(SessionAttendance, TrainingSession)
+            .join(TrainingSession, TrainingSession.id == SessionAttendance.session_id)
+            .where(
+                SessionAttendance.athlete_id == athlete.id, TrainingSession.status == "terkirim",
+                TrainingSession.date >= window_start, TrainingSession.date <= today,
+                SessionAttendance.status.in_(("hadir", "telat", "izin", "alpa")),
+            )
+            .order_by(TrainingSession.date.desc(), TrainingSession.start_time.desc())
+        )
+    ).all()
+
+    hadir = izin = alpa = 0
+    per_month: dict[date, dict[str, int]] = {}
+    recent: list[AttendanceRecentOut] = []
+    for att, session in rows:
+        bucket = per_month.setdefault(_month_start(session.date), {"hadir": 0, "izin": 0, "alpa": 0})
+        if att.status in ("hadir", "telat"):
+            hadir += 1
+            bucket["hadir"] += 1
+        elif att.status == "izin":
+            izin += 1
+            bucket["izin"] += 1
+        elif att.status == "alpa":
+            alpa += 1
+            bucket["alpa"] += 1
+        if len(recent) < 20:
+            recent.append(AttendanceRecentOut(
+                session_id=session.id, date=session.date, status=att.status, izin_reason=att.izin_reason,
+            ))
+
+    total = hadir + alpa
+    pct = round(hadir / total * 100) if total else None
+    per_month_out = []
+    for month_key in sorted(per_month, reverse=True):
+        b = per_month[month_key]
+        m_total = b["hadir"] + b["alpa"]
+        per_month_out.append(AttendanceMonthOut(
+            month=month_key, hadir=b["hadir"], izin=b["izin"], alpa=b["alpa"], total=m_total,
+            pct=round(b["hadir"] / m_total * 100) if m_total else None,
+        ))
+
+    return AttendanceOut(
+        hadir=hadir, izin=izin, alpa=alpa, total=total, pct=pct,
+        meets_level_req=pct is not None and pct >= 80, per_month=per_month_out, recent=recent,
+    )

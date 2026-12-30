@@ -156,6 +156,14 @@ class SessionAttendance(Base):
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
     )
     izin_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Jadwal latihan (family side): planned-attendance RSVP. Information for
+    #: the coach only — never marks attendance itself.
+    rsvp_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    #: True only while the current `status == 'izin'` was set by a family
+    #: member (not a coach) — the one flag that decides whether the family
+    #: may cancel it again, and whether a coach's own izin may be overwritten
+    #: (never) by a later family request.
+    izin_by_family: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
 
     session = relationship("TrainingSession", back_populates="attendances")
     athlete = relationship("Athlete", lazy="selectin")
