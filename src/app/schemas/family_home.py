@@ -13,7 +13,8 @@ conflicts with the parallel Jadwal latihan branch, which is not touching
 this file.
 """
 import uuid
-from datetime import date
+from datetime import date, time
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -135,12 +136,73 @@ class HomeHealthOut(BaseModel):
     complete: bool
 
 
+class ReportSessionItemOut(BaseModel):
+    """contract §Report sesi: one scored material row, newest score last-known.
+
+    `trend` compares this score to the athlete's own previous score of the
+    SAME material (any earlier session, not necessarily one of the 3 shown)
+    — "new" (FE: \"BARU\") when there is no earlier score at all; `delta` is
+    null exactly when `trend == \"new\"` (there is nothing to subtract from).
+    """
+
+    material_id: uuid.UUID
+    name: str
+    score: int
+    trend: Literal["up", "down", "same", "new"]
+    delta: int | None
+
+
+class ReportSessionOut(BaseModel):
+    """contract §Report sesi: one of up to 3 newest SENT (terkirim) sessions
+    the athlete was hadir/telat at. `note` is TrainingSession.note, already
+    normalised to null when blank (the card hides the \"Catatan coach\" block
+    in that case); `coach_name` joins every assigned coach's name (same rule
+    as Jadwal latihan's `coaches`), comma-separated.
+    """
+
+    session_id: uuid.UUID
+    date: date
+    coach_name: str
+    note: str | None
+    items: list[ReportSessionItemOut]
+
+
+class NextWeekSessionOut(BaseModel):
+    """contract §Jadwal minggu depan: one session block of the next WIB
+    Mon-Sun. `kind` is "libur" for a diliburkan session (cancel_reason then
+    set), else "bersama" when the session's own program is NOT billed
+    monthly (Program.billed_monthly == False — contract: "latihan bersama
+    (program not billed_monthly)"), else "regular". `label` is the plain
+    Indonesian kind name ("Reguler"/"Bersama"/"Libur"); the frontend builds
+    the full block text (e.g. \"Reguler 16-18\") by combining this with
+    `start`/`end`, so the same hour is never formatted twice.
+    """
+
+    date: date
+    start: time
+    end: time
+    kind: Literal["regular", "bersama", "libur"]
+    label: str
+    cancel_reason: str | None
+
+
+class NextWeekOut(BaseModel):
+    start: date  # Monday of next WIB week
+    end: date  # that Sunday
+    sessions: list[NextWeekSessionOut]
+
+
 class AthleteHomeOut(BaseModel):
     today: date
     gated: bool  # True while pending/trial: training sections are null
     athlete: AthleteHomeHeaderOut
+    subtitle_days: list[str]  # weekday short names of the athlete's regular program slots
     kpis: HomeKpisOut | None
     hours_week: HomeHoursWeekOut | None
     measurement: HomeMeasurementOut
     payment: HomePaymentOut
     health: HomeHealthOut
+    report_sessions: list[ReportSessionOut] | None  # null while gated
+    materials_scored: int
+    materials_total: int | None  # null when the athlete has no level yet
+    next_week: NextWeekOut | None  # null while gated
