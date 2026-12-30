@@ -8,7 +8,7 @@ import uuid
 from datetime import date
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
 from slowapi.util import get_remote_address
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import StreamingResponse
@@ -57,6 +57,7 @@ from app.schemas.family import (
     RaceUpdateIn,
 )
 from app.schemas.finance import DispensationRequestIn, ParentPaymentsPageOut, SubmitPaymentOut
+from app.schemas.schedule import AttendanceOut, IzinIn, ScheduleItemOut, ScheduleOut
 
 router = APIRouter(prefix="/family", tags=["family"])
 
@@ -625,3 +626,65 @@ async def dispensation_request(
     await payments_service.request_dispensation(db, user, body.athlete_id, body.note)
     await _audit(db, request, user, "dispensation_request", body.athlete_id or user.id, {"has_note": bool(body.note)})
     return SuccessResponse(data=None, message="Admin akan menghubungi Anda.")
+
+
+# ── Jadwal latihan (3.2), orang tua/atlet (kontrak jadwal-latihan.md) ───────
+
+@router.get("/schedule", response_model=SuccessResponse[ScheduleOut])
+async def schedule(
+    date_from: date = Query(..., alias="from"), date_to: date = Query(..., alias="to"),
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    return SuccessResponse(data=await service.get_schedule(db, user, date_from, date_to), message="OK")
+
+
+@router.post(
+    "/athletes/{athlete_id}/sessions/{session_id}/confirm", response_model=SuccessResponse[ScheduleItemOut],
+)
+async def confirm_session(
+    athlete_id: uuid.UUID, session_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    item = await service.confirm_attendance(db, user, athlete_id, session_id)
+    await _audit(db, request, user, "confirm_attendance", session_id, {"athlete_id": str(athlete_id)})
+    return SuccessResponse(data=item, message="Konfirmasi hadir disimpan")
+
+
+@router.delete(
+    "/athletes/{athlete_id}/sessions/{session_id}/confirm", response_model=SuccessResponse[ScheduleItemOut],
+)
+async def cancel_confirm_session(
+    athlete_id: uuid.UUID, session_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    item = await service.cancel_confirm(db, user, athlete_id, session_id)
+    await _audit(db, request, user, "cancel_confirm_attendance", session_id, {"athlete_id": str(athlete_id)})
+    return SuccessResponse(data=item, message="Konfirmasi hadir dibatalkan")
+
+
+@router.post("/athletes/{athlete_id}/sessions/{session_id}/izin", response_model=SuccessResponse[ScheduleItemOut])
+async def izin_session(
+    athlete_id: uuid.UUID, session_id: uuid.UUID, body: IzinIn, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    item = await service.submit_izin(db, user, athlete_id, session_id, body.reason, body.note)
+    await _audit(
+        db, request, user, "submit_izin", session_id,
+        {"athlete_id": str(athlete_id), "reason": body.reason, "has_note": bool(body.note)},
+    )
+    return SuccessResponse(data=item, message="Izin terkirim")
+
+
+@router.delete("/athletes/{athlete_id}/sessions/{session_id}/izin", response_model=SuccessResponse[ScheduleItemOut])
+async def cancel_izin_session(
+    athlete_id: uuid.UUID, session_id: uuid.UUID, request: Request,
+    user: User = Depends(_me), db: AsyncSession = Depends(get_db),
+):
+    item = await service.cancel_izin(db, user, athlete_id, session_id)
+    await _audit(db, request, user, "cancel_izin", session_id, {"athlete_id": str(athlete_id)})
+    return SuccessResponse(data=item, message="Izin dibatalkan")
+
+
+@router.get("/athletes/{athlete_id}/attendance", response_model=SuccessResponse[AttendanceOut])
+async def attendance(athlete_id: uuid.UUID, user: User = Depends(_me), db: AsyncSession = Depends(get_db)):
+    return SuccessResponse(data=await service.get_attendance(db, user, athlete_id), message="OK")

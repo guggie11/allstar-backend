@@ -594,6 +594,7 @@ async def checkin(db: AsyncSession, session_id: uuid.UUID, athlete_id: uuid.UUID
     att.checked_in_at = _now()
     att.checked_in_by = user_id
     att.izin_reason = None
+    att.izin_by_family = False
     _maybe_record_post_send_event(db, session, user_id, "checkin", "status", before, status)
     await db.commit()
 
@@ -609,6 +610,7 @@ async def undo_checkin(db: AsyncSession, session_id: uuid.UUID, athlete_id: uuid
     att.checked_in_at = None
     att.checked_in_by = None
     att.izin_reason = None
+    att.izin_by_family = False
     _maybe_record_post_send_event(db, session, user_id, "undo_checkin", "status", before, "belum")
     await db.commit()
 
@@ -624,6 +626,7 @@ async def mark_izin(
     att.izin_reason = reason
     att.checked_in_at = _now()
     att.checked_in_by = user_id
+    att.izin_by_family = False
     _maybe_record_post_send_event(db, session, user_id, "izin", "status", before, "izin")
     await db.commit()
 
@@ -1057,8 +1060,12 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
     scored_ids = {m["material_id"] for m in materials}
 
     if not window_open:
-        # Live preview: nothing below reads session.coaches/.attendances
-        # (both would be empty anyway — nothing has been snapshotted).
+        # Live preview: no roster/coach snapshot has happened yet, BUT a
+        # family may already have RSVP'd or sent izin before the check-in
+        # window even opened (Jadwal latihan, kontrak jadwal-latihan.md) —
+        # those write straight into session_attendance regardless of
+        # roster_opened_at, so an existing row per roster athlete is read
+        # here too, not assumed empty.
         roster = await _roster(db, session)
         prev_scores = await _prev_scores(db, session, [a.id for a in roster], scored_ids)
         coaches_out = [
@@ -1080,16 +1087,30 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
             for c in coaches_out:
                 c["name"] = names.get(c["coach_profile_id"], "?")
         my_coach_checked_in = False
-        athletes_out = [
-            {
-                "athlete_id": a.id, "name": a.name, "status": "belum", "checked_in_at": None,
-                "checked_in_by_name": None, "izin_reason": None,
+        pre_atts = {
+            att.athlete_id: att
+            for att in (
+                await db.execute(select(SessionAttendance).where(SessionAttendance.session_id == session.id))
+            ).scalars()
+        }
+        by_ids = {a.checked_in_by for a in pre_atts.values() if a.checked_in_by}
+        by_names = dict((await db.execute(select(User.id, User.name).where(User.id.in_(by_ids)))).all()) if by_ids else {}
+        athletes_out = []
+        summary = {"belum": 0, "hadir": 0, "telat": 0, "izin": 0, "alpa": 0}
+        for a in roster:
+            att = pre_atts.get(a.id)
+            status = att.status if att is not None else "belum"
+            summary[status] = summary.get(status, 0) + 1
+            athletes_out.append({
+                "athlete_id": a.id, "name": a.name, "status": status,
+                "checked_in_at": att.checked_in_at if att is not None else None,
+                "checked_in_by_name": by_names.get(att.checked_in_by) if att is not None else None,
+                "izin_reason": att.izin_reason if att is not None else None,
+                "rsvp": att.rsvp_confirmed if att is not None else False,
+                "izin_by_family": att.izin_by_family if att is not None else False,
                 "scores": [{"material_id": mid, "score": None, "prev_score": prev_scores.get((a.id, mid))} for mid in scored_ids],
                 "scores_complete": not scored_ids,
-            }
-            for a in roster
-        ]
-        summary = {"belum": len(roster), "hadir": 0, "telat": 0, "izin": 0, "alpa": 0}
+            })
         local_opens = opens_at(session).replace(tzinfo=UTC).astimezone(CLUB_TZ)
         missing = [f"Check-in dibuka pukul {local_opens:%H:%M} WIB."]
         return {
@@ -1147,7 +1168,8 @@ async def get_detail(db: AsyncSession, session_id: uuid.UUID, user_id: uuid.UUID
         athletes_out.append({
             "athlete_id": a.athlete_id, "name": a.athlete.name if a.athlete else "?", "status": a.status,
             "checked_in_at": a.checked_in_at, "checked_in_by_name": by_names.get(a.checked_in_by),
-            "izin_reason": a.izin_reason, "scores": score_list, "scores_complete": complete,
+            "izin_reason": a.izin_reason, "rsvp": a.rsvp_confirmed, "izin_by_family": a.izin_by_family,
+            "scores": score_list, "scores_complete": complete,
         })
 
     until = editable_until(session)
