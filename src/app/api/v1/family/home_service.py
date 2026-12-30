@@ -91,9 +91,21 @@ def _month_bounds(today: date) -> tuple[date, date]:
 
 
 async def _sessions_month_kpi(db: AsyncSession, athlete_id: uuid.UUID, today: date) -> tuple[int, int]:
-    """(attended, total) for "Sesi bulan ini" (contract point 2): total is
-    every attendance row this WIB month excluding izin and diliburkan
-    sessions; attended is the hadir+telat subset of that same set."""
+    """(attended, total) for "Sesi bulan ini" (contract point 2): same rule
+    as members_service.attendance_pct_map — only a session whose report has
+    been sent/locked (TrainingSession.status == "terkirim") is countable at
+    all. A session is never both "terkirim" and "diliburkan", so filtering
+    on "terkirim" drops diliburkan sessions for free, along with still-open
+    "terjadwal"/"berlangsung" ones: an attendance row recorded ahead of the
+    coach actually sending the report must NOT move this KPI yet. total is
+    every non-izin attendance row on a terkirim session this WIB month;
+    attended is the hadir+telat subset of that same set.
+
+    (This is deliberately a different source set from `_hours_week`, which
+    keeps counting hadir/telat check-ins regardless of terkirim — the jam
+    latihan bar reflects check-ins already recorded today, not yet-sent
+    reports, so it is not run through this same filter.)
+    """
     start, end = _month_bounds(today)
     rows = (
         await db.execute(
@@ -102,7 +114,7 @@ async def _sessions_month_kpi(db: AsyncSession, athlete_id: uuid.UUID, today: da
             .where(
                 SessionAttendance.athlete_id == athlete_id,
                 SessionAttendance.status != "izin",
-                TrainingSession.status != "diliburkan",
+                TrainingSession.status == "terkirim",
                 TrainingSession.date >= start, TrainingSession.date < end,
             )
             .group_by(SessionAttendance.status)
@@ -162,11 +174,15 @@ async def _hours_week(db: AsyncSession, athlete_id: uuid.UUID, today: date) -> H
     )
 
 
-async def _measurement(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> HomeMeasurementOut:
-    """contract point 4: reuses get_measurements verbatim for the card, and
-    derives the 6-month trend from the same `series` it already returns —
-    the latest point per calendar month, last 6 such months."""
-    page = await family_service.get_measurements(db, user, athlete_id)
+async def _measurement(db: AsyncSession, athlete_id: uuid.UUID) -> HomeMeasurementOut:
+    """contract point 4: reuses family_service._measurements_page — the
+    measurement-building half of get_measurements, minus the ownership
+    re-check (the Athlete is already loaded + checked once, by
+    get_athlete_home's own _own_athlete call) — for the card, and derives
+    the 6-month trend from the same `series` it already returns — the
+    latest point per calendar month, last 6 such months.
+    """
+    page = await family_service._measurements_page(db, athlete_id)
     by_month: dict[tuple[int, int], HomeMeasurementTrendPointOut] = {}
     for point in page.series:
         by_month[(point.date.year, point.date.month)] = HomeMeasurementTrendPointOut(
@@ -249,7 +265,7 @@ async def get_athlete_home(db: AsyncSession, user: User, athlete_id: uuid.UUID) 
         today=today, gated=gated, athlete=await _header(db, athlete),
         kpis=None if gated else await _kpis(db, athlete.id, today),
         hours_week=None if gated else await _hours_week(db, athlete.id, today),
-        measurement=await _measurement(db, user, athlete.id),
+        measurement=await _measurement(db, athlete.id),
         payment=await _payment(db, athlete.id, today),
         health=await _health(db, athlete),
     )

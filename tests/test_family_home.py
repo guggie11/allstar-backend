@@ -301,6 +301,41 @@ async def test_sessions_last_month_do_not_count(async_client, test_db, create_te
     assert kpis["sessions_month_total"] == 0
 
 
+async def test_sessions_month_kpi_only_counts_terkirim_sessions(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    """Review fix (BLOCKING #1): a session not yet sent (terjadwal/berlangsung)
+    must not move sessions_month_attended/total even though its attendance
+    row says hadir — same rule as members_service.attendance_pct_map, which
+    only ever counts TrainingSession.status == "terkirim"."""
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot_sent = await _slot(test_db, program, level, weekday=0)
+    slot_unsent = await _slot(test_db, program, level, weekday=1)
+    today = club_today()
+    month_start = today.replace(day=1)
+
+    sent = await _session(test_db, slot_sent, on=month_start, status="terkirim")
+    await _attend(test_db, sent, athlete, "hadir")
+    unsent = await _session(test_db, slot_unsent, on=month_start, status="berlangsung")
+    await _attend(test_db, unsent, athlete, "hadir")  # must NOT count yet
+
+    res = await _get(async_client, headers, athlete.id)
+    kpis = res.json()["data"]["kpis"]
+    assert kpis["sessions_month_attended"] == 1
+    assert kpis["sessions_month_total"] == 1
+
+    # Once the coach sends the report, the same row counts.
+    unsent.status = "terkirim"
+    await test_db.commit()
+    res = await _get(async_client, headers, athlete.id)
+    kpis = res.json()["data"]["kpis"]
+    assert kpis["sessions_month_attended"] == 2
+    assert kpis["sessions_month_total"] == 2
+
+
 # ── KPIs: lomba diikuti & kehadiran 3 bulan ──────────────────────────────────
 
 async def test_races_this_year_counts_only_current_year(async_client, test_db, create_test_user, auth_headers):
@@ -546,3 +581,64 @@ async def test_health_complete_when_blood_type_and_doctor_filled(
     h = res.json()["data"]["health"]
     assert h["complete"] is True
     assert h["blood_type"] == "O" and h["doctor"] == "dr. Rani"
+
+
+# ── Perf (review): one /home call must not re-load the athlete ──────────────
+
+async def test_home_query_count_has_a_ceiling(async_client, test_db, create_test_user, auth_headers):
+    """Review fix (BLOCKING #2): `_measurement` used to call
+    `family_service.get_measurements`, which re-ran `_own_athlete`
+    (family_root_id + db.get(Athlete, ...)) on top of get_athlete_home's
+    own, identical call — a logically redundant second ownership check on
+    every /home request. Measured with a FRESH session (not the shared
+    `test_db` fixture used to seed this test, whose identity map would
+    already hold the Athlete and hide most of a duplicate load's cost — not
+    representative of a real per-request session): 58 SELECTs before this
+    fix, 57 after. The saving here is smaller than the raw relationship
+    count might suggest because SQLAlchemy's identity map already absorbs
+    most of a same-object reload within one session — `_header`'s first
+    access of `athlete.level`/`.program`/`.coach_profile` eager-loads that
+    whole chain once, and the second `_own_athlete` call's `db.get()` was
+    already a cache hit for the Athlete row itself; what it couldn't avoid
+    was re-running `family_root_id`'s own lookup and the ownership check's
+    control flow a second time for nothing. The real-world saving here is
+    only 1 query (not a dramatic N+1), so the ceiling is set to the exact
+    measured post-fix count, not a margin — any margin big enough to feel
+    comfortable would also hide the regression this test exists to catch.
+    """
+    from sqlalchemy import event
+
+    from tests.conftest import TestSessionLocal, test_engine
+
+    level, program = await _level_program(test_db)
+    coach = await _coach(test_db)
+    user, athlete, _headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, coach=coach, status="active",
+    )
+    slot = await _slot(test_db, program, level)
+    today = club_today()
+    sess = await _session(test_db, slot, on=today.replace(day=1))
+    await _attend(test_db, sess, athlete, "hadir")
+    test_db.add(AthleteMeasurement(id=uuid.uuid4(), athlete_id=athlete.id, measured_on=today, weight_hg=300))
+    inv = _invoice(athlete, program, level, period_month=today.replace(day=1), status="lunas")
+    test_db.add(inv)
+    await test_db.commit()
+
+    statements: list[str] = []
+
+    def _count(conn, cursor, statement, parameters, context, executemany, _acc=statements):
+        _acc.append(statement)
+
+    import app.api.v1.family.home_service as home_service_module
+
+    # A brand-new session (not the shared `test_db` fixture): its identity
+    # map starts cold, same as a real request's session.
+    event.listen(test_engine.sync_engine, "before_cursor_execute", _count)
+    try:
+        async with TestSessionLocal() as fresh_db:
+            fresh_user = await fresh_db.get(User, user.id)
+            await home_service_module.get_athlete_home(fresh_db, fresh_user, athlete.id)
+    finally:
+        event.remove(test_engine.sync_engine, "before_cursor_execute", _count)
+
+    assert len(statements) <= 57, f"GET /home ran {len(statements)} SELECTs, expected <= 57"

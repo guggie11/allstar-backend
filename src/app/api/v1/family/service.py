@@ -2098,9 +2098,17 @@ async def _point_for(db: AsyncSession, athlete_id: uuid.UUID, measurement_id: uu
     return points[idx]
 
 
-async def get_measurements(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> MeasurementsPageOut:
-    athlete = await _own_athlete(db, user, athlete_id)
-    rows = await _all_measurements(db, athlete.id)
+async def _measurements_page(db: AsyncSession, athlete_id: uuid.UUID) -> MeasurementsPageOut:
+    """The measurement-building part of `get_measurements`, factored out so
+    a caller that already loaded + checked the Athlete (home_service's
+    `_measurement`) can reuse it without `get_measurements` re-running
+    `_own_athlete` — which re-fetches the whole Athlete + coach_profile
+    selectin chain just to throw it away (contract review point 2: that
+    extra round trip was most of one GET /home's 59 SELECTs). Behaviour and
+    return value are unchanged either way; `get_measurements` just calls
+    this after its own access check instead of inlining it.
+    """
+    rows = await _all_measurements(db, athlete_id)
     if not rows:
         return MeasurementsPageOut(latest=None, series=[], history=[])
 
@@ -2115,6 +2123,11 @@ async def get_measurements(db: AsyncSession, user: User, athlete_id: uuid.UUID) 
         deltas=_deltas_out(points), coach_note=latest_row.coach_note,
     )
     return MeasurementsPageOut(latest=cards, series=points, history=list(reversed(points)))
+
+
+async def get_measurements(db: AsyncSession, user: User, athlete_id: uuid.UUID) -> MeasurementsPageOut:
+    athlete = await _own_athlete(db, user, athlete_id)
+    return await _measurements_page(db, athlete.id)
 
 
 async def add_measurement(db: AsyncSession, user: User, athlete_id: uuid.UUID, body: MeasurementIn) -> PointOut:
