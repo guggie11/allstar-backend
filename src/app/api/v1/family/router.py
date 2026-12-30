@@ -17,7 +17,7 @@ from app.api.deps import get_db
 from app.api.v1.auth import email as email_service
 from app.api.v1.auth.oauth import _issue_tokens
 from app.api.v1.auth.router import limiter  # one limiter: tests switch it off in one place
-from app.api.v1.family import service
+from app.api.v1.family import home_service, service
 from app.api.v1.finance import payments_service
 from app.api.v1.registration.router import _me, _set_session
 from app.api.v1.registration.service import family_root_id
@@ -56,6 +56,7 @@ from app.schemas.family import (
     RacesPageOut,
     RaceUpdateIn,
 )
+from app.schemas.family_home import AthleteHomeOut
 from app.schemas.finance import DispensationRequestIn, ParentPaymentsPageOut, SubmitPaymentOut
 from app.schemas.schedule import AttendanceOut, IzinIn, ScheduleItemOut, ScheduleOut
 
@@ -78,6 +79,13 @@ async def list_athletes(user: User = Depends(_me), db: AsyncSession = Depends(ge
 @router.get("/athletes/{athlete_id}", response_model=SuccessResponse[AthleteDetailOut])
 async def athlete_detail(athlete_id: uuid.UUID, user: User = Depends(_me), db: AsyncSession = Depends(get_db)):
     return SuccessResponse(data=await service.get_athlete_detail(db, user, athlete_id), message="OK")
+
+
+# ── Beranda atlet/orang tua, Tahap A (kontrak beranda-atlet.md) ─────────────
+
+@router.get("/athletes/{athlete_id}/home", response_model=SuccessResponse[AthleteHomeOut])
+async def athlete_home(athlete_id: uuid.UUID, user: User = Depends(_me), db: AsyncSession = Depends(get_db)):
+    return SuccessResponse(data=await home_service.get_athlete_home(db, user, athlete_id), message="OK")
 
 
 @router.put("/athletes/{athlete_id}/sections/{section}", response_model=SuccessResponse[AthleteDetailOut])
