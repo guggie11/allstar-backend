@@ -1,13 +1,14 @@
-"""Beranda atlet/orang tua, Tahap A (kontrak beranda-atlet.md) — /family/athletes/{id}/home."""
+"""Beranda atlet/orang tua, Tahap A+B (kontrak beranda-atlet.md, beranda-tahapB.md) — /family/athletes/{id}/home."""
 import uuid
 from datetime import date, datetime, time, timedelta
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.api.v1.registration.service import club_today
 from app.core.training_seed import seed_training
 from app.models.coach import CoachProfile
+from app.models.curriculum import CurriculumCategory, CurriculumMaterial
 from app.models.family import AthleteMeasurement, AthleteProfile, AthleteRace
 from app.models.finance import (
     FinanceInvoice,
@@ -15,7 +16,7 @@ from app.models.finance import (
     FinancePaymentSubmissionInvoice,
 )
 from app.models.registration import Athlete, RegistrantProfile
-from app.models.session import SessionAttendance, TrainingSession
+from app.models.session import SessionAttendance, SessionScore, TrainingSession
 from app.models.training import ClassLevel, Program, ProgramLevel, ProgramSlot, TrainingTier
 from app.models.user import User
 
@@ -30,6 +31,15 @@ async def _cleanup(test_db):
     coach_users = [u for u, in (await test_db.execute(select(User.id).where(User.email.like("famhomecoach-%@example.com"))))]
     level_ids = [r for r, in (await test_db.execute(select(ClassLevel.id).where(ClassLevel.name.like("FamHomeLvl %"))))]
     program_ids = [r for r, in (await test_db.execute(select(Program.id).where(Program.name.like("FamHomeProg %"))))]
+    material_ids = [
+        r for r, in (await test_db.execute(select(CurriculumMaterial.id).where(CurriculumMaterial.name.like("FamHomeMat %"))))
+    ]
+    sub_ids = [
+        r for r, in (await test_db.execute(select(CurriculumCategory.id).where(CurriculumCategory.name.like("FamHomeSub %"))))
+    ]
+    cat_ids = [
+        r for r, in (await test_db.execute(select(CurriculumCategory.id).where(CurriculumCategory.name.like("FamHomeCat %"))))
+    ]
     athletes = [
         a for a, in (
             await test_db.execute(
@@ -56,6 +66,7 @@ async def _cleanup(test_db):
     await test_db.execute(delete(FinancePaymentSubmission).where(FinancePaymentSubmission.id.in_(submissions)))
     await test_db.execute(delete(FinanceInvoice).where(FinanceInvoice.id.in_(invoices)))
     await test_db.execute(delete(SessionAttendance).where(SessionAttendance.session_id.in_(sessions)))
+    await test_db.execute(delete(SessionScore).where(SessionScore.session_id.in_(sessions)))
     await test_db.execute(delete(TrainingSession).where(TrainingSession.id.in_(sessions)))
     await test_db.execute(delete(ProgramSlot).where(ProgramSlot.id.in_(slots)))
     await test_db.execute(delete(AthleteMeasurement).where(AthleteMeasurement.athlete_id.in_(athletes)))
@@ -68,6 +79,9 @@ async def _cleanup(test_db):
     await test_db.execute(delete(CoachProfile).where(CoachProfile.id.in_(coach_profiles)))
     await test_db.execute(delete(RegistrantProfile).where(RegistrantProfile.user_id.in_(users + coach_users)))
     await test_db.execute(delete(User).where(User.id.in_(users + coach_users)))
+    await test_db.execute(delete(CurriculumMaterial).where(CurriculumMaterial.id.in_(material_ids)))
+    await test_db.execute(delete(CurriculumCategory).where(CurriculumCategory.id.in_(sub_ids)))
+    await test_db.execute(delete(CurriculumCategory).where(CurriculumCategory.id.in_(cat_ids)))
     await test_db.commit()
 
 
@@ -239,6 +253,12 @@ async def test_pending_and_trial_gate_kpis_and_hours(
     assert body["measurement"] is not None
     assert body["payment"] is not None
     assert body["health"] is not None
+    # Tahap B: report_sessions/next_week are training data too — null while
+    # gated, same posture as kpis/hours_week.
+    assert body["report_sessions"] is None
+    assert body["next_week"] is None
+    assert body["materials_scored"] == 0
+    assert body["materials_total"] is None
 
 
 async def test_active_member_is_not_gated(async_client, test_db, create_test_user, auth_headers):
@@ -650,3 +670,264 @@ async def test_home_query_count_has_a_ceiling(async_client, test_db, create_test
     # far the largest contributor; `subtitle_days`, `report_sessions` and
     # `materials_total` together add only ~6 queries.
     assert len(statements) <= 169, f"GET /home ran {len(statements)} SELECTs, expected <= 169"
+
+
+# ── Tahap B: subtitle_days ────────────────────────────────────────────────────
+
+async def test_subtitle_days_lists_distinct_weekdays_of_the_athletes_program(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    await _slot(test_db, program, level, weekday=0)  # Senin
+    await _slot(test_db, program, level, weekday=3)  # Kamis
+    res = await _get(async_client, headers, athlete.id)
+    assert res.json()["data"]["subtitle_days"] == ["Sen", "Kam"]
+
+
+async def test_subtitle_days_empty_when_no_slots(async_client, test_db, create_test_user, auth_headers):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    res = await _get(async_client, headers, athlete.id)
+    assert res.json()["data"]["subtitle_days"] == []
+
+
+# ── Tahap B: Report sesi ──────────────────────────────────────────────────────
+
+async def _material(test_db, tier, *, is_active=True) -> CurriculumMaterial:
+    cat = CurriculumCategory(id=uuid.uuid4(), parent_id=None, code=f"famhome-{uuid.uuid4().hex[:8]}", name=_name("FamHomeCat"))
+    test_db.add(cat)
+    await test_db.flush()
+    sub = CurriculumCategory(id=uuid.uuid4(), parent_id=cat.id, code=f"famhome-sub-{uuid.uuid4().hex[:8]}", name=_name("FamHomeSub"))
+    test_db.add(sub)
+    await test_db.flush()
+    material = CurriculumMaterial(
+        id=uuid.uuid4(), subcategory_id=sub.id, tier_id=tier.id, name=_name("FamHomeMat"), is_active=is_active,
+    )
+    test_db.add(material)
+    await test_db.commit()
+    await test_db.refresh(material)
+    return material
+
+
+async def _score(test_db, session, athlete, material, score: int) -> SessionScore:
+    row = SessionScore(id=uuid.uuid4(), session_id=session.id, athlete_id=athlete.id, material_id=material.id, score=score)
+    test_db.add(row)
+    await test_db.commit()
+    return row
+
+
+async def test_report_sessions_only_terkirim_and_attended_newest_three(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    coach = await _coach(test_db)
+    from app.models.training import ClassLevelCoach
+    test_db.add(ClassLevelCoach(class_level_id=level.id, coach_profile_id=coach.id, position=1))
+    await test_db.commit()
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, coach=coach, status="active",
+    )
+    slot = await _slot(test_db, program, level)
+    today = club_today()
+
+    # 4 sent+attended sessions: only the newest 3 should show, oldest first.
+    dates = [today - timedelta(days=d) for d in (40, 30, 20, 10)]
+    sessions = []
+    for d in dates:
+        s = await _session(test_db, slot, on=d, status="terkirim")
+        await _attend(test_db, s, athlete, "hadir")
+        sessions.append(s)
+    # Not sent yet — must be excluded even though hadir.
+    unsent = await _session(test_db, slot, on=today - timedelta(days=5), status="berlangsung")
+    await _attend(test_db, unsent, athlete, "hadir")
+    # Sent but izin — must be excluded (not "attended").
+    izin_sess = await _session(test_db, slot, on=today - timedelta(days=3), status="terkirim")
+    await _attend(test_db, izin_sess, athlete, "izin")
+
+    res = await _get(async_client, headers, athlete.id)
+    report = res.json()["data"]["report_sessions"]
+    assert [r["session_id"] for r in report] == [str(sessions[1].id), str(sessions[2].id), str(sessions[3].id)]
+    assert report[-1]["date"] == dates[-1].isoformat()
+    assert report[0]["coach_name"] == "Coach Sandri"
+
+
+async def test_report_session_trend_up_down_new(async_client, test_db, create_test_user, auth_headers):
+    level, program = await _level_program(test_db)
+    tier = (await test_db.execute(select(TrainingTier).where(TrainingTier.id == level.tier_id))).scalars().one()
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot = await _slot(test_db, program, level)
+    today = club_today()
+    mat_a = await _material(test_db, tier)
+    mat_b = await _material(test_db, tier)
+
+    s1 = await _session(test_db, slot, on=today - timedelta(days=20), status="terkirim")
+    await _attend(test_db, s1, athlete, "hadir")
+    await _score(test_db, s1, athlete, mat_a, 3)
+
+    s2 = await _session(test_db, slot, on=today - timedelta(days=10), status="terkirim")
+    await _attend(test_db, s2, athlete, "telat")
+    await _score(test_db, s2, athlete, mat_a, 4)  # up vs s1
+    await _score(test_db, s2, athlete, mat_b, 2)  # new (first score ever)
+
+    s3 = await _session(test_db, slot, on=today, status="terkirim")
+    await _attend(test_db, s3, athlete, "hadir")
+    await _score(test_db, s3, athlete, mat_a, 4)  # same vs s2
+    await _score(test_db, s3, athlete, mat_b, 1)  # down vs s2
+
+    res = await _get(async_client, headers, athlete.id)
+    report = res.json()["data"]["report_sessions"]
+    assert len(report) == 3
+
+    items2 = {i["material_id"]: i for i in report[1]["items"]}
+    assert items2[str(mat_a.id)]["trend"] == "up" and items2[str(mat_a.id)]["delta"] == 1
+    assert items2[str(mat_b.id)]["trend"] == "new" and items2[str(mat_b.id)]["delta"] is None
+
+    items3 = {i["material_id"]: i for i in report[2]["items"]}
+    assert items3[str(mat_a.id)]["trend"] == "same" and items3[str(mat_a.id)]["delta"] == 0
+    assert items3[str(mat_b.id)]["trend"] == "down" and items3[str(mat_b.id)]["delta"] == -1
+
+    data = res.json()["data"]
+    assert data["materials_scored"] == 2  # mat_a, mat_b: distinct materials ever scored
+    assert data["materials_total"] >= 2
+
+
+async def test_report_session_note_blank_normalized_to_null(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot = await _slot(test_db, program, level)
+    today = club_today()
+    blank = await _session(test_db, slot, on=today - timedelta(days=10), status="terkirim")
+    await _attend(test_db, blank, athlete, "hadir")
+    blank.note = "   "
+    filled = await _session(test_db, slot, on=today, status="terkirim")
+    await _attend(test_db, filled, athlete, "hadir")
+    filled.note = "Semangat sekali hari ini"
+    await test_db.commit()
+
+    res = await _get(async_client, headers, athlete.id)
+    report = res.json()["data"]["report_sessions"]
+    by_id = {r["session_id"]: r for r in report}
+    assert by_id[str(blank.id)]["note"] is None
+    assert by_id[str(filled.id)]["note"] == "Semangat sekali hari ini"
+
+
+async def test_report_sessions_empty_when_no_sent_session_yet(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    res = await _get(async_client, headers, athlete.id)
+    data = res.json()["data"]
+    assert data["report_sessions"] == []
+    assert data["materials_scored"] == 0
+
+
+async def test_materials_total_null_without_level(async_client, test_db, create_test_user, auth_headers):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level=None, status="active",
+    )
+    res = await _get(async_client, headers, athlete.id)
+    assert res.json()["data"]["materials_total"] is None
+
+
+async def test_materials_total_excludes_inactive_materials(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    tier = (await test_db.execute(select(TrainingTier).where(TrainingTier.id == level.tier_id))).scalars().one()
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    before = (
+        await test_db.execute(
+            select(func.count()).select_from(CurriculumMaterial)
+            .where(CurriculumMaterial.tier_id == tier.id, CurriculumMaterial.is_active.is_(True))
+        )
+    ).scalar_one()
+    await _material(test_db, tier, is_active=True)
+    await _material(test_db, tier, is_active=False)
+
+    res = await _get(async_client, headers, athlete.id)
+    assert res.json()["data"]["materials_total"] == before + 1
+
+
+# ── Tahap B: Jadwal minggu depan ──────────────────────────────────────────────
+
+async def test_next_week_window_is_the_wib_week_after_this_one(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    await _slot(test_db, program, level, weekday=0)
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_monday = this_monday + timedelta(days=7)
+
+    res = await _get(async_client, headers, athlete.id)
+    nw = res.json()["data"]["next_week"]
+    assert nw["start"] == next_monday.isoformat()
+    assert nw["end"] == (next_monday + timedelta(days=6)).isoformat()
+    assert any(s["date"] == next_monday.isoformat() and s["kind"] == "regular" and s["label"] == "Reguler" for s in nw["sessions"])
+
+
+async def test_next_week_libur_session_carries_cancel_reason(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    level, program = await _level_program(test_db)
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    slot = await _slot(test_db, program, level, weekday=1)
+    today = club_today()
+    this_monday = today - timedelta(days=today.weekday())
+    next_tuesday = this_monday + timedelta(days=8)
+    libur = await _session(test_db, slot, on=next_tuesday, status="diliburkan")
+    libur.cancel_reason = "Natal"
+    await test_db.commit()
+
+    res = await _get(async_client, headers, athlete.id)
+    nw = res.json()["data"]["next_week"]
+    row = next(s for s in nw["sessions"] if s["date"] == next_tuesday.isoformat())
+    assert row["kind"] == "libur" and row["label"] == "Libur" and row["cancel_reason"] == "Natal"
+
+
+async def test_next_week_bersama_kind_for_non_billed_monthly_program(
+    async_client, test_db, create_test_user, auth_headers,
+):
+    await seed_training(test_db)
+    tier = (await test_db.execute(select(TrainingTier).limit(1))).scalars().one()
+    level = ClassLevel(id=uuid.uuid4(), name=_name("FamHomeLvl"), tier_id=tier.id, order_index=0)
+    test_db.add(level)
+    await test_db.flush()
+    program = Program(id=uuid.uuid4(), name=_name("FamHomeProg"), kind="regular", order_index=0, billed_monthly=False)
+    test_db.add(program)
+    await test_db.flush()
+    test_db.add(ProgramLevel(program_id=program.id, class_level_id=level.id))
+    await test_db.commit()
+    await test_db.refresh(level)
+    await test_db.refresh(program)
+
+    _, athlete, headers = await _parent_with_athlete(
+        async_client, test_db, create_test_user, auth_headers, program, level, status="active",
+    )
+    await _slot(test_db, program, level, weekday=0)
+
+    res = await _get(async_client, headers, athlete.id)
+    nw = res.json()["data"]["next_week"]
+    assert any(s["kind"] == "bersama" and s["label"] == "Bersama" for s in nw["sessions"])
