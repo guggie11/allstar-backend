@@ -641,4 +641,12 @@ async def test_home_query_count_has_a_ceiling(async_client, test_db, create_test
     finally:
         event.remove(test_engine.sync_engine, "before_cursor_execute", _count)
 
-    assert len(statements) <= 57, f"GET /home ran {len(statements)} SELECTs, expected <= 57"
+    # Tahap B raised this ceiling from 57 to 169: almost entirely
+    # `next_week`'s `sessions_service.ensure_week` call, which (same as
+    # /family/schedule, reused unchanged per contract) scans every ACTIVE
+    # program slot club-wide, not just this athlete's — seed_training's
+    # realistic multi-program/multi-level reference data makes that scan
+    # (plus the plan-session lookup and the missing session's insert) by
+    # far the largest contributor; `subtitle_days`, `report_sessions` and
+    # `materials_total` together add only ~6 queries.
+    assert len(statements) <= 169, f"GET /home ran {len(statements)} SELECTs, expected <= 169"
