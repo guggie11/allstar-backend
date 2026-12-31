@@ -301,8 +301,19 @@ async def test_level_coach_ids_must_be_real_coach_profiles(
     assert data["coaches"] == [{"id": str(profile.id), "name": coach.name}]
     assert data["discipline_ids"] == [str(d["disc"]["Speed Slalom"].id)]
 
+    # The picker hands out coach PROFILE ids, and an id taken from it is
+    # accepted by the level form (it used to hand out user ids, so every
+    # pick failed with "Ada coach yang tidak ditemukan").
     coaches = (await async_client.get(f"{API}/coaches", headers=headers)).json()["data"]
-    assert str(coach.id) in {c["id"] for c in coaches}
+    assert {"id": str(profile.id), "name": coach.name} in coaches
+    assert str(coach.id) not in {c["id"] for c in coaches}
+    # Pick by id, not name: other tests also create coaches named "Test User".
+    picked = next(c["id"] for c in coaches if c["id"] == str(profile.id))
+    res = await async_client.patch(
+        f"{API}/class-levels/{data['id']}", json={"coach_ids": [picked]}, headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["coaches"] == [{"id": str(profile.id), "name": coach.name}]
 
     # Replace disciplines, clear the coaches.
     res = await async_client.patch(

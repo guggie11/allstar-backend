@@ -270,16 +270,27 @@ async def delete_program(db: AsyncSession, row_id: uuid.UUID) -> str:
 # ── Class levels ───────────────────────────────────────────────────────────
 
 
-async def list_coaches(db: AsyncSession) -> list[User]:
-    stmt = (
-        select(User)
-        .join(UserRole, UserRole.user_id == User.id)
+async def list_coaches(db: AsyncSession) -> list[dict]:
+    """Coach choices for a class level / member filter, keyed by COACH PROFILE id.
+
+    class_level_coaches and Athlete.coach_profile_id reference coach_profiles,
+    so the picker must hand out profile ids — handing out user ids made every
+    pick fail with "Ada coach yang tidak ditemukan". A coach-role account
+    without a profile cannot be assigned to a level and is not listed.
+    """
+    has_coach_role = (
+        select(UserRole.user_id)
         .join(Role, Role.id == UserRole.role_id)
-        .where(Role.slug.in_(COACH_ROLE_SLUGS), User.deleted_at.is_(None))
-        .distinct()
+        .where(UserRole.user_id == User.id, Role.slug.in_(COACH_ROLE_SLUGS))
+        .exists()
+    )
+    stmt = (
+        select(CoachProfile.id, User.name)
+        .join(User, User.id == CoachProfile.user_id)
+        .where(User.deleted_at.is_(None), has_coach_role)
         .order_by(User.name)
     )
-    return list((await db.execute(stmt)).scalars().all())
+    return [{"id": pid, "name": name} for pid, name in (await db.execute(stmt)).all()]
 
 
 async def _check_level_refs(db, tier_id, coach_ids, discipline_ids) -> tuple[list[TrainingDiscipline], list[CoachProfile]]:
