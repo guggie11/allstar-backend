@@ -914,7 +914,7 @@ async def list_venues(db: AsyncSession) -> list[VenueOut]:
 
 
 async def _custom_trial_slots(db: AsyncSession) -> list[TrialSlotItem]:
-    """Every slot khusus with date >= today (today: start > now), any program.
+    """Every slot khusus with date >= today (today: end > now — walk-in), any program.
 
     (pendaftaran-slot-khusus.md §API GET /trial-slots) Shown to every child's
     schedule picker regardless of program — a slot khusus is not tied to one.
@@ -926,7 +926,8 @@ async def _custom_trial_slots(db: AsyncSession) -> list[TrialSlotItem]:
         )
     ).scalars().all()
     now_time = club_now().time()
-    rows = [s for s in rows if s.date > today or s.start_time > now_time]
+    # Walk-in: a slot khusus today stays bookable until it ENDS (not starts).
+    rows = [s for s in rows if s.date > today or s.end_time > now_time]
     booked = await _booked_counts(db, [s.id for s in rows])
     venues = await venues_map(db)
     return [_build_custom_trial_slot_item(s, venues, booked.get(s.id, 0)) for s in rows]
@@ -1039,8 +1040,10 @@ async def create_trial_session(
         )
     if body.end <= body.start:
         raise AppException("TRIAL_TIME_INVALID", "Jam selesai harus lebih besar dari jam mulai.", 422)
-    if body.date == today and body.start <= club_now().time():
-        raise AppException("TRIAL_TIME_PASSED", "Jam mulai sudah lewat untuk hari ini.", 422)
+    # Walk-in trial: a slot khusus for "right now" is allowed — today only the
+    # END has to be still ahead (a slot that already finished is refused).
+    if body.date == today and body.end <= club_now().time():
+        raise AppException("TRIAL_TIME_PASSED", "Jam selesai sudah lewat untuk hari ini.", 422)
 
     venue = await db.get(Venue, body.venue_id)
     if venue is None or not venue.is_active:
@@ -1161,7 +1164,8 @@ async def schedule_trial(db: AsyncSession, athlete_id: uuid.UUID, body: Schedule
             raise AppException(
                 "REGISTRATION_SLOT_INVALID", "Slot khusus yang dipilih tidak ditemukan.", 422
             )
-        if sess.date < today or (sess.date == today and sess.start_time <= club_now().time()):
+        # Walk-in: today's slot khusus can still be booked while it is running.
+        if sess.date < today or (sess.date == today and sess.end_time <= club_now().time()):
             raise AppException(
                 "REGISTRATION_TRIAL_DATE_INVALID", "Tanggal atau jam slot khusus ini sudah lewat.", 422
             )

@@ -838,9 +838,12 @@ async def test_create_custom_slot_validates_date_time_and_venue(async_client, te
     # wrap past midnight when the suite runs late at night (CI ran at 23:28 WIB).
     noon = datetime.combine(today, time(12, 0), tzinfo=CLUB_TZ)
     with patch.object(service, "club_now", return_value=noon):
-        today_passed = await _create_custom(async_client, headers, today, "11:55:00", "13:00:00", venue.id)
+        # Walk-in: started 5 minutes ago but still running → allowed.
+        today_running = await _create_custom(async_client, headers, today, "11:55:00", "13:00:00", venue.id)
+        today_over = await _create_custom(async_client, headers, today, "10:00:00", "11:30:00", venue.id)
         today_later = await _create_custom(async_client, headers, today, "12:30:00", "13:30:00", venue.id)
-    assert today_passed.status_code == 422 and today_passed.json()["error"]["code"] == "TRIAL_TIME_PASSED"
+    assert today_running.status_code == 201, today_running.text
+    assert today_over.status_code == 422 and today_over.json()["error"]["code"] == "TRIAL_TIME_PASSED"
     assert today_later.status_code == 201, today_later.text
 
     bad_venue = await _create_custom(async_client, headers, tomorrow, "10:00:00", "12:00:00", uuid.uuid4())
@@ -1197,3 +1200,49 @@ async def test_capacity_body_needs_exactly_one_target(async_client, test_db, act
         headers=headers,
     )
     assert both.status_code == 422, both.text
+
+
+@pytest.mark.asyncio
+async def test_walk_in_slot_khusus_now_can_be_listed_booked_and_attended(
+    async_client, test_db, actor, reviewer  # noqa: F811
+):
+    """Walk-in trial: a slot khusus that started minutes ago (still running) is
+    listed, bookable and its attendance can be recorded the same day; once it
+    has ended it is neither listed nor bookable."""
+    headers, _ = await reviewer()
+    venue = await _venue(test_db)
+    prog, _slot, _ = await _program(test_db)
+    _, a = await _registrant(test_db, prog.id)
+    _, late = await _registrant(test_db, prog.id)
+    await _complete_checks(async_client, headers, a.id)
+    await _complete_checks(async_client, headers, late.id)
+    coach = await _coach(test_db)
+    today = service.club_today()
+    noon = datetime.combine(today, time(12, 0), tzinfo=CLUB_TZ)
+    after = datetime.combine(today, time(13, 30), tzinfo=CLUB_TZ)
+
+    with patch.object(service, "club_now", return_value=noon):
+        created = await _create_custom(async_client, headers, today, "11:55:00", "13:00:00", venue.id)
+        assert created.status_code == 201, created.text
+        sess_id = created.json()["data"]["trial_session_id"]
+        listed = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(a.id)}, headers=headers)
+        assert sess_id in {i["trial_session_id"] for i in listed.json()["data"]}
+        with patch(f"{ADMIN_MODULE}.send_trial_scheduled_email", new=AsyncMock()):
+            sched = await async_client.post(
+                f"{API}/{a.id}/schedule",
+                json={"trial_session_id": sess_id, "coach_id": str(coach.id), "contacted": True},
+                headers=headers,
+            )
+        assert sched.status_code == 200, sched.text
+    att = await async_client.post(f"{API}/{a.id}/attendance", json={"attended": True}, headers=headers)
+    assert att.status_code == 200, att.text
+
+    with patch.object(service, "club_now", return_value=after):
+        listed = await async_client.get(f"{API}/trial-slots", params={"athlete_id": str(late.id)}, headers=headers)
+        assert sess_id not in {i["trial_session_id"] for i in listed.json()["data"]}
+        too_late = await async_client.post(
+            f"{API}/{late.id}/schedule",
+            json={"trial_session_id": sess_id, "coach_id": str(coach.id), "contacted": True},
+            headers=headers,
+        )
+    assert too_late.status_code == 422 and too_late.json()["error"]["code"] == "REGISTRATION_TRIAL_DATE_INVALID"
