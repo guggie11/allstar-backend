@@ -307,7 +307,8 @@ async def test_level_coach_ids_must_be_real_coach_profiles(
     coaches = (await async_client.get(f"{API}/coaches", headers=headers)).json()["data"]
     assert {"id": str(profile.id), "name": coach.name} in coaches
     assert str(coach.id) not in {c["id"] for c in coaches}
-    picked = next(c["id"] for c in coaches if c["name"] == coach.name)
+    # Pick by id, not name: other tests also create coaches named "Test User".
+    picked = next(c["id"] for c in coaches if c["id"] == str(profile.id))
     res = await async_client.patch(
         f"{API}/class-levels/{data['id']}", json={"coach_ids": [picked]}, headers=headers
     )
