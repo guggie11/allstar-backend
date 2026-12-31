@@ -134,7 +134,7 @@ _simple("venues", Venue, VenueResponse, VenueCreate, VenueUpdate)
 
 @router.get("/coaches", response_model=SuccessResponse[list[CoachRef]])
 async def list_coaches(db: AsyncSession = Depends(get_db), _: dict = Depends(READ)):
-    """Users who may lead a class: those holding the Pelatih or Head Coach role."""
+    """Coach profiles (id = coach profile id) of accounts holding the Pelatih or Head Coach role."""
     return SuccessResponse(data=await service.list_coaches(db))
 
 
